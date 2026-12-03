@@ -20,6 +20,10 @@ Keep your branch updated with `origin/dev` before automatic merging. Issue assig
 PR descriptions and contribution security remain required. `dev ci` checks formatting,
 lint and types; the contracts repository also checks Rust and Solidity formatting.
 It omits production builds, integration suites, CodeQL and deployment rehearsals.
+Every dev run still audits locked dependencies, checks workflows, and scans contributed
+history for secrets. Policy regression tests rerun when `.github` changes or the
+previous snapshot cannot be verified. The description check runs on pull requests,
+not branch pushes. Issue assignment, trusted PR safety and auto-merge are unchanged.
 Passing these fast checks permits integration into the contributor wave, not release.
 The required `dev gate` check is distinct from main's full `gate`, so a fast
 development result cannot satisfy main promotion protection.

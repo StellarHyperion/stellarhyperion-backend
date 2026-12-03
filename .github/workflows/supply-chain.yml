@@ -2,6 +2,10 @@ name: contribution security
 
 on:
   workflow_call:
+    inputs:
+      development:
+        type: boolean
+        default: false
   workflow_dispatch:
 
 permissions:
@@ -37,25 +41,45 @@ jobs:
           persist-credentials: false
           fetch-depth: 0
 
+      - name: Determine whether contribution controls changed
+        id: policy-scope
+        if: inputs.development
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha || github.event.before }}
+          HEAD_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          if [[ "$BASE_SHA" =~ ^[0-9a-f]{40}$ && "$HEAD_SHA" =~ ^[0-9a-f]{40}$ ]] &&
+             git merge-base --is-ancestor "$BASE_SHA" "$HEAD_SHA" &&
+             git diff --quiet "$BASE_SHA" "$HEAD_SHA" -- .github; then
+            echo "unchanged=true" >> "$GITHUB_OUTPUT"
+          fi
+
       - name: Test pull request assignment policy
+        if: steps.policy-scope.outputs.unchanged != 'true'
         run: python3 -B .github/scripts/test_enforce_pr_assignments.py
 
       - name: Test automatic PR CI authorization
+        if: steps.policy-scope.outputs.unchanged != 'true'
         run: python3 -B .github/scripts/test_approve_pr_ci.py
 
       - name: Test trusted changed-file PR safety
+        if: steps.policy-scope.outputs.unchanged != 'true'
         run: python3 -B .github/scripts/test_pr_safety.py
 
       - name: Test automatic merge policy and contributor feedback
+        if: steps.policy-scope.outputs.unchanged != 'true'
         run: python3 -B .github/scripts/test_auto_merge_prs.py
 
       - name: Test privileged workflow isolation and source security gating
+        if: steps.policy-scope.outputs.unchanged != 'true'
         run: |
           python3 -B .github/scripts/test_scan_workflow_security.py
           python3 -B .github/scripts/test_check_source_security.py
           python3 -B .github/scripts/test_check_pr_description.py
 
       - name: Test dependency advisory verification
+        if: steps.policy-scope.outputs.unchanged != 'true'
         run: python3 -B .github/scripts/test_audit_npm_dependencies.py
 
       - name: Install checksum-verified security tools
@@ -77,6 +101,7 @@ jobs:
         run: python3 -B .github/scripts/scan_workflow_security.py
 
       - name: Verify exact public-token secret scanner boundaries
+        if: steps.policy-scope.outputs.unchanged != 'true'
         run: python3 -B .github/scripts/test_write_gitleaks_config.py
 
       - name: Scan contributed Git history for secrets
