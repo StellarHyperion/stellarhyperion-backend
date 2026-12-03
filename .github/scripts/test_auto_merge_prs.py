@@ -21,7 +21,7 @@ def pr():
             "user": {"login": "alice", "type": "User"}, "mergeable": True,
             "mergeable_state": "clean", "changed_files": 1,
             "head": {"sha": HEAD, "ref": "fix", "repo": {"id": 2, "full_name": "alice/example"}},
-            "base": {"sha": BASE, "ref": "main", "repo": {"id": 1, "full_name": REPO}}}
+            "base": {"sha": BASE, "ref": "dev", "repo": {"id": 1, "full_name": REPO}}}
 
 
 def run():
@@ -34,14 +34,17 @@ class FakeGitHub:
     def __init__(self):
         self.repository, self.policy_ref = REPO, BASE
         self.pr, self.run = pr(), run()
-        self.jobs = [{"name": "gate", "head_sha": HEAD, "status": "completed", "conclusion": "success"}]
-        self.files = [{"filename": "src/fix.py"}]
+        self.jobs = [{"name": merger.CI_GATE, "head_sha": HEAD, "status": "completed", "conclusion": "success"}]
+        self.files = [{"filename": "src/fix.py", "status": "added", "additions": 1, "deletions": 0,
+                       "patch": "@@ -0,0 +1 @@\n+fixed = True"}]
         self.issue = {"title": "Fix bug", "body": "Acceptance criteria", "state": "open",
                       "state_reason": None,
                       "assignees": [{"login": "alice"}]}
         self.refs = set()
         self.issues = {}
         self.comments, self.reviews, self.statuses, self.checks = [], [], [], []
+        self.safety_status = [{"context": "PR safety", "state": "success", "description": f"Passed (base {BASE})",
+                               "creator": {"login": "github-actions[bot]"}}]
         self.resolved, self.branch = True, BASE
         self.writes, self.reads = [], []
         self.extra_runs, self.extra_jobs = {}, {}
@@ -73,7 +76,7 @@ class FakeGitHub:
             return copy.deepcopy(self.pr)
         if path == PREFIX + "actions/runs/12":
             return copy.deepcopy(self.run)
-        if "/actions/workflows/ci.yml/runs?" in path:
+        if "/actions/workflows/dev-ci.yml/runs?" in path:
             return {"workflow_runs": [copy.deepcopy(self.run)]}
         if "/attempts/2/jobs?" in path:
             return {"jobs": copy.deepcopy(self.jobs)}
@@ -82,7 +85,8 @@ class FakeGitHub:
         if "/issues/" in path:
             return copy.deepcopy(self.issues.get(path.rsplit("/", 1)[1], self.issue))
         if "/compare/" in path:
-            return {"merge_base_commit": {"sha": self.branch}, "status": "ahead"}
+            return {"base_commit": {"sha": BASE}, "merge_base_commit": {"sha": self.branch},
+                    "status": "ahead", "files": copy.deepcopy(self.files)}
         if "/check-runs?" in path:
             return {"check_runs": copy.deepcopy(self.checks)}
         if "/git/ref/heads/" in path:
@@ -94,14 +98,12 @@ class FakeGitHub:
         raise AssertionError(path)
 
     def pages(self, path):
-        if path.endswith("/files"):
-            return iter(copy.deepcopy(self.files))
         if path.endswith("/reviews"):
             return iter(copy.deepcopy(self.reviews))
         if path.endswith("/comments"):
             return iter(copy.deepcopy(self.comments))
         if path.endswith("/statuses"):
-            return iter(copy.deepcopy(self.statuses))
+            return iter(copy.deepcopy(self.statuses + self.safety_status))
         raise AssertionError(path)
 
 
@@ -109,7 +111,7 @@ class IssueCompletionTests(unittest.TestCase):
     def setUp(self):
         self.api = FakeGitHub()
         self.api.pr.update(state="closed", merged=True, merged_at="2026-11-24T01:00:00Z", merge_commit_sha=BASE)
-        self.bot = merger.IssueCompletion(self.api, "main")
+        self.bot = merger.IssueCompletion(self.api, "dev")
 
     def test_only_issues_assigned_to_original_author_are_completed(self):
         self.api.pr["body"] = "Closes #42. Related #43, #44, #45. outside/other#46"
@@ -146,7 +148,7 @@ class IssueCompletionTests(unittest.TestCase):
                 self.api.issue["assignees"] = []
             return result
         with patch.object(self.api, "request", side_effect=revoke):
-            self.assertTrue(merger.AutoMerge(self.api, policy, "main").process(1).startswith("MERGED"))
+            self.assertTrue(merger.AutoMerge(self.api, policy, "dev").process(1).startswith("MERGED"))
         self.assertEqual(len(self.api.writes), 1)
         self.assertTrue(self.api.writes[0][0].endswith("/merge"))
 
@@ -246,7 +248,7 @@ class AutoMergeTests(unittest.TestCase):
         self.api = FakeGitHub()
         self.policy = Mock()
         self.policy.decision.return_value = (True, "assigned")
-        self.bot = merger.AutoMerge(self.api, self.policy, "main")
+        self.bot = merger.AutoMerge(self.api, self.policy, "dev")
 
     def assert_wait(self, text):
         result = self.bot.process(1)
@@ -294,9 +296,13 @@ class AutoMergeTests(unittest.TestCase):
                 self.assert_wait("gate")
         self.assertTrue(any("attempts/2/jobs" in path for path in self.api.reads))
 
+    def test_main_gate_cannot_replace_the_required_dev_gate(self):
+        self.api.jobs[0]["name"] = "gate"
+        self.assert_wait("successful dev gate")
+
     def test_missing_gate_cannot_be_replaced_with_green_workflow(self):
         self.api.jobs = []
-        self.assert_wait("successful gate")
+        self.assert_wait("successful dev gate")
 
     def test_ci_provenance_rejects_other_revision_repo_event_or_workflow(self):
         changes = [{"head_sha": BASE}, {"event": "push"}, {"path": ".github/workflows/fake.yml"},
@@ -326,12 +332,27 @@ class AutoMergeTests(unittest.TestCase):
         self.assert_wait("Update your branch")
 
     def test_changed_security_policy_and_renames_require_maintainer(self):
-        for item in [{"filename": ".github/workflows/ci.yml"},
+        for item in [{"filename": ".github/workflows/dev-ci.yml"},
                      {"filename": "src/safe.py", "previous_filename": ".github/scripts/check.py"},
                      {"filename": "nested/AGENTS.md"}, {"filename": "CODEOWNERS"}]:
             with self.subTest(item=item):
-                self.api.files = [item]
-                self.assert_wait("Maintainer merge required")
+                self.api.files = [{"status": "renamed" if "previous_filename" in item else "modified", **item}]
+                self.assert_wait("requires maintainer review")
+
+    def test_safety_requires_current_trusted_status_even_with_green_ci(self):
+        status = self.api.safety_status[0]
+        for statuses, reason in [([], "trusted PR safety status"),
+                                 ([{**status, "state": "failure"}], "PR safety is failure"),
+                                 ([{**status, "description": "Passed for an old base"}], "current dev base"),
+                                 ([{**status, "creator": {"login": "contributor"}}], "must come from GitHub Actions")]:
+            with self.subTest(statuses=statuses):
+                self.api.safety_status = statuses
+                self.assert_wait(reason)
+
+    def test_green_status_cannot_override_unsafe_diff(self):
+        self.api.files = [{"filename": ".gitignore", "status": "added", "additions": 1, "deletions": 0,
+                           "patch": "@@ -0,0 +1 @@\n+example" + " " * 100 + "hidden text"}]
+        self.assert_wait("wide gap")
 
     def test_incomplete_file_listing_is_an_error_not_an_approval(self):
         self.api.pr["changed_files"] = 2
@@ -376,6 +397,27 @@ class AutoMergeTests(unittest.TestCase):
              "check_run_url": f"https://api.github.com/repos/{REPO}/check-runs/{check['id']}"}
             for check in records]
         return records
+
+    def test_main_ci_results_are_advisory_for_dev_integration(self):
+        self.add_action_run(101, [(200, "failure")])
+        self.api.extra_runs[101].update(path=merger.MAIN_CI_PATH, conclusion="failure")
+        self.assertEqual(self.bot.checks(self.api.pr), [])
+
+    def test_failed_dev_ci_still_blocks_dev_integration(self):
+        self.add_action_run(101, [(200, "failure")])
+        self.api.extra_runs[101]["path"] = merger.CI_PATH
+        self.assertTrue(self.bot.checks(self.api.pr))
+
+    def test_other_failed_workflow_still_blocks_dev_integration(self):
+        self.add_action_run(101, [(200, "failure")])
+        self.api.extra_runs[101]["path"] = ".github/workflows/other.yml"
+        self.assertTrue(self.bot.checks(self.api.pr))
+
+    def test_main_ci_failure_is_not_ignored_for_a_main_policy(self):
+        self.add_action_run(101, [(200, "failure")])
+        self.api.extra_runs[101]["path"] = merger.MAIN_CI_PATH
+        self.bot.default_branch = "main"
+        self.assertTrue(self.bot.checks(self.api.pr))
 
     def test_new_workflow_run_supersedes_failed_suite_even_with_larger_old_check_id(self):
         self.add_action_run(100, [(900, "failure")])
@@ -541,6 +583,46 @@ class AutoMergeTests(unittest.TestCase):
             self.assertNotIn(forbidden, source)
         self.assertIn("github.workflow_sha", source)
 
+
+
+class DevelopmentIntegrationTests(unittest.TestCase):
+    def setUp(self):
+        self.api = FakeGitHub()
+        self.policy = Mock()
+        self.policy.decision.return_value = (True, "assigned")
+        self.bot = merger.AutoMerge(self.api, self.policy, "dev")
+
+    def test_main_promotion_cannot_be_automatically_merged(self):
+        self.api.pr["base"]["ref"] = "main"
+        proof, reasons = self.bot.inspect(self.api.pr)
+        self.assertIsNone(proof)
+        self.assertTrue(any("dev" in reason for reason in reasons))
+        self.assertEqual(self.api.writes, [])
+        self.policy.decision.assert_not_called()
+
+    def test_dev_merge_requires_the_dev_ci_workflow(self):
+        self.api.run["path"] = ".github/workflows/ci.yml"
+        _, reasons = self.bot.current_ci(self.api.pr)
+        self.assertTrue(any("CI has not registered" in reason for reason in reasons))
+        self.assertEqual(self.api.writes, [])
+
+    def test_merged_dev_pr_completes_only_its_assigned_issue(self):
+        self.api.pr.update(state="closed", merged=True,
+                           merged_at="2026-11-25T12:00:00Z", merge_commit_sha=BASE)
+        self.api.pr["body"] = "Closes #42"
+        result = merger.IssueCompletion(self.api, "dev").process(1)
+        self.assertIn("COMPLETED", result)
+        self.assertEqual(self.api.issue["state_reason"], "completed")
+        self.assertEqual(self.api.issue["assignees"], [{"login": "alice"}])
+
+    def test_main_promotion_cannot_complete_a_dev_issue(self):
+        self.api.pr.update(state="closed", merged=True,
+                           merged_at="2026-11-25T12:00:00Z", merge_commit_sha=BASE)
+        self.api.pr["base"]["ref"] = "main"
+        self.api.pr["body"] = "Closes #42"
+        merger.IssueCompletion(self.api, "dev").process(1)
+        self.assertEqual(self.api.issue["state"], "open")
+        self.assertEqual(self.api.writes, [])
 
 if __name__ == "__main__":
     unittest.main()

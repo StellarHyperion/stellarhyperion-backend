@@ -30,7 +30,9 @@ import {
   evaluateCctpContractIdentity,
   inspectCctpMessage,
   inspectCctpPayment,
+  inspectCctpReplacementEquivalence,
   type CctpProofEvidence,
+  type CctpVerificationContext,
   type CctpContractRole,
   type CctpContractObservation,
   type ExpectedCctpTransfer,
@@ -249,12 +251,10 @@ export async function inspectCctpDelivery(
     identity: NonNullable<ReturnType<typeof cctpMessageIdentity>>;
     message: Extract<ReturnType<typeof inspectCctpMessage>, { failure: null }>;
   }[] = [];
+  const sameNonceFailures = new Map<string, CctpVerificationFailure>();
+  const sameNonceMessages = new Map<string, Hex[]>();
   let firstFailure: CctpVerificationFailure | null = null;
   for (const candidate of candidates) {
-    if (!candidate.forwardTxHash) {
-      firstFailure ??= "forward_tx_missing";
-      continue;
-    }
     if (!candidate.messageBytes) {
       firstFailure ??= "message_missing";
       continue;
@@ -268,17 +268,29 @@ export async function inspectCctpDelivery(
     }
     const raw = candidate.messageBytes as Hex;
     const identity = cctpMessageIdentity(raw);
+    if (!identity) {
+      firstFailure ??= "invalid_message";
+      continue;
+    }
     if (
-      !identity ||
       (candidate.messageNonce != null && candidate.messageNonce.toLowerCase() !== identity.nonce) ||
       (candidate.messageDigest != null && candidate.messageDigest.toLowerCase() !== identity.digest)
     ) {
+      sameNonceFailures.set(identity.nonce, "invalid_message");
       firstFailure ??= "invalid_message";
       continue;
     }
     const message = inspectCctpMessage(raw, expected);
     if (message.failure !== null) {
+      sameNonceFailures.set(identity.nonce, message.failure);
       firstFailure ??= message.failure;
+      continue;
+    }
+    const sameNonce = sameNonceMessages.get(identity.nonce) ?? [];
+    sameNonce.push(raw);
+    sameNonceMessages.set(identity.nonce, sameNonce);
+    if (!candidate.forwardTxHash) {
+      firstFailure ??= "forward_tx_missing";
       continue;
     }
     matches.push({ candidate, raw, identity, message });
@@ -287,8 +299,25 @@ export async function inspectCctpDelivery(
   // to choose between two complete matches. Keeping that ambiguity unverified prevents a burn
   // from being associated with the wrong transfer on replay.
   if (matches.length === 0) return failed(firstFailure ?? "invalid_message");
-  if (matches.length > 1) return failed("invalid_message");
-  const match = matches[0];
+  const messageNonce = matches[0]?.identity.nonce;
+  if (!messageNonce) return failed(firstFailure ?? "invalid_message");
+  if (matches.some((candidate) => candidate.identity.nonce !== messageNonce))
+    return failed("invalid_message");
+  if (new Set(matches.map(({ identity }) => identity.digest)).size !== matches.length)
+    return failed("invalid_message");
+  const sameNonceFailure = sameNonceFailures.get(messageNonce);
+  if (sameNonceFailure !== undefined) return failed(sameNonceFailure);
+  const original = matches[0];
+  if (!original) return failed(firstFailure ?? "invalid_message");
+  for (const raw of sameNonceMessages.get(messageNonce) ?? []) {
+    if (raw.toLowerCase() === original.raw.toLowerCase()) continue;
+    const equivalence = inspectCctpReplacementEquivalence(original.raw, raw);
+    if (!equivalence.equivalent) return failed(equivalence.failure);
+  }
+  // Prefer the provider's non-expired candidate as the receipt lookup hint. The receipt and
+  // exact MessageReceived/mint checks below remain the only delivery authority.
+  const match =
+    matches.filter(({ candidate }) => candidate.status !== "expired").at(-1) ?? matches.at(-1);
   if (match === undefined) return failed(firstFailure ?? "invalid_message");
   const { candidate, raw, identity, message } = match;
   const forwardTxHash = candidate.forwardTxHash;
@@ -466,9 +495,45 @@ export async function inspectCctpDelivery(
         messageNonce: identity.nonce,
         messageDigest: identity.digest,
         messageBytes: raw,
+        receiptLogIndex: paymentResult.receiptLogIndex,
         token: token.address.toLowerCase(),
         recipient: expected.recipient.toLowerCase(),
         amount: message.amount,
+        verificationContext: {
+          schema: "cctp-proof-verification/v1",
+          chainId: destination.chainId,
+          sourceDomain: 27,
+          destinationDomain: expected.destinationDomain,
+          sourceToken: expected.sourceToken,
+          sourceAdapter: expected.sourceAdapter,
+          sourceMessenger: expected.sourceMessenger,
+          destinationMessenger: expected.destinationMessenger,
+          messageTransmitter: expected.transmitter,
+          token: expected.token,
+          recipient: expected.recipient,
+          sourceAmount: expected.sourceAmount.toString(),
+          requiredConfirmations: destination.confirmations,
+          observedConfirmations: (head - receipt.blockNumber + 1n).toString(),
+          contractObservations: observations,
+          contractBaselines: observations.flatMap((observation) => {
+            const baseline = baselines.get(observation.role);
+            return baseline === undefined
+              ? []
+              : [
+                  {
+                    role: observation.role,
+                    address: baseline.address,
+                    codeHash: baseline.codeHash,
+                  },
+                ];
+          }),
+          receiptChecks: [
+            "successful_transaction",
+            "canonical_block_hash",
+            "exact_message_received_event",
+            "native_usdc_mint_from_zero_address",
+          ],
+        } satisfies CctpVerificationContext,
         sourceBinding,
       };
 
@@ -531,7 +596,7 @@ export async function revalidateCctpDeliveryProofs(
   const { rows } = await db.query(
     `SELECT id, transfer_id, destination_chain, tx_hash, block_number, block_hash,
             mint_log_index, message_nonce, message_digest, message_bytes, token, recipient,
-            amount::text, source_binding
+            amount::text, source_binding, receipt_log_index, verification_context
        FROM cctp_delivery_evidence WHERE status = 'canonical'
       ORDER BY last_revalidated_at NULLS FIRST, block_number, id LIMIT $1`,
     [limit],
@@ -599,6 +664,8 @@ export async function revalidateCctpDeliveryProofs(
       result.storedEvidence.blockNumber === bigintOf(row, "block_number") &&
       result.storedEvidence.blockHash.toLowerCase() === text(row, "block_hash").toLowerCase() &&
       result.storedEvidence.mintLogIndex === Number(row.mint_log_index) &&
+      (row.receipt_log_index === null ||
+        result.storedEvidence.receiptLogIndex === Number(row.receipt_log_index)) &&
       result.storedEvidence.messageNonce.toLowerCase() ===
         text(row, "message_nonce").toLowerCase() &&
       result.storedEvidence.messageDigest.toLowerCase() ===

@@ -1,4 +1,8 @@
-import type { CctpFeeReconciliation, CctpVerificationFailure } from "../rails/types.js";
+import type {
+  CctpFeeReconciliation,
+  CctpMessageVersionReference,
+  CctpVerificationFailure,
+} from "../rails/types.js";
 import { RouteKind } from "@hyperion/protocol";
 import { bounded, safeString } from "../rails/axelar/gmp.js";
 /**
@@ -46,6 +50,7 @@ import {
 } from "../db/rows.js";
 import type { MaintenanceLeaseRow } from "../db/rows.js";
 import type { RailRetryClass } from "../rails/types.js";
+import type { CctpVerificationContext } from "../rails/cctp/events.js";
 
 /** Where on a chain a row was observed. One shape for a ledger and for a block. */
 export interface Position {
@@ -452,6 +457,7 @@ export interface AttestationRow {
   readonly nextAttemptAt: Date | null;
   readonly retryClass: RailRetryClass | null;
   readonly diagnostics?: readonly VerificationDiagnostic[];
+  readonly cctpMessageVersions?: readonly CctpMessageVersionReference[];
   readonly itsVerificationState?: "receipt_unavailable" | "payout_unverified" | "verified" | null;
   readonly verificationFailure?: CctpVerificationFailure | null;
 }
@@ -504,6 +510,8 @@ export interface CctpDeliveryEvidenceRow {
   readonly messageNonce: string;
   readonly messageDigest: string;
   readonly messageBytes: string;
+  readonly receiptLogIndex: number;
+  readonly verificationContext: CctpVerificationContext;
   readonly token: string;
   readonly recipient: string;
   readonly amount: bigint;
@@ -543,7 +551,7 @@ export async function writeCctpDeliveryEvidence(
     throw new Error("CCTP verified source binding changed before proof admission.");
 
   await db.query(
-    `UPDATE cctp_delivery_evidence SET status = 'superseded'
+    `UPDATE cctp_delivery_evidence SET status = 'superseded', last_revalidated_at = now()
       WHERE transfer_id = $1 AND status = 'canonical'
         AND (tx_hash, mint_log_index) IS DISTINCT FROM ($2, $3)`,
     [row.transferId.toString(), row.txHash, row.mintLogIndex],
@@ -552,8 +560,9 @@ export async function writeCctpDeliveryEvidence(
     `INSERT INTO cctp_delivery_evidence
        (transfer_id, destination_chain, status, tx_hash, block_number, block_hash,
         mint_log_index, message_nonce, message_digest, message_bytes, token, recipient, amount,
-        source_binding, last_revalidated_at)
-     VALUES ($1, $2, 'canonical', $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13::jsonb, now())
+        source_binding, receipt_log_index, verification_context, last_revalidated_at)
+     VALUES ($1, $2, 'canonical', $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13::jsonb,
+             $14, $15::jsonb, now())
      ON CONFLICT (transfer_id, tx_hash, mint_log_index) DO UPDATE
        SET status = 'canonical',
            destination_chain = EXCLUDED.destination_chain,
@@ -566,6 +575,10 @@ export async function writeCctpDeliveryEvidence(
            recipient = EXCLUDED.recipient,
            amount = EXCLUDED.amount,
            source_binding = EXCLUDED.source_binding,
+           receipt_log_index = EXCLUDED.receipt_log_index,
+           verification_context = COALESCE(
+             cctp_delivery_evidence.verification_context, EXCLUDED.verification_context
+           ),
            last_revalidated_at = now()
      RETURNING id`,
     [
@@ -582,6 +595,8 @@ export async function writeCctpDeliveryEvidence(
       row.recipient,
       row.amount.toString(),
       JSON.stringify(row.sourceBinding),
+      row.receiptLogIndex,
+      JSON.stringify(row.verificationContext),
     ],
   );
   const id = rows[0]?.id;
@@ -836,8 +851,9 @@ export async function writeAttestation(db: Queryable, row: AttestationRow): Prom
   await db.query(
     `INSERT INTO rail_attestation
        (transfer_id, route, status, rail_status, rail_reference, attested_at, last_checked_at,
-        check_failures, last_error, next_attempt_at, retry_class, retry_attempts, diagnostics, verification_failure, its_verification_state)
-     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15)
+          check_failures, last_error, next_attempt_at, retry_class, retry_attempts, diagnostics,
+          verification_failure, its_verification_state, cctp_message_versions)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16::jsonb)
      ON CONFLICT (transfer_id) DO UPDATE
        SET status = EXCLUDED.status,
            rail_status = COALESCE(EXCLUDED.rail_status, rail_attestation.rail_status),
@@ -854,6 +870,21 @@ export async function writeAttestation(db: Queryable, row: AttestationRow): Prom
            retry_class = EXCLUDED.retry_class,
            diagnostics = CASE WHEN EXCLUDED.its_verification_state IS NULL THEN rail_attestation.diagnostics ELSE EXCLUDED.diagnostics END,
            its_verification_state = COALESCE(EXCLUDED.its_verification_state, rail_attestation.its_verification_state),
+           cctp_message_versions = (
+             SELECT COALESCE(jsonb_agg(selected.value ORDER BY
+               selected.value->>'messageNonce', selected.value->>'messageDigest',
+               selected.value->>'attestationDigest'), '[]'::jsonb)
+             FROM (
+               SELECT DISTINCT ON (
+                 item.value->>'messageDigest', item.value->>'attestationDigest'
+               ) item.value
+               FROM jsonb_array_elements(
+                 rail_attestation.cctp_message_versions || EXCLUDED.cctp_message_versions
+               ) AS item(value)
+               ORDER BY item.value->>'messageDigest', item.value->>'attestationDigest',
+                        item.value->>'observedAt' DESC
+             ) AS selected
+           ),
            verification_failure = EXCLUDED.verification_failure,
            updated_at = now()`,
     [
@@ -872,6 +903,7 @@ export async function writeAttestation(db: Queryable, row: AttestationRow): Prom
       JSON.stringify(normalizeVerificationDiagnostics(row.diagnostics ?? [])),
       row.verificationFailure ?? null,
       row.itsVerificationState ?? null,
+      JSON.stringify(row.cctpMessageVersions ?? []),
     ],
   );
 }
@@ -879,6 +911,7 @@ export async function writeAttestation(db: Queryable, row: AttestationRow): Prom
 export const MAINTENANCE_JOBS = {
   railAttestationRetention: "rail_attestation_retention",
   routeHealthCompaction: "route_health_compaction",
+  cctpProofRetention: "cctp_proof_retention",
 } as const;
 
 export type MaintenanceJobName = (typeof MAINTENANCE_JOBS)[keyof typeof MAINTENANCE_JOBS];
@@ -932,6 +965,11 @@ function validateMaintenanceOptions(options: RunMaintenanceJobOptions): {
     throw new RangeError("Maintenance olderThanDays must be a non-negative finite number.");
   if (olderThanDays > 100_000)
     throw new RangeError("Maintenance olderThanDays exceeds the supported retention range.");
+  if (
+    options.jobName === MAINTENANCE_JOBS.cctpProofRetention &&
+    (olderThanDays < 1 || olderThanDays > 36_500)
+  )
+    throw new RangeError("CCTP proof retention must be between 1 and 36500 days.");
   if (!Number.isInteger(batchSize) || batchSize < 1 || batchSize > MAX_MAINTENANCE_BATCH_SIZE)
     throw new RangeError(
       `Maintenance batchSize must be between 1 and ${MAX_MAINTENANCE_BATCH_SIZE}.`,
@@ -1086,6 +1124,41 @@ async function runMaintenanceBatch(
                   )
              )`,
           [ids.map(String)],
+        );
+        rowsPruned = deleted.rowCount;
+      } else {
+        rowsPruned = 0;
+      }
+    } else if (options.jobName === MAINTENANCE_JOBS.cctpProofRetention) {
+      const selected = await tx.query(
+        `SELECT id
+           FROM cctp_delivery_evidence
+          WHERE status IN ('orphaned', 'superseded')
+            AND COALESCE(last_revalidated_at, verified_at) < $1
+            AND id > $2
+            AND NOT EXISTS (
+              SELECT 1 FROM inbound_delivery d
+               WHERE d.cctp_evidence_id = cctp_delivery_evidence.id
+                 AND d.delivered = true
+            )
+          ORDER BY id
+          LIMIT $3
+          FOR UPDATE SKIP LOCKED`,
+        [cutoff, cursor.toString(), values.batchSize],
+      );
+      ids = selected.rows.map((row) => bigintOf(row, "id"));
+      if (ids.length > 0) {
+        const deleted = await tx.query(
+          `DELETE FROM cctp_delivery_evidence e
+            USING unnest($1::bigint[]) AS candidate(id)
+           WHERE e.id = candidate.id
+             AND e.status IN ('orphaned', 'superseded')
+             AND COALESCE(e.last_revalidated_at, e.verified_at) < $2
+             AND NOT EXISTS (
+               SELECT 1 FROM inbound_delivery d
+                WHERE d.cctp_evidence_id = e.id AND d.delivered = true
+             )`,
+          [ids.map(String), cutoff],
         );
         rowsPruned = deleted.rowCount;
       } else {

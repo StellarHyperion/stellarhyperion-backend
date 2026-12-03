@@ -1,8 +1,6 @@
 name: testnet-indexer
 
 on:
-  schedule:
-    - cron: "*/5 * * * *"
   workflow_dispatch:
   push:
     branches: [main]
@@ -119,6 +117,7 @@ jobs:
       NPM_CONFIG_IGNORE_SCRIPTS: "true"
       HYPERION_NETWORK: testnet
       HYPERION_DEPLOYMENTS_FILE: ./deployments/testnet.json
+      HYPERION_DATABASE_ENV: production
       INDEXER_ENABLED: "true"
       RAILS_ENABLED: "true"
       KEEPER_ENABLED: "false"
