@@ -54,7 +54,7 @@
     "viem": "^2.58.2"
   },
   "devDependencies": {
-    "@electric-sql/pglite": "^0.5.17",
+    "@electric-sql/pglite": "^0.6.1",
     "@types/ioredis": "^5.0.0",
     "@types/node": "^26.6.6",
     "@types/pg": "^8.15.6",
