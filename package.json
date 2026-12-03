@@ -65,6 +65,8 @@
     "vitest": "^5.1.1"
   },
   "overrides": {
+    "cross-spawn": "7.1.0",
+    "ws": "8.23.0",
     "node-pg-migrate": {
       "glob": "14.0.6"
     },
