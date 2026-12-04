@@ -162,6 +162,32 @@ describe("HTTP queries against the migrated PostgreSQL schema", () => {
       "0x6ef8032ffe4943f27388172549f6700f18bb8b38",
     );
   });
+  it("refuses an ambiguous transaction hash even with a previously valid ETag", async () => {
+    const url = "/v1/transfers/by-tx/source-hash";
+    const original = await app.inject(url);
+    expect(original.statusCode).toBe(200);
+    expect(original.headers.etag).toBeDefined();
+
+    const { rows } = await pg.query<{ id: string }>(`
+      INSERT INTO outbound_transfer
+        (id,origin_chain,route,nonce,sender,token,gross_amount,fee,net_amount,
+         destination_chain,destination,origin_block,origin_tx)
+      VALUES (9001,'stellar-testnet',1,43,'Gsender','USDC',10000000,30000,9970000,
+              'sepolia','0x0000000000000000000000006ef8032ffe4943f27388172549f6700f18bb8b38',123,'source-hash')
+      RETURNING id
+    `);
+    try {
+      const response = await app.inject({
+        url,
+        headers: { "if-none-match": original.headers.etag },
+      });
+      expect(response.statusCode).toBe(409);
+      expect(response.json().error).toBe("ambiguous_transfer");
+      expect(response.headers.etag).toBeUndefined();
+    } finally {
+      await pg.query("DELETE FROM outbound_transfer WHERE id = $1", [rows[0]?.id]);
+    }
+  });
   it("looks up canonical bulk identities without nonce collisions and reports per-item availability", async () => {
     const routerA = "0x0000000000000000000000000000000000000001";
     const routerB = "0x0000000000000000000000000000000000000002";
