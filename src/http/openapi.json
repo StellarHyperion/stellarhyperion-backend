@@ -110,6 +110,7 @@
         "operationId": "getTransferByTransaction",
         "tags": ["Transfers"],
         "summary": "Get a transfer by source or destination transaction hash",
+        "description": "Returns HTTP 409 when the hash matches multiple indexed records. Use the transfer id to request a specific record.",
         "parameters": [
           { "name": "txHash", "in": "path", "required": true, "schema": { "type": "string" } },
           { "$ref": "#/components/parameters/SchemaVersionHeader" },
@@ -120,6 +121,7 @@
           "304": { "description": "The transfer has not changed; see the ETag response header." },
           "400": { "$ref": "#/components/responses/Error" },
           "404": { "$ref": "#/components/responses/Error" },
+          "409": { "$ref": "#/components/responses/Error" },
           "429": { "$ref": "#/components/responses/Error" },
           "500": { "$ref": "#/components/responses/Error" },
           "503": { "$ref": "#/components/responses/Error" },

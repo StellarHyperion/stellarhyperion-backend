@@ -86,8 +86,11 @@ jobs:
   supply-chain:
     needs: pr-safety-preflight
     uses: ./.github/workflows/supply-chain.yml
+    with:
+      development: true
 
   pr-description:
+    if: github.event_name == 'pull_request'
     needs: pr-safety-preflight
     uses: ./.github/workflows/pr-description.yml
 
@@ -146,9 +149,14 @@ jobs:
           FAST_CHECKS: ${{ needs.fast-checks.result }}
           SUPPLY_CHAIN: ${{ needs.supply-chain.result }}
           PR_DESCRIPTION: ${{ needs.pr-description.result }}
+          REQUIRE_PR_DESCRIPTION: ${{ github.event_name == 'pull_request' }}
         run: |
           set -eu
           test "$PR_SAFETY_PREFLIGHT" = success
           test "$FAST_CHECKS" = success
           test "$SUPPLY_CHAIN" = success
-          test "$PR_DESCRIPTION" = success
+          if [ "$REQUIRE_PR_DESCRIPTION" = true ]; then
+            test "$PR_DESCRIPTION" = success
+          else
+            test "$PR_DESCRIPTION" = skipped
+          fi

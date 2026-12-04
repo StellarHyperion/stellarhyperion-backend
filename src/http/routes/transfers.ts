@@ -720,10 +720,16 @@ export function registerTransferRoutes(app: FastifyInstance, deps: ServerDeps): 
       const { rows } = await requestQuery(
         request,
         db,
-        `${TRANSFER_QUERY} WHERE t.origin_tx = $1 OR d.destination_tx = $1 LIMIT 1`,
+        `${TRANSFER_QUERY} WHERE t.origin_tx = $1 OR d.destination_tx = $1 LIMIT 2`,
         [txHash],
       );
 
+      if (rows.length > 1) {
+        return reply.code(409).send({
+          error: "ambiguous_transfer",
+          message: "Multiple indexed records match this transaction. Look up the transfer by id.",
+        });
+      }
       const row = rows[0];
       if (row === undefined) {
         return reply.code(404).send({
