@@ -33,7 +33,7 @@ jobs:
     steps:
       - name: Restrict safety verification network access
         if: github.event_name == 'pull_request'
-        uses: step-security/harden-runner@aebdcf6156ab6691adf63218240e476564a1ed4c
+        uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab
         with:
           egress-policy: block
           disable-sudo-and-containers: true
@@ -106,7 +106,7 @@ jobs:
         run: test "$TARGET_REF" = dev || test "$TARGET_REF" = refs/heads/dev
 
       - name: Restrict check network access
-        uses: step-security/harden-runner@aebdcf6156ab6691adf63218240e476564a1ed4c
+        uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab
         with:
           egress-policy: block
           disable-sudo-and-containers: true
@@ -126,7 +126,7 @@ jobs:
           persist-credentials: false
 
       - name: Set up Node.js 22
-        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
         with:
           node-version: 22.22.1
 
