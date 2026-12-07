@@ -46,7 +46,7 @@
     "@stellar/stellar-sdk": "^17.4.0",
     "bullmq": "^6.7.8",
     "fastify": "^5.12.8",
-    "ioredis": "^6.0.0",
+    "ioredis": "^6.1.1",
     "node-pg-migrate": "^9.0.0",
     "pg": "^8.16.3",
     "pino": "^10.4.0",
