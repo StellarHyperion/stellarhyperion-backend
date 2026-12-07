@@ -77,7 +77,7 @@ jobs:
       NPM_CONFIG_IGNORE_SCRIPTS: "true"
     steps:
       - name: Restrict build network access
-        uses: step-security/harden-runner@aebdcf6156ab6691adf63218240e476564a1ed4c # verified upstream v2 snapshot
+        uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # verified upstream v2 snapshot
         with:
           egress-policy: block
           disable-sudo-and-containers: true
@@ -93,7 +93,7 @@ jobs:
         with:
           ref: ${{ github.sha }}
           persist-credentials: false
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 22.22.1
       - name: Install and build without runtime credentials
@@ -126,7 +126,7 @@ jobs:
       HTTP_PORT: "8080"
     steps:
       - name: Monitor runtime egress
-        uses: step-security/harden-runner@aebdcf6156ab6691adf63218240e476564a1ed4c # verified upstream v2 snapshot
+        uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # verified upstream v2 snapshot
         with:
           egress-policy: audit
           disable-sudo-and-containers: true
@@ -134,7 +134,7 @@ jobs:
         with:
           ref: ${{ github.sha }}
           persist-credentials: false
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 22.22.1
       - name: Install locked production dependencies without hooks or secrets
