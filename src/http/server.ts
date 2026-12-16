@@ -15,7 +15,12 @@ import { registerHealthRoutes } from "./routes/health.js";
 import { registerMetricsRoutes } from "./routes/metrics.js";
 import { registerRouteHealthRoutes } from "./routes/routes.js";
 import { registerTransferRoutes } from "./routes/transfers.js";
-import { RequestBudgetExceededError } from "./request-budget.js";
+import {
+  attachServerShutdown,
+  PUBLIC_READ_BUDGET_MS,
+  RequestBudgetExceededError,
+  RequestShutdownError,
+} from "./request-budget.js";
 import { openApiDocument } from "./openapi.js";
 
 export const DEFAULT_RATE_LIMIT_MAX = 120;
@@ -131,6 +136,12 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
     logController: new LogController({ disableRequestLogging: deps.config.nodeEnv === "test" }),
     bodyLimit: 64 * 1024,
   });
+
+  const drainTimeoutMs =
+    Number.isSafeInteger(deps.config.shutdownTimeoutMs) && deps.config.shutdownTimeoutMs > 0
+      ? deps.config.shutdownTimeoutMs
+      : PUBLIC_READ_BUDGET_MS;
+  attachServerShutdown(app, drainTimeoutMs);
 
   // Preserve legacy fields while adding a stable category and bounded public message.
   app.addHook("onSend", (request, reply, payload, done) => {
@@ -277,6 +288,12 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
         message: "The public read exceeded its request budget.",
         requestId: request.id,
       });
+      return;
+    }
+    if (error instanceof RequestShutdownError) {
+      void reply
+        .code(error.statusCode)
+        .send(errorEnvelope("unavailable", "the service is temporarily unavailable", request.id));
       return;
     }
     const status = error.statusCode ?? 500;

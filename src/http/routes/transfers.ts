@@ -22,8 +22,14 @@ import type { AppConfig } from "../../config/config.js";
  */
 import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
 
-import type { Database } from "../../db/pool.js";
-import { requestQuery, PUBLIC_READ_BUDGET_MS } from "../request-budget.js";
+import type { Database, Queryable } from "../../db/pool.js";
+import {
+  onServerShutdown,
+  PUBLIC_READ_BUDGET_MS,
+  requestQuery,
+  requestShutdownSignal,
+  RequestShutdownError,
+} from "../request-budget.js";
 import {
   encodeStreamCursor,
   decodeStreamCursor,
@@ -760,12 +766,15 @@ export function registerTransferRoutes(app: FastifyInstance, deps: ServerDeps): 
   ) => {
     const version = negotiateSchemaVersion(request, reply);
     if (version === null) return;
+    const shutdownSignal = requestShutdownSignal(request);
+    if (shutdownSignal?.aborted) throw new RequestShutdownError();
     const { id } = request.params;
     const initial = await queryTransferById(request, id);
     if (initial === null)
       return reply.code(404).send({ error: "not_found", message: "Transfer not found." });
-    const reads = {
-      query: (sql: string, params?: readonly unknown[]) => requestQuery(request, db, sql, params),
+    const reads: Queryable = {
+      query: (sql, params, options) =>
+        requestQuery(request, db, sql, params, PUBLIC_READ_BUDGET_MS, options?.signal),
     };
     const latest = await latestStreamTransition(reads, id);
     let afterId = latest;
@@ -791,6 +800,7 @@ export function registerTransferRoutes(app: FastifyInstance, deps: ServerDeps): 
         return reply.code(409).send({ error: error.code, message: error.message, resync: true });
       }
     }
+    if (shutdownSignal?.aborted) throw new RequestShutdownError();
     reply.hijack();
     reply.raw.writeHead(200, {
       "Content-Type": "text/event-stream",
@@ -800,31 +810,50 @@ export function registerTransferRoutes(app: FastifyInstance, deps: ServerDeps): 
       "X-API-Schema-Version": version,
       Vary: "X-API-Schema-Version",
     });
-    let closed = false;
-    let polling = false;
-    let pollTimer: ReturnType<typeof setInterval> | null = null;
-    let heartbeatTimer: ReturnType<typeof setInterval> | null = null;
+    const stream: {
+      closed: boolean;
+      polling: boolean;
+      pollTimer: ReturnType<typeof setInterval> | null;
+      heartbeatTimer: ReturnType<typeof setInterval> | null;
+      cancelWrite: (() => void) | null;
+      removeShutdown: () => void;
+    } = {
+      closed: false,
+      polling: false,
+      pollTimer: null,
+      heartbeatTimer: null,
+      cancelWrite: null,
+      removeShutdown: () => undefined,
+    };
     const cleanup = () => {
-      if (closed) return;
-      closed = true;
-      if (pollTimer !== null) clearInterval(pollTimer);
-      if (heartbeatTimer !== null) clearInterval(heartbeatTimer);
+      if (stream.closed) return;
+      stream.closed = true;
+      if (stream.pollTimer !== null) clearInterval(stream.pollTimer);
+      if (stream.heartbeatTimer !== null) clearInterval(stream.heartbeatTimer);
+      stream.cancelWrite?.();
+      stream.cancelWrite = null;
+      stream.removeShutdown();
       reply.raw.off("close", cleanup);
       reply.raw.off("error", cleanup);
     };
     const end = () => {
       cleanup();
-      if (!reply.raw.destroyed && !reply.raw.writableEnded) reply.raw.end();
+      if (!reply.raw.destroyed && !reply.raw.writableEnded) {
+        if (reply.raw.writableNeedDrain) reply.raw.destroy();
+        else reply.raw.end();
+      }
     };
     reply.raw.once("close", cleanup);
     reply.raw.once("error", cleanup);
+    stream.removeShutdown = onServerShutdown(request, end);
     const write = async (chunk: string) => {
-      if (closed || reply.raw.destroyed || reply.raw.writableEnded)
+      if (stream.closed || reply.raw.destroyed || reply.raw.writableEnded)
         throw new Error("Stream closed.");
       if (reply.raw.write(chunk)) return;
       await new Promise<void>((resolve, reject) => {
         const done = (error?: Error) => {
           clearTimeout(timer);
+          stream.cancelWrite = null;
           reply.raw.off("drain", drained);
           reply.raw.off("close", disconnected);
           if (error) reject(error);
@@ -839,6 +868,7 @@ export function registerTransferRoutes(app: FastifyInstance, deps: ServerDeps): 
         const timer = setTimeout(() => {
           done(new Error("Stream backpressure exceeded its budget."));
         }, PUBLIC_READ_BUDGET_MS);
+        stream.cancelWrite = disconnected;
         reply.raw.once("drain", drained);
         reply.raw.once("close", disconnected);
       });
@@ -875,15 +905,20 @@ export function registerTransferRoutes(app: FastifyInstance, deps: ServerDeps): 
       end();
       return;
     }
+    if (stream.closed || shutdownSignal?.aborted) {
+      end();
+      return;
+    }
     const intervals = transferStreamIntervals(request.query);
-    pollTimer = setInterval(() => {
-      if (closed || polling) return;
-      polling = true;
+    stream.pollTimer = setInterval(() => {
+      if (stream.closed || stream.polling) return;
+      stream.polling = true;
       void (async () => {
         try {
           await emitTransitions(await readStreamTransitions(reads, id, afterId));
+          if (stream.closed) return;
           const current = await queryTransferById(request, id);
-          if (current === null) {
+          if (stream.closed || current === null) {
             end();
             return;
           }
@@ -898,7 +933,7 @@ export function registerTransferRoutes(app: FastifyInstance, deps: ServerDeps): 
             end();
           }
         } catch (error) {
-          if (error instanceof StreamCursorError) {
+          if (!stream.closed && error instanceof StreamCursorError) {
             try {
               await event("resync", { error: error.code, message: error.message, resync: true });
             } catch {
@@ -907,19 +942,19 @@ export function registerTransferRoutes(app: FastifyInstance, deps: ServerDeps): 
           }
           end();
         } finally {
-          polling = false;
+          stream.polling = false;
         }
       })();
     }, intervals.poll);
-    heartbeatTimer = setInterval(() => {
-      if (closed || polling) return;
-      polling = true;
+    stream.heartbeatTimer = setInterval(() => {
+      if (stream.closed || stream.polling) return;
+      stream.polling = true;
       void write(": ping\n\n")
         .catch(() => {
           end();
         })
         .finally(() => {
-          polling = false;
+          stream.polling = false;
         });
     }, intervals.heartbeat);
   };
