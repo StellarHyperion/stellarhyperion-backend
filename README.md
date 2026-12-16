@@ -273,7 +273,9 @@ server-side safeguard. SSE uses opaque, transfer-scoped full-width history curso
 the client was disconnected, then emits the current `transfer_update` snapshot. Replay is bounded to
 100 transitions and cursors expire after 15 minutes. Invalid, expired or oversized replay windows return
 `409 cursor_expired` with `resync=true`; reconnect without the cursor. Slow clients wait for socket drain
-within a bounded budget, and disconnected clients stop polling.
+within a bounded budget, and disconnected clients stop polling. See
+[Live event-stream delivery](docs/live-event-stream-delivery.md) for `EventSource` and `fetch`
+client examples, reconnect and cursor-resync handling, and browser credentials assumptions.
 
 `npm run check` runs formatting, lint, type checking and tests. Schema/API regressions execute repository migrations in embedded PostgreSQL (PGlite). The full PostgreSQL integration suite requires `TEST_DATABASE_URL`; it is skipped when unset. Use `npm run build` for emitted production code.
 
@@ -307,6 +309,15 @@ Use `npm run evm:backfill -- start <operator> <chain> <from> <to>` on a trusted
 local machine with database access. The returned job ID supports `resume` and
 `cancel` commands with the same operator. Owner is audit metadata, not HTTP
 authentication. The public API exposes only bounded job status reads.
+
+`npm run evm:backfill -- export <chain> <from> <to>` writes a portable,
+versioned JSON backfill plan manifest containing the planned chain, deployment,
+inclusive block bounds and finality assumptions. `preview <manifest-file>` (or
+`import <manifest-file>`) validates that manifest against local configuration
+and prints the bounded range and page preview without creating a job, touching
+the database or making RPC calls. The manifest schema version is `1`; manifests
+from another chain, deployment, finality policy or unbounded/unsupported range
+are rejected.
 
 Jobs commit range progress in the same PostgreSQL transaction as their events.
 Stopping the process rolls back its unfinished range; resume uses the saved

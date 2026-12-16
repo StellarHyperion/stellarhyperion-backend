@@ -21,7 +21,7 @@ jobs:
     timeout-minutes: 3
     steps:
       - name: Restrict scheduler network access
-        uses: step-security/harden-runner@aebdcf6156ab6691adf63218240e476564a1ed4c
+        uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab
         with:
           egress-policy: block
           disable-sudo-and-containers: true
