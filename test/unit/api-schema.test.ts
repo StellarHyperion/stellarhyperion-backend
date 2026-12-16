@@ -846,7 +846,9 @@ describe("public response differential runner", () => {
     expect(first.statusCode).toBe(200);
     const seen = first.json().transfers.map((row: { id: string }) => row.id) as string[];
     expect(seen).toEqual(ids.slice(0, 2));
-    await insert(9206);
+    for (let nonce = 9206; nonce <= 9208; nonce += 1) {
+      await insert(nonce);
+    }
     let cursor = first.json().nextCursor as string | null;
     while (cursor !== null) {
       const next = await app.inject(
