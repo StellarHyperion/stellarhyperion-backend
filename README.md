@@ -310,6 +310,15 @@ local machine with database access. The returned job ID supports `resume` and
 `cancel` commands with the same operator. Owner is audit metadata, not HTTP
 authentication. The public API exposes only bounded job status reads.
 
+`npm run evm:backfill -- export <chain> <from> <to>` writes a portable,
+versioned JSON backfill plan manifest containing the planned chain, deployment,
+inclusive block bounds and finality assumptions. `preview <manifest-file>` (or
+`import <manifest-file>`) validates that manifest against local configuration
+and prints the bounded range and page preview without creating a job, touching
+the database or making RPC calls. The manifest schema version is `1`; manifests
+from another chain, deployment, finality policy or unbounded/unsupported range
+are rejected.
+
 Jobs commit range progress in the same PostgreSQL transaction as their events.
 Stopping the process rolls back its unfinished range; resume uses the saved
 next block without moving the live cursor. Ranges stay below the configured
