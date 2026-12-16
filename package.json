@@ -43,7 +43,7 @@
   "dependencies": {
     "@fastify/rate-limit": "^11.2.0",
     "@hyperion/protocol": "file:hyperion-protocol-0.1.0.tgz",
-    "@stellar/stellar-sdk": "^17.4.0",
+    "@stellar/stellar-sdk": "^17.5.0",
     "bullmq": "^6.7.8",
     "fastify": "^5.12.8",
     "ioredis": "^6.0.0",
