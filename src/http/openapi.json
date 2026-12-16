@@ -698,9 +698,21 @@
       },
       "TransferList": {
         "type": "object",
-        "required": ["transfers", "limit", "count", "nextCursor"],
+        "required": ["transfers", "filters", "limit", "count", "nextCursor"],
         "properties": {
           "transfers": { "type": "array", "items": { "$ref": "#/components/schemas/Transfer" } },
+          "filters": {
+            "type": "object",
+            "properties": {
+              "originChain": { "type": "string" },
+              "destinationChain": { "type": "string" },
+              "route": { "type": "integer", "minimum": 0, "maximum": 3 },
+              "sender": { "type": "string" },
+              "recipient": { "type": "string" },
+              "search": { "type": "string" }
+            },
+            "additionalProperties": false
+          },
           "limit": { "type": "integer" },
           "offset": { "type": "integer" },
           "count": { "type": "integer" },
