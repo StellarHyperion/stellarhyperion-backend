@@ -19,7 +19,7 @@
         "operationId": "getTransfersBulk",
         "tags": ["Transfers"],
         "summary": "Look up a bounded set of transfers by canonical source identities",
-        "description": "Each identity is scoped by source chain, emitting router, and full-width nonce. Results preserve input order and distinguish found transfers, indexed-but-missing transfers, and identities whose source history is unavailable.",
+        "description": "Each identity is scoped by source chain, emitting router, and full-width nonce. Results preserve input order and distinguish found transfers, indexed-but-missing transfers, and identities whose source history is unavailable. An empty identities array returns no results; duplicate identities are returned for each input occurrence but looked up once.",
         "parameters": [
           { "$ref": "#/components/parameters/SchemaVersionHeader" },
           { "$ref": "#/components/parameters/SchemaVersionQuery" }
@@ -34,7 +34,7 @@
                 "properties": {
                   "identities": {
                     "type": "array",
-                    "minItems": 1,
+                    "minItems": 0,
                     "maxItems": 50,
                     "items": { "$ref": "#/components/schemas/TransferIdentity" }
                   }
