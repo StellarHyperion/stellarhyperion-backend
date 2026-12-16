@@ -25,6 +25,15 @@ import { hyperionRouterAbi } from "@hyperion/protocol/abi";
 import { decodeEventLog } from "viem";
 import type { Hex } from "viem";
 import type { EvmClient, LogQuery, RawEvmLog } from "./client.js";
+import {
+  isEvmClientInstrumented,
+  markEvmReadRetried,
+  noteEvmReadAttempt,
+  observeEvmRead,
+  withoutEvmReadTelemetry,
+  type EvmProviderCategory,
+  type EvmReadTelemetry,
+} from "./telemetry.js";
 
 const MIN_PROVIDER_LOG_RANGE = 1n;
 const RANGE_LIMIT_ERROR =
@@ -44,15 +53,51 @@ export class EvmLogRangeLimitError extends Error {
   }
 }
 
+export interface EvmLogFetchTimingOptions {
+  readonly telemetry?: EvmReadTelemetry;
+  readonly provider?: EvmProviderCategory;
+  readonly now?: () => number;
+  readonly clock?: () => number;
+  readonly nowMs?: () => number;
+}
+
+export type EvmLogFetchOptions = EvmLogFetchTimingOptions;
+
 /** Split only provider result/range-limit failures; other RPC failures retain their original error. */
 export async function fetchEvmLogsAdaptive(
   client: Pick<EvmClient, "logs">,
   query: LogQuery,
   signal?: AbortSignal,
+  timing: EvmLogFetchTimingOptions = {},
 ): Promise<readonly RawEvmLog[]> {
   if (query.fromBlock > query.toBlock) throw new RangeError("EVM log range is reversed.");
   signal?.throwIfAborted();
+  if (timing.telemetry === undefined) {
+    return fetchEvmLogsAdaptiveInner(client, query, signal);
+  }
+  const clock = timing.now ?? timing.clock;
+  return observeEvmRead(
+    {
+      telemetry: timing.telemetry,
+      kind: "logs",
+      ...(timing.provider === undefined ? {} : { provider: timing.provider }),
+      ...(clock === undefined ? {} : { now: clock }),
+      ...(timing.nowMs === undefined ? {} : { nowMs: timing.nowMs }),
+    },
+    () =>
+      withoutEvmReadTelemetry(["logs"], () =>
+        fetchEvmLogsAdaptiveInner(client, query, signal),
+      ),
+  );
+}
+
+async function fetchEvmLogsAdaptiveInner(
+  client: Pick<EvmClient, "logs">,
+  query: LogQuery,
+  signal?: AbortSignal,
+): Promise<readonly RawEvmLog[]> {
   try {
+    if (!isEvmClientInstrumented(client)) noteEvmReadAttempt();
     const logs = await client.logs(query, signal);
     return uniqueSortedLogs(logs);
   } catch (error) {
@@ -62,8 +107,13 @@ export async function fetchEvmLogsAdaptive(
     const midpoint = query.fromBlock + (query.toBlock - query.fromBlock) / 2n;
     if (midpoint < query.fromBlock || midpoint >= query.toBlock)
       throw new EvmLogRangeLimitError(query.fromBlock, query.toBlock, error);
-    const left = await fetchEvmLogsAdaptive(client, { ...query, toBlock: midpoint }, signal);
-    const right = await fetchEvmLogsAdaptive(
+    markEvmReadRetried();
+    const left = await fetchEvmLogsAdaptiveInner(
+      client,
+      { ...query, toBlock: midpoint },
+      signal,
+    );
+    const right = await fetchEvmLogsAdaptiveInner(
       client,
       { ...query, fromBlock: midpoint + MIN_PROVIDER_LOG_RANGE },
       signal,

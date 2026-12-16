@@ -5,6 +5,13 @@ import { bigintOf, text, textOrNull } from "../../db/rows.js";
 import type { EvmWatchConfig } from "../../config/config.js";
 import { EvmWatcher } from "./watcher.js";
 import { viemClient, type EvmClient } from "./client.js";
+import {
+  EvmReadTelemetry,
+  type EvmProviderCategory,
+  type EvmProviderReadTelemetrySnapshot,
+} from "./telemetry.js";
+
+export * from "./telemetry.js";
 
 export type BackfillState = "queued" | "running" | "cancelled" | "completed" | "failed";
 export interface BackfillProgress {
@@ -364,15 +371,85 @@ function progress(row: Record<string, unknown> | undefined): BackfillProgress {
   };
 }
 
+export interface EvmBackfillManagerOptions {
+  readonly clientFactory?: (config: EvmWatchConfig) => EvmClient;
+  readonly telemetry?: EvmReadTelemetry;
+  readonly readTelemetry?: EvmReadTelemetry;
+  readonly provider?: EvmProviderCategory;
+  readonly providerCategory?: EvmProviderCategory;
+  readonly now?: () => number;
+  readonly clock?: () => number;
+  readonly nowMs?: () => number;
+}
+
+export type EvmBackfillTelemetryOptions = EvmBackfillManagerOptions;
+
 /** Mutation methods are local operator commands. Public HTTP exposes only bounded reads. */
 export class EvmBackfillManager {
+  private readonly configs: readonly EvmWatchConfig[];
+  private readonly db: Transactional;
+  private readonly logger: Logger;
+  private readonly clientFactory: (config: EvmWatchConfig) => EvmClient;
+  private readonly latencyTelemetry: EvmReadTelemetry;
+  private readonly providerOption: EvmProviderCategory | undefined;
+  private readonly clock: (() => number) | undefined;
+  private readonly nowMs: (() => number) | undefined;
+
   constructor(
-    private readonly configs: readonly EvmWatchConfig[],
-    private readonly db: Transactional,
-    private readonly logger: Logger,
-    private readonly clientFactory: (config: EvmWatchConfig) => EvmClient = (config) =>
-      viemClient(config.rpcUrls, { logger }),
-  ) {}
+    configs: readonly EvmWatchConfig[],
+    db: Transactional,
+    logger: Logger,
+    clientFactoryOrOptions?: ((config: EvmWatchConfig) => EvmClient) | EvmBackfillManagerOptions,
+    telemetryOrOptions?: EvmReadTelemetry | EvmBackfillManagerOptions,
+  ) {
+    this.configs = configs;
+    this.db = db;
+    this.logger = logger;
+    let options: EvmBackfillManagerOptions;
+    if (typeof clientFactoryOrOptions === "function") {
+      options =
+        telemetryOrOptions instanceof EvmReadTelemetry
+          ? { clientFactory: clientFactoryOrOptions, telemetry: telemetryOrOptions }
+          : { clientFactory: clientFactoryOrOptions, ...(telemetryOrOptions ?? {}) };
+    } else if (clientFactoryOrOptions !== undefined) {
+      options = clientFactoryOrOptions;
+    } else if (telemetryOrOptions instanceof EvmReadTelemetry) {
+      options = { telemetry: telemetryOrOptions };
+    } else {
+      options = telemetryOrOptions ?? {};
+    }
+    const telemetry = options.telemetry ?? options.readTelemetry ?? new EvmReadTelemetry();
+    this.latencyTelemetry = telemetry;
+    this.providerOption = options.provider ?? options.providerCategory;
+    this.clock = options.now ?? options.clock;
+    this.nowMs = options.nowMs;
+    this.clientFactory =
+      options.clientFactory ??
+      ((config) =>
+        viemClient(config.rpcUrls, {
+          logger: this.logger,
+          telemetry,
+          ...(this.providerOption === undefined ? {} : { provider: this.providerOption }),
+          ...(this.clock === undefined ? {} : { now: this.clock }),
+          ...(this.nowMs === undefined ? {} : { nowMs: this.nowMs }),
+        }));
+  }
+
+  get telemetry(): EvmReadTelemetry {
+    return this.latencyTelemetry;
+  }
+
+  get readTelemetry(): EvmReadTelemetry {
+    return this.latencyTelemetry;
+  }
+
+  telemetrySnapshot(): EvmProviderReadTelemetrySnapshot {
+    return this.latencyTelemetry.snapshot();
+  }
+
+  readTelemetrySnapshot(): EvmProviderReadTelemetrySnapshot {
+    return this.latencyTelemetry.snapshot();
+  }
 
   /** Build a portable manifest for a planned range without touching the database. */
   plan(chain: string, from: bigint, to: bigint): EvmBackfillPlanManifest {
@@ -479,6 +556,10 @@ export class EvmBackfillManager {
             client: this.clientFactory(config),
             db: pageDb,
             logger: this.logger,
+            telemetry: this.latencyTelemetry,
+            ...(this.providerOption === undefined ? {} : { provider: this.providerOption }),
+            ...(this.clock === undefined ? {} : { now: this.clock }),
+            ...(this.nowMs === undefined ? {} : { nowMs: this.nowMs }),
           });
           const applied = await watcher.backfillRange(next, end, signal);
           if (signal.aborted) throw new DOMException("cancelled", "AbortError");

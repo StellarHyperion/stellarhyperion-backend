@@ -1088,44 +1088,57 @@ export function registerTransferRoutes(app: FastifyInstance, deps: ServerDeps): 
         search,
       });
 
+      const effectiveFilters = {
+        ...(originChain === undefined ? {} : { originChain }),
+        ...(destinationChain === undefined ? {} : { destinationChain }),
+        ...(route === undefined ? {} : { route: Number(route) }),
+        ...(sender === undefined
+          ? {}
+          : { sender: sender.startsWith("0x") ? sender.toLowerCase() : sender }),
+        ...(recipient === undefined
+          ? {}
+          : {
+              recipient: recipient.startsWith("0x")
+                ? `0x${recipient.slice(2).padStart(64, "0")}`.toLowerCase()
+                : recipient,
+            }),
+        ...(search?.trim() ? { search: search.trim() } : {}),
+      };
+
       const conditions: string[] = [];
       const params: unknown[] = [];
 
-      if (originChain) {
-        params.push(originChain);
+      if (effectiveFilters.originChain) {
+        params.push(effectiveFilters.originChain);
         conditions.push(`t.origin_chain = $${String(params.length)}`);
       }
-      if (destinationChain) {
-        params.push(destinationChain);
+      if (effectiveFilters.destinationChain) {
+        params.push(effectiveFilters.destinationChain);
         conditions.push(`t.destination_chain = $${String(params.length)}`);
       }
-      if (route !== undefined) {
-        params.push(Number(route));
+      if (effectiveFilters.route !== undefined) {
+        params.push(effectiveFilters.route);
         conditions.push(`t.route = $${String(params.length)}`);
       }
-      if (sender) {
-        params.push(sender);
+      if (effectiveFilters.sender) {
+        params.push(effectiveFilters.sender);
         conditions.push(
-          sender.startsWith("0x")
+          effectiveFilters.sender.startsWith("0x")
             ? `lower(t.sender) = lower($${String(params.length)})`
             : `t.sender = $${String(params.length)}`,
         );
       }
-      if (recipient) {
-        params.push(
-          recipient.startsWith("0x") && recipient.length === 42
-            ? `0x${recipient.slice(2).padStart(64, "0")}`
-            : recipient,
-        );
+      if (effectiveFilters.recipient) {
+        params.push(effectiveFilters.recipient);
         conditions.push(
-          recipient.startsWith("0x")
+          effectiveFilters.recipient.startsWith("0x")
             ? `lower(t.destination) = lower($${String(params.length)})`
             : `t.destination = $${String(params.length)}`,
         );
       }
 
-      if (search?.trim()) {
-        params.push(`%${search.trim()}%`);
+      if (effectiveFilters.search) {
+        params.push(`%${effectiveFilters.search}%`);
         const parameter = `$${String(params.length)}`;
         conditions.push(
           `(t.origin_tx ILIKE ${parameter} OR d.destination_tx ILIKE ${parameter} OR t.sender ILIKE ${parameter} OR t.destination ILIKE ${parameter} OR t.nonce::text ILIKE ${parameter})`,
@@ -1175,6 +1188,7 @@ export function registerTransferRoutes(app: FastifyInstance, deps: ServerDeps): 
         withSchemaMetadata(
           {
             transfers: rows.map((row) => formatRow(row, deps.config)),
+            filters: effectiveFilters,
             limit: parsedLimit,
             ...(cursor === undefined ? { offset: parsedOffset } : {}),
             count: rows.length,
