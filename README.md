@@ -273,7 +273,9 @@ server-side safeguard. SSE uses opaque, transfer-scoped full-width history curso
 the client was disconnected, then emits the current `transfer_update` snapshot. Replay is bounded to
 100 transitions and cursors expire after 15 minutes. Invalid, expired or oversized replay windows return
 `409 cursor_expired` with `resync=true`; reconnect without the cursor. Slow clients wait for socket drain
-within a bounded budget, and disconnected clients stop polling.
+within a bounded budget, and disconnected clients stop polling. See
+[Live event-stream delivery](docs/live-event-stream-delivery.md) for `EventSource` and `fetch`
+client examples, reconnect and cursor-resync handling, and browser credentials assumptions.
 
 `npm run check` runs formatting, lint, type checking and tests. Schema/API regressions execute repository migrations in embedded PostgreSQL (PGlite). The full PostgreSQL integration suite requires `TEST_DATABASE_URL`; it is skipped when unset. Use `npm run build` for emitted production code.
 
