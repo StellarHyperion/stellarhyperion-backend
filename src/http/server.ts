@@ -176,7 +176,7 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
   });
 
   // This API exposes public chain data and never accepts a signed transaction or a key.
-  app.addHook("onRequest", async (_request, reply) => {
+  app.addHook("onRequest", async (request, reply) => {
     reply.header("Access-Control-Allow-Origin", "*");
     reply.header("Access-Control-Allow-Methods", "GET, POST, OPTIONS");
     reply.header(
@@ -185,8 +185,9 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
     );
     reply.header(
       "Access-Control-Expose-Headers",
-      "ETag, Cache-Control, X-API-Schema-Version, Retry-After",
+      "ETag, Cache-Control, X-API-Schema-Version, Retry-After, X-Request-Id",
     );
+    reply.header("X-Request-Id", request.id);
   });
   app.options("/*", async (_request, reply) => reply.code(204).send());
   app.get("/openapi.json", (_request, reply) =>
