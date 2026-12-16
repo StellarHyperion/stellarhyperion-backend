@@ -512,11 +512,10 @@ function parseTransferIdentities(body: unknown, network: AppConfig["network"]): 
   const identitiesValue = (body as Record<string, unknown>).identities;
   if (
     !Array.isArray(identitiesValue) ||
-    identitiesValue.length < 1 ||
     identitiesValue.length > MAX_BULK_TRANSFER_IDENTITIES
   ) {
     throw invalidFilter(
-      `identities must contain between 1 and ${MAX_BULK_TRANSFER_IDENTITIES} items`,
+      `identities must contain between 0 and ${MAX_BULK_TRANSFER_IDENTITIES} items`,
     );
   }
 
@@ -603,6 +602,17 @@ export function registerTransferRoutes(app: FastifyInstance, deps: ServerDeps): 
       if (version === null) return;
 
       const identities = parseTransferIdentities(request.body, deps.config.network);
+      if (identities.length === 0) {
+        return reply.send(withSchemaMetadata({ results: [], count: 0 }, version));
+      }
+
+      const identityKey = (
+        identity: Pick<TransferIdentity, "originChain" | "originRouter" | "nonce">,
+      ): string =>
+        JSON.stringify([identity.originChain, identity.originRouter, identity.nonce]);
+      const lookupIdentities = [
+        ...new Map(identities.map((identity) => [identityKey(identity), identity])).values(),
+      ];
       const { rows } = await requestQuery(
         request,
         db,
@@ -631,23 +641,44 @@ export function registerTransferRoutes(app: FastifyInstance, deps: ServerDeps): 
               AND t.nonce = i.nonce`,
          )}
          ORDER BY i.position`,
-        [JSON.stringify(identities)],
+        [JSON.stringify(lookupIdentities)],
       );
 
-      const results = rows.map((row) => {
+      const resultsByIdentity = new Map<
+        string,
+        {
+          identity: { originChain: string; originRouter: string; nonce: string };
+          status: "found" | "missing" | "unavailable";
+          transfer: FormattedTransfer | null;
+        }
+      >();
+      for (const row of rows) {
         const identity = {
           originChain: text(row, "requested_origin_chain"),
           originRouter: text(row, "requested_origin_router"),
           nonce: text(row, "requested_nonce"),
         };
         if (row.id === null || row.id === undefined) {
-          return {
+          resultsByIdentity.set(identityKey(identity), {
             identity,
             status: row.indexed_source === true ? "missing" : "unavailable",
             transfer: null,
-          };
+          });
+        } else {
+          resultsByIdentity.set(identityKey(identity), {
+            identity,
+            status: "found",
+            transfer: formatRow(row, deps.config),
+          });
         }
-        return { identity, status: "found", transfer: formatRow(row, deps.config) };
+      }
+
+      const results = identities.map((identity) => {
+        const result = resultsByIdentity.get(identityKey(identity));
+        if (result === undefined) {
+          throw new Error("Bulk transfer lookup omitted a requested identity");
+        }
+        return result;
       });
 
       return reply.send(withSchemaMetadata({ results, count: results.length }, version));
