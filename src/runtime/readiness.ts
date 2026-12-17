@@ -573,6 +573,21 @@ export function evaluateReadiness(
       effectiveStates.push("down");
     }
   }
+  const categoryOrder: readonly (DependencyKind | "unknown")[] = [
+    "database",
+    "indexer",
+    "rails",
+    "keeper",
+    "unknown",
+  ];
+  checks.sort((left, right) => {
+    const categoryDifference =
+      categoryOrder.indexOf(left.dependency) - categoryOrder.indexOf(right.dependency);
+    if (categoryDifference !== 0) return categoryDifference;
+    if (left.name < right.name) return -1;
+    if (left.name > right.name) return 1;
+    return 0;
+  });
   const state: ReadinessState = effectiveStates.includes("down")
     ? "down"
     : effectiveStates.includes("degraded")

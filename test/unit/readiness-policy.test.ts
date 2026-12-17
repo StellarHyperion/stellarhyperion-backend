@@ -12,6 +12,32 @@ import { completeEnv } from "../helpers.js";
 import { capturingLogger } from "../stellar-fakes.js";
 
 describe("readiness dependency policy configuration (#116)", () => {
+  it("sorts dependency checks by category and name without changing overall state", () => {
+    const policies = {
+      database: "required" as const,
+      indexer: "required" as const,
+      rails: "optional" as const,
+      keeper: "required" as const,
+    };
+    const reports = [
+      { name: "keeper", state: "down" as const, detail: "not connected" },
+      { name: "rail:zeta", state: "ready" as const, detail: "ok" },
+      { name: "postgres", state: "ready" as const, detail: "answering" },
+      { name: "rail:axelar", state: "down" as const, detail: "unreachable" },
+      { name: "stellar-mainnet", state: "ready" as const, detail: "ok" },
+    ];
+
+    const evaluated = evaluateReadiness(reports, policies);
+    expect(evaluated.checks.map((check) => check.name)).toEqual([
+      "postgres",
+      "stellar-mainnet",
+      "rail:axelar",
+      "rail:zeta",
+      "keeper",
+    ]);
+    expect(evaluated.state).toBe("down");
+  });
+
   it("does not certify absent disabled workers or missing required dependencies", () => {
     const evaluated = evaluateReadiness([{ name: "indexer", state: "ready", detail: "disabled" }], {
       database: "required",
