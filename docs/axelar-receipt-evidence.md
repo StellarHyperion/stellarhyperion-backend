@@ -176,3 +176,41 @@ does not query live RPC. The verifier and event matcher are implemented in
 [`src/rails/axelar/delivery.ts`](../src/rails/axelar/delivery.ts) and
 [`src/rails/axelar/events.ts`](../src/rails/axelar/events.ts); the response shape is defined in
 [`src/http/routes/axelar-evidence.ts`](../src/http/routes/axelar-evidence.ts).
+
+For an operator-friendly export, use `GET /v1/transfers/:id/support-snapshot`. This compact JSON
+includes the source transaction, Axelar command, destination transaction and block hash anchors,
+proof-backed route facts when the latest proof is canonical, and one normalized outcome:
+`verified`, `not_verified`, `unavailable`, or `not_applicable`. Noncanonical evidence is reported
+as `not_verified`; raw provider responses, quarantine payloads, and internal diagnostics are not
+included.
+
+```json
+{
+  "transferId": "123",
+  "anchors": {
+    "sourceTransactionHash": "<source-tx>",
+    "axelarCommandId": "<command-id>",
+    "destinationTransactionHash": "<destination-tx>",
+    "destinationBlockHash": "<block-hash>"
+  },
+  "verifiedRouteFacts": {
+    "route": "axelar_its",
+    "sourceChain": "stellar-testnet",
+    "sourceRouter": "<source-router>",
+    "sourceNonce": "42",
+    "sourceSender": "<sender>",
+    "sourceToken": "<source-token>",
+    "destinationChain": "sepolia",
+    "recipient": "<recipient>",
+    "amount": "100",
+    "interchainTokenService": "<configured-its>",
+    "tokenId": "<token-id>",
+    "destinationToken": "<registered-token>",
+    "tokenManager": "<token-manager>"
+  },
+  "evidenceOutcome": "verified"
+}
+```
+
+`verifiedRouteFacts` is `null` unless the latest stored Axelar proof is canonical. A non-Axelar
+transfer returns `not_applicable`; an Axelar transfer with no stored proof returns `unavailable`.
