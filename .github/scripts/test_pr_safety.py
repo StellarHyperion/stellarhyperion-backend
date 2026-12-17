@@ -85,6 +85,26 @@ class SafetyTests(unittest.TestCase):
             with self.subTest(line_length=len(line)):
                 self.assertIn("wide gap", self.scan(change("src/example.py", line))[0])
 
+    def test_markdown_table_alignment_padding_is_not_flagged(self):
+        row = "| Event name | When emitted" + " " * 88 + "| Payload shape |"
+        self.assertEqual(self.scan(change("docs/live-event-stream-delivery.md", row)), [])
+
+    def test_markdown_table_still_flags_internal_gaps_controls_and_length(self):
+        for line in [
+            "| Event name | When" + " " * 88 + "emitted | Payload shape |",
+            "| Event name | When\u202emitted | Payload shape |",
+            "| " + "a" * 4100 + " | Payload shape |",
+        ]:
+            with self.subTest(line=line[:40]):
+                self.assertIn("wide gap", self.scan(change("docs/live-event-stream-delivery.md", line))[0])
+
+    def test_markdown_non_table_and_code_wide_gaps_still_fail(self):
+        row = "| Event name | When emitted" + " " * 88 + "| Payload shape |"
+        for path, line in [("docs/example.md", "text" + " " * 88 + "more"),
+                           ("src/example.py", row)]:
+            with self.subTest(path=path):
+                self.assertIn("wide gap", self.scan(change(path, line))[0])
+
     def test_only_added_lines_are_checked_and_hunks_must_be_complete(self):
         patch_text = "@@ -1,2 +1,2 @@\n normal\n-" + " " * 100 + "text\n+new\n\\ No newline at end of file"
         file = change("src/example.py", deletions=1, patch=patch_text)
