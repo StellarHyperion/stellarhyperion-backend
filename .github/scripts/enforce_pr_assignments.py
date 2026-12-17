@@ -27,6 +27,16 @@ REFERENCE = re.compile(
     r"|(?<![\w/#])#(?P<local_number>[1-9]\d*)\b",
     re.IGNORECASE,
 )
+GITHUB_ISSUE_URL = re.compile(
+    r"https://github\.com/[\w.-]+/[\w.-]+/issues/[1-9]\d*\b", re.IGNORECASE
+)
+HTML_ANCHOR = re.compile(
+    r"<a\b[^>]*\bhref\s*=\s*(?P<quote>['\"])(?P<href>.*?)(?P=quote)[^>]*>(?P<label>.*?)</a\s*>",
+    re.IGNORECASE | re.DOTALL,
+)
+MARKDOWN_LINK = re.compile(
+    r"(?<!!)\[([^\]\n]*)\]\(([^)\s]+)(?:\s+['\"][^)]*['\"])?\)"
+)
 LINKS_QUERY = """
 query($owner: String!, $repo: String!, $number: Int!, $after: String) {
   repository(owner: $owner, name: $repo) {
@@ -56,6 +66,14 @@ def text_references(text, repository):
         elif closing == [len(lines) - 1]:
             text = "\n".join(lines[1:-1])
     text = re.sub(r"(?m)^\s*(`{3,}|~{3,})[^\n]*\n.*?(?:^\s*\1\s*$|\Z)", "", text, flags=re.DOTALL)
+    text = HTML_ANCHOR.sub(
+        lambda match: match.group("href") if GITHUB_ISSUE_URL.fullmatch(match.group("href").strip()) else " ",
+        text,
+    )
+    text = MARKDOWN_LINK.sub(
+        lambda match: match.group(2) if GITHUB_ISSUE_URL.fullmatch(match.group(2).strip()) else " ",
+        text,
+    )
     text = re.sub(
         r"https?://[^\s<>()]+",
         lambda match: match.group(0) if re.match(
@@ -87,6 +105,17 @@ def codeowner_users(text):
             if re.fullmatch(r"@[\w-]+", field):
                 users.add(field[1:].lower())
     return users
+
+
+def optional_issue(github, repo, number):
+    """Return a real non-PR issue, ignoring references that do not resolve."""
+    try:
+        issue = github.request(f"repos/{repo}/issues/{number}")
+    except urllib.error.HTTPError as error:
+        if error.code == 404:
+            return None
+        raise
+    return None if "pull_request" in issue else issue
 
 
 class GitHub:
@@ -198,8 +227,8 @@ class Enforcement:
         refs = {(repo, number) for repo, number in refs if repo.split("/", 1)[0] == organization}
         issues = []
         for repo, number in sorted(refs):
-            issue = self.github.request(f"repos/{repo}/issues/{number}")
-            if "pull_request" not in issue:
+            issue = optional_issue(self.github, repo, number)
+            if issue is not None:
                 issues.append((repo, number, issue))
         if not issues:
             return False, "no referenced issue in this organization; request assignment and link the issue"

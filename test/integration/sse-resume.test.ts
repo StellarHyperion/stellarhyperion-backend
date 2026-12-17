@@ -153,4 +153,86 @@ const connection = process.env.TEST_DATABASE_URL;
     expect(queries.mock.calls).toHaveLength(count);
     queries.mockRestore();
   });
+  it("delivers the next durable change once after reconnecting on another API instance", async () => {
+    const firstInstance = buildServer({
+      config,
+      db,
+      logger: capturingLogger().logger,
+      readiness: [],
+      redis: { ping: () => Promise.resolve("PONG") },
+    });
+    const secondInstance = buildServer({
+      config,
+      db,
+      logger: capturingLogger().logger,
+      readiness: [],
+      redis: { ping: () => Promise.resolve("PONG") },
+    });
+    const firstAddress = await firstInstance.listen({ host: "127.0.0.1", port: 0 });
+    const secondAddress = await secondInstance.listen({ host: "127.0.0.1", port: 0 });
+    try {
+      const initial = await fetch(
+        `${firstAddress}/v1/transfers/${id}/stream?pollIntervalMs=1000&heartbeatIntervalMs=60000`,
+        { signal: AbortSignal.timeout(3000) },
+      );
+      expect(initial.status).toBe(200);
+      const firstReader = initial.body!.getReader();
+      let firstText = "";
+      while (!firstText.includes("event: transfer_update")) {
+        const chunk = await firstReader.read();
+        if (chunk.done) break;
+        firstText += new TextDecoder().decode(chunk.value);
+      }
+      const firstFrame = firstText
+        .split("\n\n")
+        .find((frame) => frame.includes("event: transfer_update"));
+      const lastCursor = firstFrame?.split("\n")[0]?.slice(4) ?? "";
+      expect(lastCursor).toMatch(/^[A-Za-z0-9_-]+$/);
+      await firstReader.cancel();
+
+      // Shut down the first API instance before the durable change commits. The second
+      // instance must read the change from PostgreSQL via its own database connection.
+      await firstInstance.close();
+
+      await db.query("UPDATE rail_attestation SET status='attested' WHERE transfer_id=$1", [id]);
+      const history = await db.query(
+        "SELECT id::text, new_status FROM rail_attestation_history WHERE transfer_id=$1 ORDER BY id DESC LIMIT 1",
+        [id],
+      );
+      const expectedHistoryId = String(history.rows[0]?.id);
+
+      const resumed = await fetch(
+        `${secondAddress}/v1/transfers/${id}/stream?pollIntervalMs=1000&heartbeatIntervalMs=60000`,
+        {
+          headers: { "Last-Event-ID": lastCursor },
+          signal: AbortSignal.timeout(3000),
+        },
+      );
+      expect(resumed.status).toBe(200);
+      const secondReader = resumed.body!.getReader();
+      let secondText = "";
+      while (!secondText.includes("event: transfer_update")) {
+        const chunk = await secondReader.read();
+        if (chunk.done) break;
+        secondText += new TextDecoder().decode(chunk.value);
+      }
+      await secondReader.cancel();
+
+      const transitions = secondText
+        .split("\n\n")
+        .filter((frame) => frame.includes("event: rail_transition"));
+      expect(transitions).toHaveLength(1);
+      const transition = JSON.parse(transitions[0]!.split("data: ")[1] ?? "{}") as {
+        historyId: string;
+        newStatus: string;
+      };
+      expect(transition).toMatchObject({ historyId: expectedHistoryId, newStatus: "attested" });
+      const emittedCursor = transitions[0]!.split("\n")[0]?.slice(4) ?? "";
+      expect(decodeStreamCursor(emittedCursor, id)).toBe(expectedHistoryId);
+      expect(secondText).toContain("event: transfer_update");
+    } finally {
+      await firstInstance.close().catch(() => undefined);
+      await secondInstance.close();
+    }
+  });
 });

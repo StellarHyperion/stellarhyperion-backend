@@ -1,5 +1,6 @@
 import { readFileSync } from "node:fs";
 import { PGlite } from "@electric-sql/pglite";
+import { StrKey } from "@stellar/stellar-sdk";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import type { Database } from "../../src/db/pool.js";
 import { buildServer } from "../../src/http/server.js";
@@ -148,6 +149,51 @@ describe("HTTP queries against the migrated PostgreSQL schema", () => {
     expect(response.json().routes[0].flowAvailable).toBe("90000000");
     expect(response.json().routes[0].observedAt).toMatch(/^\d{4}-/);
   });
+  it("selects route health by observation time with row id only as a tie-breaker", async () => {
+    const freshAt = "2026-10-08T12:00:00.000Z";
+    const olderAt = "2026-10-07T12:00:00.000Z";
+    const token = "BACKFILL-TEST";
+    await pg.query(
+      `INSERT INTO route_health
+         (origin_chain,destination_chain,route,token,available,flow_available,sampled_at)
+       VALUES
+         ('stellar-testnet','sepolia',1,$1,true,111,$2),
+         ('stellar-testnet','sepolia',1,$1,false,222,$3)`,
+      [token, freshAt, olderAt],
+    );
+    try {
+      const backfilled = await app.inject("/v1/routes/health");
+      expect(backfilled.statusCode).toBe(200);
+      const route = backfilled
+        .json()
+        .routes.find((entry: { token: string }) => entry.token === token);
+      expect(route).toMatchObject({
+        available: true,
+        flowAvailable: "111",
+        observedAt: freshAt,
+      });
+
+      await pg.query(
+        `INSERT INTO route_health
+           (origin_chain,destination_chain,route,token,available,flow_available,sampled_at)
+         VALUES ('stellar-testnet','sepolia',1,$1,false,333,$2)`,
+        [token, freshAt],
+      );
+      const tied = await app.inject("/v1/routes/health");
+      const tiedRoute = tied
+        .json()
+        .routes.find((entry: { token: string }) => entry.token === token);
+      expect(tiedRoute).toMatchObject({
+        available: false,
+        flowAvailable: "333",
+        observedAt: freshAt,
+      });
+    } finally {
+      await pg.query("DELETE FROM route_health WHERE origin_chain='stellar-testnet' AND token=$1", [
+        token,
+      ]);
+    }
+  });
   it("reads actual cursor position/hash column names in metrics", async () => {
     const response = await app.inject("/v1/metrics");
     expect(response.statusCode).toBe(200);
@@ -236,6 +282,83 @@ describe("HTTP queries against the migrated PostgreSQL schema", () => {
     expect(response.json().results[0].transfer.origin.grossAmount).toBe("900719925474099312345678");
     expect(response.json().results[1].transfer.origin.txHash).toBe("bulk-router-b");
     expect(response.json().results[3].transfer).toBeNull();
+  });
+  it("preserves mixed-chain bulk order while looking up duplicate identities once", async () => {
+    const stellarRouter = StrKey.encodeContract(Buffer.alloc(32, 0xab));
+    const stellarIdentity = {
+      originChain: "stellar-testnet",
+      originRouter: stellarRouter,
+      nonce: "987",
+    };
+    const evmIdentity = {
+      originChain: "sepolia",
+      originRouter: "0x00000000000000000000000000000000000000ab",
+      nonce: "11",
+    };
+    await pg.query(
+      `INSERT INTO indexer_cursor (chain_key,family,contract,last_processed)
+       VALUES ('stellar-testnet','stellar',$1,123)`,
+      [stellarRouter],
+    );
+    const queried: { sql: string; params: readonly unknown[] }[] = [];
+    const originalQuery = db.query;
+    db.query = async (sql, params) => {
+      if (sql.includes("jsonb_to_recordset")) queried.push({ sql, params: params ?? [] });
+      return originalQuery(sql, params);
+    };
+    let response;
+    try {
+      response = await app.inject({
+        method: "POST",
+        url: "/v1/transfers/bulk",
+        payload: { identities: [stellarIdentity, evmIdentity, stellarIdentity] },
+      });
+    } finally {
+      db.query = originalQuery;
+      await pg.query(
+        "DELETE FROM indexer_cursor WHERE chain_key = 'stellar-testnet' AND contract = $1",
+        [stellarRouter],
+      );
+    }
+
+    expect(response.statusCode).toBe(200);
+    expect(
+      response
+        .json()
+        .results.map(
+          (result: { identity: { originChain: string; originRouter: string; nonce: string } }) =>
+            result.identity,
+        ),
+    ).toEqual([stellarIdentity, evmIdentity, stellarIdentity]);
+    expect(response.json().results.map((result: { status: string }) => result.status)).toEqual([
+      "missing",
+      "unavailable",
+      "missing",
+    ]);
+    expect(queried).toHaveLength(1);
+    expect(JSON.parse(queried[0]!.params[0] as string)).toHaveLength(2);
+  });
+  it("returns an empty bulk result without querying the database", async () => {
+    const originalQuery = db.query;
+    let queryCount = 0;
+    db.query = async (sql, params) => {
+      queryCount += 1;
+      return originalQuery(sql, params);
+    };
+    let response;
+    try {
+      response = await app.inject({
+        method: "POST",
+        url: "/v1/transfers/bulk",
+        payload: { identities: [] },
+      });
+    } finally {
+      db.query = originalQuery;
+    }
+
+    expect(response.statusCode).toBe(200);
+    expect(response.json()).toMatchObject({ results: [], count: 0 });
+    expect(queryCount).toBe(0);
   });
   it("rejects a bulk lookup larger than its fixed identity bound", async () => {
     const response = await app.inject({
@@ -770,7 +893,9 @@ describe("public response differential runner", () => {
     expect(first.statusCode).toBe(200);
     const seen = first.json().transfers.map((row: { id: string }) => row.id) as string[];
     expect(seen).toEqual(ids.slice(0, 2));
-    await insert(9206);
+    for (let nonce = 9206; nonce <= 9208; nonce += 1) {
+      await insert(nonce);
+    }
     let cursor = first.json().nextCursor as string | null;
     while (cursor !== null) {
       const next = await app.inject(
