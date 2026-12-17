@@ -379,10 +379,11 @@ export class IrisClient implements RailClient {
       });
     } catch (cause) {
       const aborted = signal?.aborted === true;
+      const timedOut = !aborted && (timeout.aborted || isTimeoutError(cause));
       throw new RailError(
         this.rail,
         aborted ? "permanent" : "transient",
-        aborted ? "cancelled" : describe(cause),
+        aborted ? "cancelled" : timedOut ? "upstream timeout" : describe(cause),
       );
     }
   }
@@ -802,6 +803,149 @@ function reportTieBreakKey(report: RailReport): string {
 function describe(cause: unknown): string {
   const raw = cause instanceof Error ? cause.message : String(cause);
   return sanitizeRailDiagnostic(raw) ?? "unknown error";
+}
+
+function isTimeoutError(cause: unknown): boolean {
+  return cause instanceof Error && cause.name === "TimeoutError";
+}
+
+export interface CctpAttestationTimelineObservationInput {
+  readonly messageNonce: string;
+  readonly messageDigest: string;
+  readonly forwardTxHash?: string | null;
+  readonly providerStatus: AttestationStatus;
+  readonly attestationDigest?: string | null;
+  readonly attestationType?: "fast" | "standard" | null;
+  readonly attestationTimestamp?: Date | string | null;
+  readonly expirationBlock?: string | null;
+  readonly observedAt: Date | string;
+}
+
+export interface CctpVerifiedEvidenceInput {
+  readonly messageNonce: string;
+  readonly messageDigest: string;
+  readonly verifiedAt?: Date | string | null;
+  readonly status?: string | null;
+}
+
+export interface CctpAttestationTimelineEntry {
+  readonly messageNonce: string;
+  readonly messageDigest: string;
+  readonly forwardTxHash: `0x${string}` | null;
+  readonly providerStatus: AttestationStatus;
+  readonly attestationDigest: string | null;
+  readonly attestationType: "fast" | "standard" | null;
+  readonly attestationTimestamp: string | null;
+  readonly expirationBlock: string | null;
+  readonly observedAt: string;
+}
+
+export interface CctpVerifiedVersionSummary {
+  readonly messageNonce: string;
+  readonly messageDigest: string;
+  readonly attestationDigest: string | null;
+  readonly attestationType: "fast" | "standard" | null;
+  readonly attestationTimestamp: string | null;
+  readonly observedAt: string | null;
+  readonly verifiedAt: string | null;
+}
+
+export interface CctpAttestationTimelineSummary {
+  readonly observationCount: number;
+  readonly replacementCount: number;
+  readonly hasReplacementHistory: boolean;
+  readonly firstDiscovery: CctpAttestationTimelineEntry | null;
+  readonly lastObservation: CctpAttestationTimelineEntry | null;
+  readonly verifiedVersion: CctpVerifiedVersionSummary | null;
+}
+
+function toIsoTimestamp(value: Date | string | null | undefined): string | null {
+  if (value === null || value === undefined) return null;
+  const date = value instanceof Date ? value : new Date(value);
+  return Number.isNaN(date.getTime()) ? null : date.toISOString();
+}
+
+function normalizeTimelineEntry(
+  input: CctpAttestationTimelineObservationInput,
+): CctpAttestationTimelineEntry | null {
+  const observedAt = toIsoTimestamp(input.observedAt);
+  if (observedAt === null) return null;
+  const forwardTxHash =
+    typeof input.forwardTxHash === "string" && /^0x[0-9a-fA-F]{64}$/.test(input.forwardTxHash)
+      ? (input.forwardTxHash as `0x${string}`)
+      : null;
+  return {
+    messageNonce: input.messageNonce,
+    messageDigest: input.messageDigest,
+    forwardTxHash,
+    providerStatus: input.providerStatus,
+    attestationDigest: typeof input.attestationDigest === "string" ? input.attestationDigest : null,
+    attestationType:
+      input.attestationType === "fast" || input.attestationType === "standard"
+        ? input.attestationType
+        : null,
+    attestationTimestamp: toIsoTimestamp(input.attestationTimestamp),
+    expirationBlock: typeof input.expirationBlock === "string" ? input.expirationBlock : null,
+    observedAt,
+  };
+}
+
+/**
+ * Summarize first discovery, last observation, and canonical verified version for a CCTP transfer
+ * without emitting raw attestation signatures or full message payloads.
+ */
+export function summarizeCctpAttestationTimeline(
+  observations: readonly CctpAttestationTimelineObservationInput[],
+  verifiedEvidence: CctpVerifiedEvidenceInput | null = null,
+): CctpAttestationTimelineSummary {
+  const entries = observations
+    .map(normalizeTimelineEntry)
+    .filter((entry): entry is CctpAttestationTimelineEntry => entry !== null)
+    .sort((left, right) => {
+      const timeDiff = Date.parse(left.observedAt) - Date.parse(right.observedAt);
+      if (timeDiff !== 0) return timeDiff;
+      const digestDiff = left.messageDigest.localeCompare(right.messageDigest);
+      if (digestDiff !== 0) return digestDiff;
+      return (left.attestationDigest ?? "").localeCompare(right.attestationDigest ?? "");
+    });
+
+  const distinctMessages = new Set(entries.map((entry) => entry.messageDigest.toLowerCase())).size;
+  const replacementCount = Math.max(0, distinctMessages - 1);
+  const firstDiscovery = entries[0] ?? null;
+  const lastObservation = entries.at(-1) ?? null;
+
+  let verifiedVersion: CctpVerifiedVersionSummary | null = null;
+  if (
+    verifiedEvidence !== null &&
+    (verifiedEvidence.status === undefined ||
+      verifiedEvidence.status === null ||
+      verifiedEvidence.status === "canonical")
+  ) {
+    const targetDigest = verifiedEvidence.messageDigest.toLowerCase();
+    const matching = entries.filter((entry) => entry.messageDigest.toLowerCase() === targetDigest);
+    const matched =
+      matching.filter((entry) => entry.attestationDigest !== null).at(-1) ??
+      matching.at(-1) ??
+      null;
+    verifiedVersion = {
+      messageNonce: verifiedEvidence.messageNonce,
+      messageDigest: verifiedEvidence.messageDigest,
+      attestationDigest: matched?.attestationDigest ?? null,
+      attestationType: matched?.attestationType ?? null,
+      attestationTimestamp: matched?.attestationTimestamp ?? null,
+      observedAt: matched?.observedAt ?? null,
+      verifiedAt: toIsoTimestamp(verifiedEvidence.verifiedAt),
+    };
+  }
+
+  return {
+    observationCount: entries.length,
+    replacementCount,
+    hasReplacementHistory: distinctMessages > 1,
+    firstDiscovery,
+    lastObservation,
+    verifiedVersion,
+  };
 }
 
 export { PENDING as IRIS_PENDING, COMPLETE as IRIS_COMPLETE, RATE_LIMIT_COOLDOWN_MS };

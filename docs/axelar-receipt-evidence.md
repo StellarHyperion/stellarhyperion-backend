@@ -214,3 +214,54 @@ included.
 
 `verifiedRouteFacts` is `null` unless the latest stored Axelar proof is canonical. A non-Axelar
 transfer returns `not_applicable`; an Axelar transfer with no stored proof returns `unavailable`.
+
+## 4. Interpreting Axelar recovery without gas top-ups
+
+When an Axelar ITS transfer stalls or reports a recoverable provider gas error (for example
+`is_insufficient_fee` or `insufficient_fee` in `rail_status`), the backend treats it as an
+unverified, retryable transfer. It does **not** top up gas or execute the destination transaction
+on the operator's behalf.
+
+### Read-only operator checks
+
+Use these read-only interfaces to inspect where an Axelar transfer stands without mutating state
+or submitting transactions:
+
+| Check | Interface | What it reads | Live RPC / Provider calls |
+| --- | --- | --- | --- |
+| Indexed evidence & checklist | `GET /v1/transfers/:id/evidence` | `axelar_delivery_evidence` and `axelar_status_quarantine` | None (DB only) |
+| Operator support export | `GET /v1/transfers/:id/support-snapshot` | Source transfer anchors, canonical proof route facts, normalized `evidenceOutcome` | None (DB only) |
+| Source-to-payout reconciliation | `npm run rails:reconcile -- [--transfer-id <id>] [--limit <1..500>] [--format json]` | Single `REPEATABLE READ, READ ONLY` join across `outbound_transfer`, `rail_attestation`, `inbound_delivery`, and `axelar_delivery_evidence` | None (DB only) |
+| Rail backlog & retry stage | `npm run rails:backlog -- --route 1 [--stage <stage>] [--retry-class <class>]` | `outbound_transfer`, `rail_attestation`, `inbound_delivery`, and `pending_claim` | None (DB only) |
+| Source gas evidence scan | `ingestAxelarGasEvidence` (`axelar_gas_scan` / `axelar_gas_evidence`) | Source EVM receipt logs (`GasPaid`, `GasAdded`, `Refunded`) | Read-only `getTransactionReceipt` on source EVM |
+
+### Supported recovery and support paths
+
+1. **Automatic retry & revalidation**:
+   - Recoverable provider errors and `receipt_unavailable` / `payout_unverified` outcomes keep the
+     transfer nonterminal so the rail pass retries discovery and `verifyItsDelivery` automatically.
+   - `revalidateItsDeliveryProofs` periodically re-checks stored `canonical` proofs against
+     destination EVM RPC; if a proof is orphaned by a reorg, it deletes the linked
+     `inbound_delivery` row and resets `rail_attestation.status` to `attested` for re-verification.
+2. **External gas funding + operator requeue**:
+   - If Axelar Gas Service requires additional gas, fund or top up gas externally using Axelar or
+     chain-native tools.
+   - Once the underlying issue is resolved, if the transfer is in `failed`, `expired`, or held under
+     `retry_class = 'permanent'` / `'exhausted'`, reopen it with:
+     `npm run rail:requeue -- --transfer-id <id> --reviewed-by <operator> --reason "<review reason>" [--evaluate-now]`
+   - Requeue is blocked if a matching `inbound_delivery` or `pending_claim` is already indexed.
+
+### Manual actions NOT available in the backend
+
+The backend intentionally omits the following manual actions:
+
+- **No gas top-ups**: There is no CLI command, API endpoint, or keeper job to call `addGas` /
+  `addNativeGas` or otherwise fund Axelar Gas Service.
+- **No manual second-step execution or relaying**: The backend never submits Axelar GMP/ITS
+  destination execution transactions or approves Axelar commands.
+- **No manual delivery overrides**: Operators cannot fabricate `inbound_delivery` rows, manually
+  mark an Axelar transfer as `delivered`, or bypass canonical destination receipt +
+  `InterchainTransferReceived` + block-scoped ERC-20 `Transfer` verification.
+- **No live RPC queries from read endpoints**: `GET /v1/transfers/:id/evidence`,
+  `GET /v1/transfers/:id/support-snapshot`, and `npm run rails:reconcile` only read stored
+  database state.
