@@ -576,6 +576,65 @@ function numericOrNull(value: unknown): number | null {
   return number;
 }
 
+const AGE_BANDS = [
+  { label: "<5m", maxMs: 5 * 60_000 },
+  { label: "5-15m", maxMs: 15 * 60_000 },
+  { label: "15-60m", maxMs: 60 * 60_000 },
+  { label: "1-6h", maxMs: 6 * 60 * 60_000 },
+  { label: ">6h", maxMs: Number.POSITIVE_INFINITY },
+] as const;
+
+function ageBandLabel(ageMs: number): string {
+  for (const band of AGE_BANDS) {
+    if (ageMs < band.maxMs) return band.label;
+  }
+  return AGE_BANDS[AGE_BANDS.length - 1]?.label ?? ">6h";
+}
+
+function formatAgeBandSummary(candidates: readonly BacklogCandidate[]): string[] {
+  const byRail = new Map<number, BacklogCandidate[]>();
+  for (const candidate of candidates) {
+    const rows = byRail.get(candidate.route) ?? [];
+    rows.push(candidate);
+    byRail.set(candidate.route, rows);
+  }
+
+  if (byRail.size === 0) {
+    return [
+      "Priority aging by rail (age bands): none",
+      "Oldest eligibility by rail: none",
+    ];
+  }
+
+  const lines: string[] = ["Priority aging by rail (age bands):"];
+  for (const route of [...byRail.keys()].sort((a, b) => a - b)) {
+    const rows = byRail.get(route) ?? [];
+    const counts = new Map<string, number>(AGE_BANDS.map((band) => [band.label, 0]));
+    for (const row of rows) {
+      const label = ageBandLabel(row.delays.totalAgeMs);
+      counts.set(label, (counts.get(label) ?? 0) + 1);
+    }
+    const bands = AGE_BANDS.map((band) => `${band.label}=${String(counts.get(band.label) ?? 0)}`).join(
+      ", ",
+    );
+    const oldestAgeMs = rows.reduce((max, row) => Math.max(max, row.delays.totalAgeMs), 0);
+    // "Eligibility" is when a row is due for retry now (not cooling down / not_due / held).
+    const eligible = rows.filter(
+      (row) => row.retryState === "overdue" || row.retryState === "never_checked",
+    );
+    const oldestEligibleAgeMs =
+      eligible.length === 0
+        ? null
+        : eligible.reduce((max, row) => Math.max(max, row.delays.totalAgeMs), 0);
+    const eligibility =
+      oldestEligibleAgeMs === null
+        ? "oldest-eligible=none"
+        : `oldest-eligible-age-ms=${String(oldestEligibleAgeMs)}`;
+    lines.push(`- rail ${String(route)}: ${bands}; oldest-age-ms=${String(oldestAgeMs)}; ${eligibility}`);
+  }
+  return lines;
+}
+
 export function formatBacklogReportText(report: BacklogInspectionReport): string {
   const lines = [
     `Rail backlog report (${report.generatedAt}) [read-only]`,
@@ -594,6 +653,7 @@ export function formatBacklogReportText(report: BacklogInspectionReport): string
         .map(([chain, count]) => `${chain}=${String(count)}`)
         .join(", ") || "none"
     }`,
+    ...formatAgeBandSummary(report.candidates),
     "",
     "ID | Route | Destination | Nonce | Net amount | Proof stage | Retry class/state | Age ms | Discovery ms | Receipt ms",
   ];
