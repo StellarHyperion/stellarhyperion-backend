@@ -14,7 +14,7 @@ import {
 import { capturingLogger } from "../stellar-fakes.js";
 
 const CONFIG: EvmWatchConfig = {
-  chain: "anvil",
+  chain: "local",
   chainId: ANVIL_CHAIN_ID,
   rpcUrl: "https://provider.invalid",
   rpcUrls: ["https://provider.invalid"],
@@ -40,7 +40,12 @@ describe("read-only EVM backfill preview from transaction neighborhood", () => {
     const sample = ANVIL_HISTORY[0];
     expect(sample).toBeDefined();
     const client = new FakeEvmClient({ head: ANVIL_HEAD });
-    const manager = new EvmBackfillManager([CONFIG], READ_ONLY_DB, capturingLogger().logger, () => client);
+    const manager = new EvmBackfillManager(
+      [CONFIG],
+      READ_ONLY_DB,
+      capturingLogger().logger,
+      () => client,
+    );
 
     const plan = await manager.previewFromTransaction(CONFIG.chain, sample!.transactionHash, {
       radius: 20n,

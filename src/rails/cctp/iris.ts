@@ -37,6 +37,11 @@
  *   observations; they do not create destination payout proof.
  * - A message selected after expired-candidate filtering can still be surfaced as pending when only
  *   expired candidates exist, so callers do not treat expiry metadata as a completed payout.
+ *
+ * Outcome latency is measured in `./outcome-latency.ts`, not here. Source-final-to-attestation is
+ * Circle's interval and attestation-to-destination-verification is ours; they are summarized from
+ * stored timestamps as two independent, identifier-free metrics. Iris status alone is never used
+ * as either endpoint of a completed-outcome measurement.
  */
 import { CHAINS, IRIS_API, isChainKey, type NetworkMode } from "@hyperion/protocol";
 import { keccak256, type Hex } from "viem";

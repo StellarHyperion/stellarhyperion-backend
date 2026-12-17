@@ -77,6 +77,27 @@ export interface EvmBackfillPlanPreview {
   readonly executes: false;
 }
 
+/** Bounded read-only neighborhood lookup around one transaction, without scanning logs. */
+export interface PreviewNeighborhoodOptions {
+  readonly radius?: bigint;
+  readonly signal?: AbortSignal;
+}
+
+export interface BackfillPreviewPlan {
+  readonly mode: "read_only_preview";
+  readonly chain: string;
+  readonly routerAddress: Hex;
+  readonly txHash: Hex;
+  readonly receiptBlock: string;
+  readonly deploymentStartBlock: string;
+  readonly radius: string;
+  readonly from: string;
+  readonly to: string;
+  readonly blockCount: string;
+  readonly executed: false;
+}
+
+const DEFAULT_NEIGHBORHOOD_RADIUS = 10n;
 const MAX_BACKFILL_BLOCK = (1n << 64n) - 2n;
 const DECIMAL_BLOCK = /^(0|[1-9]\d{0,19})$/;
 const ADDRESS = /^0x[0-9a-fA-F]{40}$/;
@@ -539,7 +560,9 @@ export class EvmBackfillManager {
     const from = rawFrom < config.startBlock ? config.startBlock : rawFrom;
     const to = rawTo < confirmedHead ? rawTo : confirmedHead;
     if (to < from) {
-      throw new Error("transaction neighborhood has no confirmed blocks within deployment activation");
+      throw new Error(
+        "transaction neighborhood has no confirmed blocks within deployment activation",
+      );
     }
     const blockCount = to - from + 1n;
     if (blockCount > MAX_BACKFILL_BLOCKS || to > (1n << 64n) - 2n) {
