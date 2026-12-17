@@ -154,6 +154,10 @@ endpoint remains `evidenceStatus: "unavailable"` with `providerExecutionSufficie
 null receipt, mapping, and payment fields. A rail attestation such as `attested` is not a recorded
 delivery; only the verified inbound delivery is.
 
+The verifier stores bounded diagnostics separately for a missing candidate status, malformed
+candidate output, and destination receipt/read failures. These outcomes remain retryable and do
+not turn provider discovery or RPC availability into a delivery decision.
+
 ## Fields to compare
 
 | Evidence                                                           | Qualifying value                                             | Why it matters                                                   |
