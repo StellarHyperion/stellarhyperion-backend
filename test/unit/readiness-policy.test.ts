@@ -23,7 +23,7 @@ describe("readiness dependency policy configuration (#116)", () => {
     });
     registry.register({
       name: "rail:axelar",
-      readiness: async () => {
+      readiness: () => {
         throw new Error("Axelar unavailable");
       },
     });
