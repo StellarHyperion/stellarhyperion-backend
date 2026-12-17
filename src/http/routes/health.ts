@@ -39,18 +39,20 @@ const READINESS_MEANING =
 export function registerHealthRoutes(app: FastifyInstance, deps: ServerDeps): void {
   const startedAt = deps.startedAt ?? new Date();
 
-  app.get("/health", () => ({
-    status: "ok",
-    meaning: LIVENESS_MEANING,
-    service: "hyperion-backend",
-    network: deps.config.network,
-    deploymentEnvironment: deps.config.deploymentEnvironment,
-    databaseEnvironment: deps.config.databaseEnvironment,
-    databaseRole: deps.config.databaseRole,
-    uptimeSeconds: Math.floor((Date.now() - startedAt.getTime()) / 1000),
-    configDigest: deps.config.configDigest,
-    configProvenance: deps.config.configProvenance,
-  }));
+  app.get("/health", (_request, reply) =>
+    reply.header("Cache-Control", "no-store").send({
+      status: "ok",
+      meaning: LIVENESS_MEANING,
+      service: "hyperion-backend",
+      network: deps.config.network,
+      deploymentEnvironment: deps.config.deploymentEnvironment,
+      databaseEnvironment: deps.config.databaseEnvironment,
+      databaseRole: deps.config.databaseRole,
+      uptimeSeconds: Math.floor((Date.now() - startedAt.getTime()) / 1000),
+      configDigest: deps.config.configDigest,
+      configProvenance: deps.config.configProvenance,
+    }),
+  );
 
   app.get("/ready", async (_request, reply) => {
     const apiOnly = deps.config.deploymentMode === "api-only";
@@ -128,7 +130,7 @@ export function registerHealthRoutes(app: FastifyInstance, deps: ServerDeps): vo
     // Degraded still serves. One stalled chain watcher is a reason to alert, not a reason to stop
     // answering questions about the three chains that are fine.
     const status = evaluated.state === "down" ? 503 : 200;
-    return reply.code(status).send({
+    return reply.header("Cache-Control", "no-store").code(status).send({
       status: evaluated.state,
       meaning: apiOnly ? API_READINESS_MEANING : READINESS_MEANING,
       network: deps.config.network,
