@@ -14,6 +14,7 @@ MAX_MANIFEST_BYTES = 128 * 1024
 MAX_PATCH_BYTES = 256 * 1024
 HUNK = re.compile(r"@@ -[0-9]+(?:,([0-9]+))? \+[0-9]+(?:,([0-9]+))? @@(?: .*)?")
 WIDE_GAP = re.compile(r"(?:^|\S)[^\S\r\n]{80,}\S")
+TABLE_DELIMITER = re.compile(r"(?<!\\)\|")
 CONTROL = re.compile(r"[\x00-\x08\x0b-\x1f\x7f\u200b\u200e\u200f\u202a-\u202e\u2066-\u2069\ufeff]")
 AUTORUN_DIRS = {".github", ".vscode", ".idea", ".devcontainer", ".zed", ".husky", ".githooks"}
 REVIEW_FILENAMES = {
@@ -49,6 +50,21 @@ def path_parts(path):
 def display(path):
     return "".join(char if char in " /._-" or char.isascii() and char.isalnum()
                    else f"\\u{ord(char):04x}" for char in path[:180])
+
+
+def markdown_table_row(line):
+    stripped = line.strip()
+    return (len(stripped) > 2 and stripped.startswith("|") and stripped.endswith("|")
+            and TABLE_DELIMITER.search(stripped[1:-1]) is not None)
+
+
+def unsafe_line(line, markdown=False):
+    expanded = line.expandtabs(8)
+    if len(expanded) > 4096 or CONTROL.search(expanded):
+        return True
+    if markdown and markdown_table_row(expanded):
+        return any(WIDE_GAP.search(cell.strip()) for cell in TABLE_DELIMITER.split(expanded.strip()))
+    return WIDE_GAP.search(expanded) is not None
 
 
 def requires_review(path):
@@ -147,7 +163,8 @@ def findings(github, pr, comparison):
         except ValueError:
             issues.append(f"{display(path)}: no complete inspectable text patch")
             continue
-        if any(len(line) > 4096 or CONTROL.search(line) or WIDE_GAP.search(line.expandtabs(8)) for line in lines):
+        markdown = parts[-1].endswith((".md", ".markdown", ".mdx"))
+        if any(unsafe_line(line, markdown) for line in lines):
             issues.append(f"{display(path)}: hidden characters, extreme line length, or code after a wide gap")
         if parts[-1] == "package.json":
             if not isinstance(file.get("sha"), str) or not SHA.fullmatch(file["sha"]):

@@ -15,7 +15,12 @@ import { registerHealthRoutes } from "./routes/health.js";
 import { registerMetricsRoutes } from "./routes/metrics.js";
 import { registerRouteHealthRoutes } from "./routes/routes.js";
 import { registerTransferRoutes } from "./routes/transfers.js";
-import { RequestBudgetExceededError } from "./request-budget.js";
+import {
+  attachServerShutdown,
+  PUBLIC_READ_BUDGET_MS,
+  RequestBudgetExceededError,
+  RequestShutdownError,
+} from "./request-budget.js";
 import { openApiDocument } from "./openapi.js";
 
 export const DEFAULT_RATE_LIMIT_MAX = 120;
@@ -132,6 +137,12 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
     bodyLimit: 64 * 1024,
   });
 
+  const drainTimeoutMs =
+    Number.isSafeInteger(deps.config.shutdownTimeoutMs) && deps.config.shutdownTimeoutMs > 0
+      ? deps.config.shutdownTimeoutMs
+      : PUBLIC_READ_BUDGET_MS;
+  attachServerShutdown(app, drainTimeoutMs);
+
   // Preserve legacy fields while adding a stable category and bounded public message.
   app.addHook("onSend", (request, reply, payload, done) => {
     if (reply.statusCode < 400 || typeof payload !== "string") {
@@ -165,7 +176,7 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
   });
 
   // This API exposes public chain data and never accepts a signed transaction or a key.
-  app.addHook("onRequest", async (_request, reply) => {
+  app.addHook("onRequest", async (request, reply) => {
     reply.header("Access-Control-Allow-Origin", "*");
     reply.header("Access-Control-Allow-Methods", "GET, POST, OPTIONS");
     reply.header(
@@ -174,8 +185,9 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
     );
     reply.header(
       "Access-Control-Expose-Headers",
-      "ETag, Cache-Control, X-API-Schema-Version, Retry-After",
+      "ETag, Cache-Control, X-API-Schema-Version, Retry-After, X-Request-Id",
     );
+    reply.header("X-Request-Id", request.id);
   });
   app.options("/*", async (_request, reply) => reply.code(204).send());
   app.get("/openapi.json", (_request, reply) =>
@@ -277,6 +289,12 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
         message: "The public read exceeded its request budget.",
         requestId: request.id,
       });
+      return;
+    }
+    if (error instanceof RequestShutdownError) {
+      void reply
+        .code(error.statusCode)
+        .send(errorEnvelope("unavailable", "the service is temporarily unavailable", request.id));
       return;
     }
     const status = error.statusCode ?? 500;

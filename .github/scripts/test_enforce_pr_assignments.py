@@ -28,6 +28,7 @@ class FakeGitHub:
         self.owners = set(owners)
         self.permission = permission
         self.issues = {("stellarhyperion/example", 7): {"assignees": [{"login": x} for x in assignees]}}
+        self.missing = set()
         self.links = set()
         self.current = pr()
         self.updates = []
@@ -55,7 +56,10 @@ class FakeGitHub:
                 self.on_second_fetch(self)
             return self.current
         target = path.removeprefix("repos/").split("/issues/")
-        return self.issues[(target[0], int(target[1]))]
+        key = (target[0], int(target[1]))
+        if key in self.missing:
+            raise urllib.error.HTTPError(path, 404, "Not Found", {}, None)
+        return self.issues[key]
 
 
 class AssignmentTests(unittest.TestCase):
@@ -85,6 +89,23 @@ class AssignmentTests(unittest.TestCase):
 
     def test_external_url_fragment_is_not_local_issue(self):
         self.assertEqual(policy.text_references("https://elsewhere.test/page#7", REPO), set())
+
+    def test_external_html_and_markdown_link_labels_are_not_local_issue_refs(self):
+        text = (
+            'Bumps dep <a href="https://redirect.github.com/microsoft/playwright/issues/44640">#44640</a> '
+            '[#44641](https://redirect.github.com/other/repo/issues/44641) '
+            '<a href="https://github.com/StellarHyperion/example/issues/7">#7</a> '
+            '[#8](https://github.com/StellarHyperion/example/issues/8)'
+        )
+        self.assertEqual(policy.text_references(text, REPO),
+                         {("stellarhyperion/example", 7), ("stellarhyperion/example", 8)})
+
+    def test_missing_referenced_issue_is_ignored(self):
+        github = FakeGitHub()
+        github.missing.add(("stellarhyperion/example", 99))
+        self.assertTrue(policy.Enforcement(github).decision(pr(body="Closes #7 and #99"))[0])
+        github.missing.add(("stellarhyperion/example", 7))
+        self.assertFalse(policy.Enforcement(github).decision(pr(body="Closes #7"))[0])
 
     def test_codeowners_extract_users_not_comments_patterns_or_teams(self):
         text = "# @comment\n* @Owner @org/team\n/src @Second # @ignored\n"
