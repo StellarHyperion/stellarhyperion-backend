@@ -43,6 +43,7 @@ import {
 
 import type { EnumSpec, VarSpec } from "./env.js";
 import { EnvReader } from "./env.js";
+import { resolveBuildRevision } from "./build-revision.js";
 import {
   DEFAULT_LANE_FRESHNESS_TARGET,
   type FreshnessSloConfig,
@@ -205,6 +206,8 @@ export interface AppConfig {
   readonly freshnessSlo: FreshnessSloConfig;
   readonly shutdownTimeoutMs: number;
   readonly schemaVersion: string;
+  /** Public hexadecimal build revision, or "unknown" for local builds without release metadata. */
+  readonly buildRevision: string;
   /** Days to retain unreferenced, non-canonical CCTP proof records before bounded pruning. */
   readonly cctpProofRetentionDays: number;
   readonly catchUpBudgetMs: number;
@@ -947,6 +950,7 @@ export function loadConfig(options: LoadOptions = {}): AppConfig {
   }
   const shutdownTimeoutMs = reader.integer(SHUTDOWN_TIMEOUT_MS);
   const schemaVersion = reader.string(SCHEMA_VERSION);
+  const buildRevision = resolveBuildRevision(env);
   if (schemaVersion !== EXPECTED_SCHEMA_VERSION)
     reader.reject(SCHEMA_VERSION, "must match this build's shipped migration version");
   const catchUpBudgetMs = reader.integer(CATCH_UP_BUDGET_MS);
@@ -1149,6 +1153,7 @@ export function loadConfig(options: LoadOptions = {}): AppConfig {
     },
     shutdownTimeoutMs,
     schemaVersion,
+    buildRevision,
     cctpProofRetentionDays,
     catchUpBudgetMs,
     catchUpEnabled,

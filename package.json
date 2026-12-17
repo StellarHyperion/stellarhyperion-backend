@@ -43,29 +43,29 @@
   "dependencies": {
     "@fastify/rate-limit": "^11.2.0",
     "@hyperion/protocol": "file:hyperion-protocol-0.1.0.tgz",
-    "@stellar/stellar-sdk": "^17.4.0",
+    "@stellar/stellar-sdk": "^17.5.0",
     "bullmq": "^6.7.8",
     "fastify": "^5.12.8",
-    "ioredis": "^6.0.0",
-    "node-pg-migrate": "^9.0.0",
+    "ioredis": "^6.1.1",
+    "node-pg-migrate": "^9.0.1",
     "pg": "^8.16.3",
     "pino": "^10.4.0",
     "pino-pretty": "^13.2.0",
-    "viem": "^2.58.2"
+    "viem": "^2.58.13"
   },
   "devDependencies": {
     "@electric-sql/pglite": "^0.5.17",
     "@types/ioredis": "^5.0.0",
-    "@types/node": "^26.6.6",
+    "@types/node": "^26.6.12",
     "@types/pg": "^8.15.6",
-    "eslint": "^10.15.0",
-    "prettier": "^3.10.1",
+    "eslint": "^10.17.0",
+    "prettier": "^3.10.2",
     "typescript": "^6.0.3",
-    "typescript-eslint": "^8.73.0",
-    "vitest": "^5.1.1"
+    "typescript-eslint": "^8.75.0",
+    "vitest": "^5.1.2"
   },
   "overrides": {
-    "cross-spawn": "7.1.0",
+    "cross-spawn": "7.1.1",
     "ws": "8.23.0",
     "node-pg-migrate": {
       "glob": "14.0.6"

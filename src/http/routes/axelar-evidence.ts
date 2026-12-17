@@ -18,6 +18,16 @@ const EVIDENCE_QUERY = `
    LIMIT 5
 `;
 
+const SUPPORT_SNAPSHOT_EVIDENCE_QUERY = `
+  SELECT status, command_id, execution_tx_hash, receipt_block_hash, destination_chain,
+         its_address, token_id, registered_token, token_manager, payment_recipient,
+         payment_amount
+    FROM axelar_delivery_evidence
+   WHERE transfer_id = $1
+   ORDER BY verified_at DESC, id DESC
+   LIMIT 1
+`;
+
 const QUARANTINE_QUERY = `
   SELECT provider_reference, schema, payload, first_seen_at, last_seen_at, replay_count
     FROM axelar_status_quarantine
@@ -146,6 +156,76 @@ export function registerAxelarEvidenceRoutes(app: FastifyInstance, deps: ServerD
 
   app.get("/v1/transfers/:id/evidence", getEvidence);
   app.get("/api/v1/transfers/:id/evidence", getEvidence);
+
+  const getSupportSnapshot = async (
+    request: FastifyRequest<{ Params: { id: string } }>,
+    reply: FastifyReply,
+  ) => {
+    const version = negotiateSchemaVersion(request, reply);
+    if (version === null) return;
+    const transferId = request.params.id;
+    if (!/^[1-9][0-9]{0,18}$/.test(transferId) || BigInt(transferId) > 9223372036854775807n)
+      return reply.code(400).send({
+        error: "invalid_transfer_id",
+        message: "transfer id must be a positive database identifier",
+      });
+
+    const { rows: transfers } = await db.query(
+      `SELECT id, route, origin_chain, origin_router, nonce, sender, token, origin_tx
+         FROM outbound_transfer WHERE id = $1 LIMIT 1`,
+      [transferId],
+    );
+    const transfer = transfers[0];
+    if (transfer === undefined)
+      return reply.code(404).send({
+        error: "not_found",
+        message: `no transfer found with id ${transferId}`,
+      });
+
+    const isAxelar = integer(transfer, "route") === RouteKind.AxelarIts;
+    const evidenceRows = isAxelar
+      ? (await db.query(SUPPORT_SNAPSHOT_EVIDENCE_QUERY, [transferId])).rows
+      : [];
+    const latest = evidenceRows[0];
+    const verified = latest !== undefined && text(latest, "status") === "canonical";
+    const payload = {
+      transferId: text(transfer, "id"),
+      anchors: {
+        sourceTransactionHash: text(transfer, "origin_tx"),
+        axelarCommandId: latest === undefined ? null : text(latest, "command_id"),
+        destinationTransactionHash: latest === undefined ? null : text(latest, "execution_tx_hash"),
+        destinationBlockHash: latest === undefined ? null : text(latest, "receipt_block_hash"),
+      },
+      verifiedRouteFacts: verified
+        ? {
+            route: "axelar_its",
+            sourceChain: text(transfer, "origin_chain"),
+            sourceRouter: textOrNull(transfer, "origin_router"),
+            sourceNonce: bigintOf(transfer, "nonce").toString(),
+            sourceSender: text(transfer, "sender"),
+            sourceToken: text(transfer, "token"),
+            destinationChain: text(latest, "destination_chain"),
+            recipient: text(latest, "payment_recipient"),
+            amount: bigintOf(latest, "payment_amount").toString(),
+            interchainTokenService: text(latest, "its_address"),
+            tokenId: text(latest, "token_id"),
+            destinationToken: text(latest, "registered_token"),
+            tokenManager: text(latest, "token_manager"),
+          }
+        : null,
+      evidenceOutcome: !isAxelar
+        ? "not_applicable"
+        : latest === undefined
+          ? "unavailable"
+          : verified
+            ? "verified"
+            : "not_verified",
+    };
+    return reply.send(withSchemaMetadata(payload, version));
+  };
+
+  app.get("/v1/transfers/:id/support-snapshot", getSupportSnapshot);
+  app.get("/api/v1/transfers/:id/support-snapshot", getSupportSnapshot);
 }
 
 function checklist(verified: boolean, hasStoredProof: boolean) {
