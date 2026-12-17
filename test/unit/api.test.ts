@@ -85,6 +85,45 @@ describe("REST API endpoints", () => {
     await app.close();
   });
 
+  it("exposes request IDs to cross-origin clients on success and errors", async () => {
+    const app = buildServer({
+      config,
+      logger,
+      db: new MockDb({}) as unknown as Database,
+      readiness: [],
+    });
+    app.get("/test/request-id", (request) => ({ requestId: request.id }));
+
+    const preflight = await app.inject({
+      method: "OPTIONS",
+      url: "/test/request-id",
+      headers: {
+        origin: "https://consumer.example",
+        "access-control-request-method": "GET",
+      },
+    });
+    expect(preflight.statusCode).toBe(204);
+    expect(preflight.headers["access-control-expose-headers"]).toMatch(
+      /(?:^|,\s*)X-Request-Id(?:,|$)/i,
+    );
+
+    const success = await app.inject({
+      method: "GET",
+      url: "/test/request-id",
+      headers: { origin: "https://consumer.example" },
+    });
+    expect(success.headers["x-request-id"]).toBe(success.json().requestId);
+
+    const error = await app.inject({
+      method: "GET",
+      url: "/no-such-route",
+      headers: { origin: "https://consumer.example" },
+    });
+    expect(error.headers["x-request-id"]).toBe(error.json().requestId);
+
+    await app.close();
+  });
+
   it("preserves legacy route error and adds the stable validation category", async () => {
     const app = buildServer({
       config,

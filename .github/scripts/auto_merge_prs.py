@@ -17,7 +17,7 @@ import urllib.error
 import urllib.parse
 
 from check_pr_description import DEPENDENCY_BOTS, validate_description, visible_markdown
-from enforce_pr_assignments import Enforcement, GitHub, text_references
+from enforce_pr_assignments import Enforcement, GitHub, optional_issue, text_references
 from pr_safety import CONTEXT as SAFETY_CONTEXT, STATUS_AUTHOR, compare as safety_compare, findings as safety_findings
 
 CI_PATH = ".github/workflows/dev-ci.yml"
@@ -26,6 +26,7 @@ CI_GATE = "dev gate"
 BOT_LOGIN = "github-actions[bot]"
 MARKER = "<!-- hyperion-auto-merge:v1 -->"
 SHA = re.compile(r"[0-9a-f]{40}")
+DETAILS_TAG = re.compile(r"</?details\b[^>]*>", re.IGNORECASE)
 ISSUE_TARGET = (r"(?:https://github\.com/[\w.-]+/[\w.-]+/issues/[1-9]\d*"
                 r"|[\w.-]+/[\w.-]+#[1-9]\d*|#[1-9]\d*)\b")
 CLOSING_REFERENCE = re.compile(
@@ -84,6 +85,26 @@ def completion_references(body, repository):
     return refs
 
 
+def dependency_issue_text(body):
+    """Ignore generated release notes, not maintainer text or GitHub's linked issues."""
+    visible = []
+    depth = start = 0
+    for tag in DETAILS_TAG.finditer(body):
+        if tag.group().startswith("</"):
+            if depth == 0:
+                continue
+            depth -= 1
+        else:
+            if depth == 0:
+                visible.append(body[start:tag.start()])
+            depth += 1
+        if depth == 0:
+            start = tag.end()
+    if depth == 0:
+        visible.append(body[start:])
+    return "\n".join(visible)
+
+
 class AutoMerge:
     def __init__(self, github, policy, default_branch):
         self.github, self.policy, self.default_branch = github, policy, default_branch
@@ -140,13 +161,17 @@ class AutoMerge:
         return (run["id"], attempt), reasons
 
     def issues(self, pr):
+        body = pr.get("body") or ""
+        user = pr["user"]
+        if user["type"] == "Bot" and user["login"].lower() in DEPENDENCY_BOTS:
+            body = dependency_issue_text(body)
         refs = text_references(pr.get("title"), self.github.repository)
-        refs |= text_references(pr.get("body"), self.github.repository)
+        refs |= text_references(body, self.github.repository)
         refs |= self.github.linked_issues(pr["number"])
         issues = []
         for repo, number in sorted(refs):
-            issue = self.github.request(f"repos/{repo}/issues/{number}")
-            if "pull_request" not in issue:
+            issue = optional_issue(self.github, repo, number)
+            if issue is not None:
                 issues.append((repo, number, issue.get("title"), issue.get("body"), issue.get("state"),
                                tuple(sorted(user["login"].lower() for user in issue["assignees"]))))
         return tuple(issues)
@@ -419,8 +444,8 @@ class IssueCompletion:
         refs = {(repo, issue) for repo, issue in refs if repo.split("/")[0] == organization}
         candidates = []
         for repo, issue_number in sorted(refs):
-            issue = self.github.request(f"repos/{repo}/issues/{issue_number}")
-            if ("pull_request" not in issue
+            issue = optional_issue(self.github, repo, issue_number)
+            if (issue is not None
                     and author in {user["login"].lower() for user in issue["assignees"]}
                     and not (issue.get("state") == "closed" and issue.get("state_reason") == "completed")):
                 candidates.append((repo, issue_number))
@@ -497,7 +522,8 @@ def main():
             result = bot.process(number, dry_run)
         except Exception as error:
             errors += 1
-            result = f"ERROR: {type(error).__name__}; merge or issue completion requires a retry"
+            detail = f"GitHub API HTTP {error.code}" if isinstance(error, urllib.error.HTTPError) else type(error).__name__
+            result = f"ERROR: {detail}; merge or issue completion requires a retry"
             try:
                 bot.comment(number, ["GitHub API or policy verification failed. The bot will retry; a maintainer should inspect the Automatic PR merge workflow if this persists."], dry_run)
             except Exception:

@@ -19,7 +19,7 @@
         "operationId": "getTransfersBulk",
         "tags": ["Transfers"],
         "summary": "Look up a bounded set of transfers by canonical source identities",
-        "description": "Each identity is scoped by source chain, emitting router, and full-width nonce. Results preserve input order and distinguish found transfers, indexed-but-missing transfers, and identities whose source history is unavailable.",
+        "description": "Each identity is scoped by source chain, emitting router, and full-width nonce. Results preserve input order and distinguish found transfers, indexed-but-missing transfers, and identities whose source history is unavailable. An empty identities array returns no results; duplicate identities are returned for each input occurrence but looked up once.",
         "parameters": [
           { "$ref": "#/components/parameters/SchemaVersionHeader" },
           { "$ref": "#/components/parameters/SchemaVersionQuery" }
@@ -34,7 +34,7 @@
                 "properties": {
                   "identities": {
                     "type": "array",
-                    "minItems": 1,
+                    "minItems": 0,
                     "maxItems": 50,
                     "items": { "$ref": "#/components/schemas/TransferIdentity" }
                   }
@@ -178,6 +178,28 @@
         ],
         "responses": {
           "200": { "$ref": "#/components/responses/Evidence" },
+          "400": { "$ref": "#/components/responses/Error" },
+          "404": { "$ref": "#/components/responses/Error" },
+          "429": { "$ref": "#/components/responses/Error" },
+          "500": { "$ref": "#/components/responses/Error" },
+          "503": { "$ref": "#/components/responses/Error" },
+          "504": { "$ref": "#/components/responses/Error" }
+        }
+      }
+    },
+    "/v1/transfers/{id}/support-snapshot": {
+      "get": {
+        "operationId": "getAxelarTransferSupportSnapshot",
+        "tags": ["Evidence"],
+        "summary": "Export a compact public Axelar transfer support snapshot",
+        "description": "Returns public transaction and block-hash anchors, route facts only when backed by canonical Axelar ITS proof, and a normalized evidence outcome. Raw provider responses, quarantine payloads, and internal errors are excluded.",
+        "parameters": [
+          { "$ref": "#/components/parameters/TransferId" },
+          { "$ref": "#/components/parameters/SchemaVersionHeader" },
+          { "$ref": "#/components/parameters/SchemaVersionQuery" }
+        ],
+        "responses": {
+          "200": { "$ref": "#/components/responses/SupportSnapshot" },
           "400": { "$ref": "#/components/responses/Error" },
           "404": { "$ref": "#/components/responses/Error" },
           "429": { "$ref": "#/components/responses/Error" },
@@ -447,6 +469,17 @@
           }
         }
       },
+      "SupportSnapshot": {
+        "description": "Compact public Axelar transfer snapshot without raw provider data or internal diagnostics.",
+        "headers": {
+          "X-API-Schema-Version": { "schema": { "type": "string", "enum": ["1.0", "1.1"] } }
+        },
+        "content": {
+          "application/json": {
+            "schema": { "$ref": "#/components/schemas/SupportSnapshotVersionedResponse" }
+          }
+        }
+      },
       "Error": {
         "description": "Normalized public error. Endpoint-specific legacy fields may be present; unrecognized fields must be ignored.",
         "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Error" } } }
@@ -698,9 +731,21 @@
       },
       "TransferList": {
         "type": "object",
-        "required": ["transfers", "limit", "count", "nextCursor"],
+        "required": ["transfers", "filters", "limit", "count", "nextCursor"],
         "properties": {
           "transfers": { "type": "array", "items": { "$ref": "#/components/schemas/Transfer" } },
+          "filters": {
+            "type": "object",
+            "properties": {
+              "originChain": { "type": "string" },
+              "destinationChain": { "type": "string" },
+              "route": { "type": "integer", "minimum": 0, "maximum": 3 },
+              "sender": { "type": "string" },
+              "recipient": { "type": "string" },
+              "search": { "type": "string" }
+            },
+            "additionalProperties": false
+          },
           "limit": { "type": "integer" },
           "offset": { "type": "integer" },
           "count": { "type": "integer" },
@@ -1112,6 +1157,68 @@
         },
         "additionalProperties": true
       },
+      "SupportSnapshotResponse": {
+        "type": "object",
+        "required": ["transferId", "anchors", "verifiedRouteFacts", "evidenceOutcome"],
+        "properties": {
+          "transferId": { "$ref": "#/components/schemas/DecimalString" },
+          "anchors": {
+            "type": "object",
+            "required": [
+              "sourceTransactionHash",
+              "axelarCommandId",
+              "destinationTransactionHash",
+              "destinationBlockHash"
+            ],
+            "properties": {
+              "sourceTransactionHash": { "type": "string" },
+              "axelarCommandId": { "type": ["string", "null"] },
+              "destinationTransactionHash": { "type": ["string", "null"] },
+              "destinationBlockHash": { "type": ["string", "null"] }
+            },
+            "additionalProperties": false
+          },
+          "verifiedRouteFacts": {
+            "type": ["object", "null"],
+            "required": [
+              "route",
+              "sourceChain",
+              "sourceRouter",
+              "sourceNonce",
+              "sourceSender",
+              "sourceToken",
+              "destinationChain",
+              "recipient",
+              "amount",
+              "interchainTokenService",
+              "tokenId",
+              "destinationToken",
+              "tokenManager"
+            ],
+            "properties": {
+              "route": { "type": "string", "const": "axelar_its" },
+              "sourceChain": { "type": "string" },
+              "sourceRouter": { "type": ["string", "null"] },
+              "sourceNonce": { "$ref": "#/components/schemas/DecimalString" },
+              "sourceSender": { "type": "string" },
+              "sourceToken": { "type": "string" },
+              "destinationChain": { "type": "string" },
+              "recipient": { "type": "string" },
+              "amount": { "$ref": "#/components/schemas/DecimalString" },
+              "interchainTokenService": { "type": "string" },
+              "tokenId": { "type": "string" },
+              "destinationToken": { "type": "string" },
+              "tokenManager": { "type": "string" }
+            },
+            "additionalProperties": false
+          },
+          "evidenceOutcome": {
+            "type": "string",
+            "enum": ["verified", "not_verified", "unavailable", "not_applicable"]
+          }
+        },
+        "additionalProperties": true
+      },
       "EvidenceResponseVersioned": {
         "allOf": [
           { "$ref": "#/components/schemas/EvidenceResponse" },
@@ -1122,6 +1229,18 @@
         "anyOf": [
           { "$ref": "#/components/schemas/EvidenceResponse" },
           { "$ref": "#/components/schemas/EvidenceResponseVersioned" }
+        ]
+      },
+      "SupportSnapshotResponseVersioned": {
+        "allOf": [
+          { "$ref": "#/components/schemas/SupportSnapshotResponse" },
+          { "$ref": "#/components/schemas/VersionMetadata" }
+        ]
+      },
+      "SupportSnapshotVersionedResponse": {
+        "anyOf": [
+          { "$ref": "#/components/schemas/SupportSnapshotResponse" },
+          { "$ref": "#/components/schemas/SupportSnapshotResponseVersioned" }
         ]
       },
       "Error": {
