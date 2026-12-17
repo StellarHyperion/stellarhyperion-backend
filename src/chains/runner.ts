@@ -48,6 +48,7 @@ import type {
 import { KeeperWorker } from "../keeper/worker.js";
 import type { WorkerPolicyStore } from "../runtime/worker-policy.js";
 import { viemClient } from "./evm/client.js";
+import { EvmReadTelemetry } from "./evm/telemetry.js";
 import { EvmWatcher, type EvmProgress } from "./evm/watcher.js";
 import { StellarRpc } from "./stellar/rpc.js";
 import { StellarWatcher } from "./stellar/watcher.js";
@@ -537,6 +538,7 @@ function evmWorker(
   executionId?: string,
 ): Worker {
   const child = logger.child({ chain: config.chain, chainId: config.chainId });
+  const telemetry = new EvmReadTelemetry();
   const watcher = new EvmWatcher({
     ...(app
       ? { ownerId: `${app.indexerLeaseOwnerId}:${randomUUID()}`, leaseTtlMs: app.indexerLeaseTtlMs }
@@ -553,9 +555,10 @@ function evmWorker(
     allowFinalityFallback: config.allowFinalityFallback ?? false,
     reorgDepth: config.reorgDepth,
     logRange: config.logRange,
-    client: viemClient(config.rpcUrls, { logger: child }),
+    client: viemClient(config.rpcUrls, { logger: child, telemetry }),
     db,
     logger: child,
+    telemetry,
   });
   return new PolledWorker(watcher, config.pollIntervalMs, child, {
     db,

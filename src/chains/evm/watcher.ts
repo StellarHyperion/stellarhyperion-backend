@@ -55,8 +55,16 @@ import {
   type EvmFinalityPolicyChange,
 } from "./store.js";
 import { decodeRouterLog, fetchEvmLogsAdaptive, LogShapeError, signatureOf } from "./logs.js";
+import type { EvmLogFetchTimingOptions } from "./logs.js";
 import type { EvmClient, RawEvmLog } from "./client.js";
 import { readEvmBlockCheckpointHash, recordEvmBlockCheckpoint } from "./checkpoints.js";
+import {
+  EvmReadTelemetry,
+  instrumentEvmClient,
+  observeEvmRead,
+  type EvmProviderCategory,
+  type EvmProviderReadTelemetrySnapshot,
+} from "./telemetry.js";
 
 /**
  * How far behind the confirmation line still counts as current.
@@ -92,6 +100,14 @@ export interface EvmWatcherOptions {
   readonly client: EvmClient;
   readonly db: Transactional;
   readonly logger: Logger;
+  /** Optional bounded collector for independently timed checkpoint and log reads. */
+  readonly telemetry?: EvmReadTelemetry;
+  readonly readTelemetry?: EvmReadTelemetry;
+  readonly provider?: EvmProviderCategory;
+  readonly providerCategory?: EvmProviderCategory;
+  readonly now?: () => number;
+  readonly clock?: () => number;
+  readonly nowMs?: () => number;
   /** Unique worker identity for expiring database lease ownership (#46). */
   readonly ownerId?: string;
   /** Lease TTL in milliseconds (#46). Defaults to 30_000. */
@@ -125,6 +141,11 @@ export class EvmWatcher {
   private readonly ownerId: string;
   private readonly leaseTtlMs: number;
   private readonly recentPolicyChanges: EvmFinalityPolicyChange[] = [];
+  private readonly latencyTelemetry: EvmReadTelemetry;
+  private readonly client: EvmClient;
+  private readonly providerOption: EvmProviderCategory | undefined;
+  private readonly clock: (() => number) | undefined;
+  private readonly nowMs: (() => number) | undefined;
 
   constructor(private readonly options: EvmWatcherOptions) {
     this.ownerId = options.ownerId ?? randomUUID();
@@ -145,6 +166,17 @@ export class EvmWatcher {
       (!Number.isSafeInteger(options.deploymentRevision) || options.deploymentRevision < 1)
     )
       throw new RangeError("invalid EVM deployment revision");
+    const telemetry = options.telemetry ?? options.readTelemetry ?? new EvmReadTelemetry();
+    this.latencyTelemetry = telemetry;
+    this.providerOption = options.provider ?? options.providerCategory;
+    this.clock = options.now ?? options.clock;
+    this.nowMs = options.nowMs;
+    this.client = instrumentEvmClient(options.client, {
+      telemetry,
+      ...(this.providerOption === undefined ? {} : { provider: this.providerOption }),
+      ...(this.clock === undefined ? {} : { now: this.clock }),
+      ...(this.nowMs === undefined ? {} : { nowMs: this.nowMs }),
+    });
   }
 
   get name(): string {
@@ -157,6 +189,22 @@ export class EvmWatcher {
 
   get recoveryPending(): boolean {
     return this.pendingReorgRecovery;
+  }
+
+  get telemetry(): EvmReadTelemetry {
+    return this.latencyTelemetry;
+  }
+
+  get readTelemetry(): EvmReadTelemetry {
+    return this.latencyTelemetry;
+  }
+
+  telemetrySnapshot(): EvmProviderReadTelemetrySnapshot {
+    return this.latencyTelemetry.snapshot();
+  }
+
+  readTelemetrySnapshot(): EvmProviderReadTelemetrySnapshot {
+    return this.latencyTelemetry.snapshot();
   }
 
   get policy(): EvmFinalityPolicy {
@@ -186,7 +234,8 @@ export class EvmWatcher {
     limit = 100,
   ): Promise<{ written: number; ignored: number }> {
     throwIfAborted(signal);
-    const { db, client, chainKey, router } = this.options;
+    const { db, chainKey, router } = this.options;
+    const client = this.client;
     await this.confirmChain(signal);
     const evidence = await readQuarantinedEvmLogs(db, chainKey, router, limit);
     const head = await client.blockNumber(signal);
@@ -295,7 +344,8 @@ export class EvmWatcher {
     )
       throw new Error("backfill range exceeds the configured deployment or page bound");
     throwIfAborted(signal);
-    const { router, client, db, chainKey } = this.options;
+    const { router, db, chainKey } = this.options;
+    const client = this.client;
     await this.confirmChain(signal);
     const head = await client.blockNumber(signal);
     if (to > (await this.scanLimit(head, signal)).boundary)
@@ -304,6 +354,7 @@ export class EvmWatcher {
       client,
       { address: router, fromBlock: from, toBlock: to },
       signal,
+      this.logTiming(),
     );
     if (
       fetched.some(
@@ -422,8 +473,8 @@ export class EvmWatcher {
    * a watcher starting from a deployment block months back catches up without sleeping per range.
    */
   async tick(signal: AbortSignal): Promise<boolean> {
-    const { chainKey, chainId, router, db, logger, client, confirmations, reorgDepth } =
-      this.options;
+    const { chainKey, chainId, router, db, logger, confirmations, reorgDepth } = this.options;
+    const client = this.client;
     const leaseContract = router.toLowerCase();
 
     const lease = await acquireLease(db, {
@@ -457,14 +508,25 @@ export class EvmWatcher {
 
       let from = base + 1n;
       let reorgDetected = false;
-      const checkpointHash =
-        !fresh && stored !== null && stored.hash === null
-          ? await readEvmBlockCheckpointHash(
+      let checkpointHash: string | null = null;
+      if (!fresh && stored !== null && stored.hash === null) {
+        const position = stored.position;
+        checkpointHash = await observeEvmRead(
+          {
+            telemetry: this.latencyTelemetry,
+            kind: "checkpoint",
+            provider: "database",
+            ...(this.clock === undefined ? {} : { now: this.clock }),
+            ...(this.nowMs === undefined ? {} : { nowMs: this.nowMs }),
+          },
+          () =>
+            readEvmBlockCheckpointHash(
               db,
               { chainKey, contract: router, deploymentRevision: revision },
-              stored.position,
-            )
-          : null;
+              position,
+            ),
+        );
+      }
       const expectedHash = stored?.hash ?? checkpointHash;
       if (!fresh && stored !== null && expectedHash !== null) {
         const rewound = await this.checkForReorg(stored.position, expectedHash, signal);
@@ -494,6 +556,7 @@ export class EvmWatcher {
         client,
         { address: router, fromBlock: from, toBlock: to },
         signal,
+        this.logTiming(),
       );
       if (
         fetched.some(
@@ -720,6 +783,15 @@ export class EvmWatcher {
     }
   }
 
+  private logTiming(): EvmLogFetchTimingOptions {
+    return {
+      telemetry: this.latencyTelemetry,
+      ...(this.providerOption === undefined ? {} : { provider: this.providerOption }),
+      ...(this.clock === undefined ? {} : { now: this.clock }),
+      ...(this.nowMs === undefined ? {} : { nowMs: this.nowMs }),
+    };
+  }
+
   private resolveDeployment(stored: Awaited<ReturnType<typeof readCursor>>): {
     readonly base: bigint;
     readonly fresh: boolean;
@@ -811,9 +883,9 @@ export class EvmWatcher {
       return { boundary: depth, kind: "confirmations", finalized: null };
     let finalized: { number: bigint; hash: Hex };
     try {
-      if (!this.options.client.finalizedBlock)
-        throw new Error("finalized block tags are unsupported");
-      finalized = await this.options.client.finalizedBlock(signal);
+      const finalizedBlock = this.client.finalizedBlock?.bind(this.client);
+      if (finalizedBlock === undefined) throw new Error("finalized block tags are unsupported");
+      finalized = await finalizedBlock(signal);
     } catch {
       throwIfAborted(signal);
       if (!this.options.allowFinalityFallback)
@@ -844,7 +916,7 @@ export class EvmWatcher {
    */
   private async confirmChain(signal: AbortSignal): Promise<void> {
     if (this.chainConfirmed) return;
-    const actual = await this.options.client.chainId(signal);
+    const actual = await this.client.chainId(signal);
     if (actual !== this.options.chainId) {
       throw new Error(
         `the endpoint for ${this.options.chainKey} reports chain id ${String(actual)} and the deployment record says ${String(this.options.chainId)}. ` +
@@ -868,7 +940,7 @@ export class EvmWatcher {
     signal: AbortSignal,
   ): Promise<bigint | null> {
     const { chainKey, logger, reorgDepth, confirmations } = this.options;
-    const blocks = await this.options.client.blocks([position], signal);
+    const blocks = await this.client.blocks([position], signal);
     const actual = blocks.get(position)?.hash ?? null;
 
     if (actual !== null && actual.toLowerCase() === expected.toLowerCase()) return null;
