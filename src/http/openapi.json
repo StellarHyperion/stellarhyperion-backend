@@ -165,6 +165,77 @@
         }
       }
     },
+    "/v1/axelar/evidence-readiness": {
+      "get": {
+        "operationId": "getAxelarEvidenceReadiness",
+        "tags": ["Evidence"],
+        "summary": "Summarize recent Axelar ITS evidence readiness by known destination route",
+        "description": "Requires an explicit recent window from 1 to 720 hours. Provider-only statuses are candidate discovery and never count as verified evidence or completed payouts. Stale counts include the latest orphaned or superseded evidence for a transfer.",
+        "parameters": [
+          {
+            "name": "windowHours",
+            "in": "query",
+            "required": true,
+            "schema": { "type": "integer", "minimum": 1, "maximum": 720 }
+          },
+          { "$ref": "#/components/parameters/SchemaVersionHeader" },
+          { "$ref": "#/components/parameters/SchemaVersionQuery" }
+        ],
+        "responses": {
+          "200": {
+            "description": "Evidence readiness counts for the supported Axelar ITS destination routes.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": ["generatedAt", "window", "providerStatusSufficient", "routes"],
+                  "properties": {
+                    "generatedAt": { "$ref": "#/components/schemas/Timestamp" },
+                    "window": {
+                      "type": "object",
+                      "required": ["hours", "from", "to"],
+                      "properties": {
+                        "hours": { "type": "integer", "minimum": 1, "maximum": 720 },
+                        "from": { "$ref": "#/components/schemas/Timestamp" },
+                        "to": { "$ref": "#/components/schemas/Timestamp" }
+                      }
+                    },
+                    "providerStatusSufficient": { "type": "boolean", "const": false },
+                    "routes": {
+                      "type": "array",
+                      "items": {
+                        "type": "object",
+                        "required": [
+                          "route",
+                          "destinationChain",
+                          "queued",
+                          "candidateOnly",
+                          "verified",
+                          "stale"
+                        ],
+                        "properties": {
+                          "route": { "type": "string", "const": "axelar_its" },
+                          "destinationChain": { "type": "string" },
+                          "queued": { "type": "integer", "minimum": 0 },
+                          "candidateOnly": { "type": "integer", "minimum": 0 },
+                          "verified": { "type": "integer", "minimum": 0 },
+                          "stale": { "type": "integer", "minimum": 0 }
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "400": { "$ref": "#/components/responses/Error" },
+          "429": { "$ref": "#/components/responses/Error" },
+          "500": { "$ref": "#/components/responses/Error" },
+          "503": { "$ref": "#/components/responses/Error" },
+          "504": { "$ref": "#/components/responses/Error" }
+        }
+      }
+    },
     "/v1/transfers/{id}/evidence": {
       "get": {
         "operationId": "getTransferEvidence",
