@@ -51,14 +51,15 @@ async function main(): Promise<void> {
   if (!owner || !first || !["start", "resume", "cancel"].includes(command ?? ""))
     throw new Error("Use --help for the local operator command format.");
   const config = loadConfig();
-  const db = Database.open(config.databaseUrl, { applicationName: "hyperion-evm-backfill" });
-  const manager = new EvmBackfillManager(config.indexer.evm, db, createLogger(config));
   const controller = new AbortController();
   const cancelWaiting = () => {
     controller.abort();
   };
   process.on("SIGINT", cancelWaiting);
   process.on("SIGTERM", cancelWaiting);
+
+  const db = Database.open(config.databaseUrl, { applicationName: "hyperion-evm-backfill" });
+  const manager = new EvmBackfillManager(config.indexer.evm, db, createLogger(config));
   try {
     let result;
     if (command === "start") {
