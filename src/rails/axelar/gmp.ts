@@ -166,8 +166,7 @@ export class AxelarGmpClient implements RailClient {
   }
   private reportFor(row: GmpRow): RailReport {
     const status = typeof row.status === "string" ? row.status : "";
-    const statusMissing =
-      row.status === undefined || row.status === null || row.status === "";
+    const statusMissing = row.status === undefined || row.status === null || row.status === "";
     const simplified = typeof row.simplified_status === "string" ? row.simplified_status : null;
     const flags = [...RECOVERABLE_FLAGS, ...FATAL_FLAGS].filter((flag) => row[flag] === true);
     let mapped = MAPPING[status];
@@ -209,12 +208,11 @@ export class AxelarGmpClient implements RailClient {
       ...(unsupportedStatus || unsupportedSchema
         ? {
             quarantine: {
-              schema:
-                statusMissing
-                  ? "missing_status"
-                  : unsupportedSchema
-                    ? "unsupported_row"
-                    : "unsupported_status",
+              schema: statusMissing
+                ? "missing_status"
+                : unsupportedSchema
+                  ? "unsupported_row"
+                  : "unsupported_status",
               providerReference:
                 typeof row.message_id === "string"
                   ? safeString(row.message_id)
