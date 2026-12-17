@@ -20,6 +20,11 @@ import { readKeeperSubmissionMetrics } from "../../keeper/outcomes.js";
 import { keeperJobTelemetry } from "../../keeper/telemetry.js";
 import { readWorkerRuns } from "../../runtime/worker-runs.js";
 import { readCommittedReorgRecovery, reorgRecoveryState } from "../reorg-recovery.js";
+import {
+  emptyCctpOutcomeLatency,
+  readCctpOutcomeLatency,
+  type CctpOutcomeLatencySnapshot,
+} from "../../rails/cctp/outcome-latency.js";
 
 export function registerMetricsRoutes(app: FastifyInstance, deps: ServerDeps): void {
   const db: Database = deps.db;
@@ -171,6 +176,14 @@ export function registerMetricsRoutes(app: FastifyInstance, deps: ServerDeps): v
       canonicalProofCounts: proofRejections.coverage,
     };
     const database = typeof db.telemetrySnapshot === "function" ? db.telemetrySnapshot() : null;
+    // Source finality to attestation and attestation to destination verification are separate
+    // measurements. Neither the route nor the metric carries a transfer or message identifier.
+    let cctpOutcomeLatency: CctpOutcomeLatencySnapshot = emptyCctpOutcomeLatency();
+    try {
+      cctpOutcomeLatency = await readCctpOutcomeLatency(db);
+    } catch (error) {
+      if (!isMissingSchema(error)) throw error;
+    }
     let keeperSubmissions = {
       simulated: 0,
       submitted: 0,
@@ -207,6 +220,7 @@ export function registerMetricsRoutes(app: FastifyInstance, deps: ServerDeps): v
       proofRejectionsByRail: proofRejections.byRail,
       proofRejectionIngestion: proofRejections.ingestion,
       proofRejectionCoverage: proofRejections.coverage,
+      cctpOutcomeLatency,
       freshnessSlo,
       database,
       deploymentMode: deps.config.deploymentMode,
@@ -223,4 +237,14 @@ export function registerMetricsRoutes(app: FastifyInstance, deps: ServerDeps): v
       keeperJobLatency: keeperJobTelemetry.snapshot(),
     });
   });
+}
+
+/** An older schema has no latency observations yet; that is a coverage gap, not a server error. */
+function isMissingSchema(error: unknown): boolean {
+  return (
+    typeof error === "object" &&
+    error !== null &&
+    "code" in error &&
+    (error.code === "42P01" || error.code === "42703")
+  );
 }

@@ -37,6 +37,11 @@
  *   observations; they do not create destination payout proof.
  * - A message selected after expired-candidate filtering can still be surfaced as pending when only
  *   expired candidates exist, so callers do not treat expiry metadata as a completed payout.
+ *
+ * Outcome latency is measured in `./outcome-latency.ts`, not here. Source-final-to-attestation is
+ * Circle's interval and attestation-to-destination-verification is ours; they are summarized from
+ * stored timestamps as two independent, identifier-free metrics. Iris status alone is never used
+ * as either endpoint of a completed-outcome measurement.
  */
 import { CHAINS, IRIS_API, isChainKey, type NetworkMode } from "@hyperion/protocol";
 import { keccak256, type Hex } from "viem";
@@ -350,8 +355,10 @@ export class IrisClient implements RailClient {
 
     const reports = messages.map(reportFor);
     const activeReports = reports.filter((candidate) => candidate.status !== "expired");
-    const selectedReport = activeReports.at(-1) ?? reports[0];
-    if (!selectedReport) return { kind: "missing" };
+    const eligible = activeReports.length > 0 ? activeReports : reports;
+    const selectedReport = eligible.reduce((best, candidate) =>
+      compareReports(candidate, best) > 0 ? candidate : best,
+    );
     const report =
       activeReports.length === 0
         ? { ...selectedReport, status: "pending" as const }
@@ -756,6 +763,40 @@ function messageLimitViolation(message: IrisMessage): string | null {
     return `attestation exceeds ${MAX_IRIS_ATTESTATION_BYTES} characters`;
   }
   return null;
+}
+
+/**
+ * Order candidate reports independent of the provider's response order.
+ *
+ * The newest observation wins so a replacement attestation outranks the older one whichever way
+ * Circle lists them. When timestamps are missing or equal, a stable content key breaks the tie so
+ * equivalent responses always select the same candidate.
+ */
+function compareReports(a: RailReport, b: RailReport): number {
+  const aTime = a.attestationTimestamp?.getTime();
+  const bTime = b.attestationTimestamp?.getTime();
+  const aHasTime = typeof aTime === "number" && Number.isFinite(aTime);
+  const bHasTime = typeof bTime === "number" && Number.isFinite(bTime);
+  if (aHasTime !== bHasTime) return aHasTime ? 1 : -1;
+  if (aHasTime && bHasTime && aTime !== bTime) return aTime - bTime;
+  const aKey = reportTieBreakKey(a);
+  const bKey = reportTieBreakKey(b);
+  return aKey < bKey ? -1 : aKey > bKey ? 1 : 0;
+}
+
+function reportTieBreakKey(report: RailReport): string {
+  const version = report.cctpMessageVersion;
+  return JSON.stringify([
+    report.messageDigest ?? "",
+    report.messageNonce ?? "",
+    report.reference ?? "",
+    report.messageBytes ?? "",
+    report.attestationSignature ?? "",
+    report.railStatus,
+    version?.messageDigest ?? "",
+    version?.attestationDigest ?? "",
+    version?.expirationBlock ?? "",
+  ]);
 }
 
 function describe(cause: unknown): string {
