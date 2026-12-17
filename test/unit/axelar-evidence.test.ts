@@ -74,6 +74,7 @@ function snapshotDb(status: string): Database {
   };
   return {
     query: async (sql: string) => {
+      await Promise.resolve();
       if (sql.includes("FROM outbound_transfer"))
         return {
           rows: [
@@ -90,8 +91,7 @@ function snapshotDb(status: string): Database {
           ],
           rowCount: 1,
         };
-      if (sql.includes("FROM axelar_delivery_evidence"))
-        return { rows: [evidence], rowCount: 1 };
+      if (sql.includes("FROM axelar_delivery_evidence")) return { rows: [evidence], rowCount: 1 };
       throw new Error("support snapshots must not read provider quarantine");
     },
   } as unknown as Database;

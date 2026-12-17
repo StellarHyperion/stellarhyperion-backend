@@ -193,29 +193,26 @@ export function registerAxelarEvidenceRoutes(app: FastifyInstance, deps: ServerD
       anchors: {
         sourceTransactionHash: text(transfer, "origin_tx"),
         axelarCommandId: latest === undefined ? null : text(latest, "command_id"),
-        destinationTransactionHash:
-          latest === undefined ? null : text(latest, "execution_tx_hash"),
-        destinationBlockHash:
-          latest === undefined ? null : text(latest, "receipt_block_hash"),
+        destinationTransactionHash: latest === undefined ? null : text(latest, "execution_tx_hash"),
+        destinationBlockHash: latest === undefined ? null : text(latest, "receipt_block_hash"),
       },
-      verifiedRouteFacts:
-        verified && latest !== undefined
-          ? {
-              route: "axelar_its",
-              sourceChain: text(transfer, "origin_chain"),
-              sourceRouter: textOrNull(transfer, "origin_router"),
-              sourceNonce: bigintOf(transfer, "nonce").toString(),
-              sourceSender: text(transfer, "sender"),
-              sourceToken: text(transfer, "token"),
-              destinationChain: text(latest, "destination_chain"),
-              recipient: text(latest, "payment_recipient"),
-              amount: bigintOf(latest, "payment_amount").toString(),
-              interchainTokenService: text(latest, "its_address"),
-              tokenId: text(latest, "token_id"),
-              destinationToken: text(latest, "registered_token"),
-              tokenManager: text(latest, "token_manager"),
-            }
-          : null,
+      verifiedRouteFacts: verified
+        ? {
+            route: "axelar_its",
+            sourceChain: text(transfer, "origin_chain"),
+            sourceRouter: textOrNull(transfer, "origin_router"),
+            sourceNonce: bigintOf(transfer, "nonce").toString(),
+            sourceSender: text(transfer, "sender"),
+            sourceToken: text(transfer, "token"),
+            destinationChain: text(latest, "destination_chain"),
+            recipient: text(latest, "payment_recipient"),
+            amount: bigintOf(latest, "payment_amount").toString(),
+            interchainTokenService: text(latest, "its_address"),
+            tokenId: text(latest, "token_id"),
+            destinationToken: text(latest, "registered_token"),
+            tokenManager: text(latest, "token_manager"),
+          }
+        : null,
       evidenceOutcome: !isAxelar
         ? "not_applicable"
         : latest === undefined
