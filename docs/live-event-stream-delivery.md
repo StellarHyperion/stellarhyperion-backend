@@ -65,12 +65,12 @@ fills or the upstream closes.
 The server sets these headers on every successful stream response; deployments must preserve them
 end-to-end so the client receives the initial frame without delay:
 
-| Header | Value | Why it must reach the client |
-| --- | --- | --- |
-| `Content-Type` | `text/event-stream` | Identifies the response as an SSE stream. |
-| `Cache-Control` | `no-cache` | Prevents caches/proxies from storing or reusing stream state. |
-| `Connection` | `keep-alive` | Keeps the HTTP connection open for incremental events. |
-| `X-Accel-Buffering` | `no` | Disables response buffering in nginx-style proxies so the first frame is flushed immediately. |
+| Header              | Value               | Why it must reach the client                                                                  |
+| ------------------- | ------------------- | --------------------------------------------------------------------------------------------- |
+| `Content-Type`      | `text/event-stream` | Identifies the response as an SSE stream.                                                     |
+| `Cache-Control`     | `no-cache`          | Prevents caches/proxies from storing or reusing stream state.                                 |
+| `Connection`        | `keep-alive`        | Keeps the HTTP connection open for incremental events.                                        |
+| `X-Accel-Buffering` | `no`                | Disables response buffering in nginx-style proxies so the first frame is flushed immediately. |
 
 The regression test in `test/unit/stream-proxy-buffering.test.ts` exercises this with a local
 buffering proxy configured like the supported host: when `X-Accel-Buffering: no` is present the

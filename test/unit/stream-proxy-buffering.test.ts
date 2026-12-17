@@ -55,7 +55,9 @@ function createDb(): Queryable {
       if (sql.includes("FROM outbound_transfer t")) {
         return Promise.resolve({ rows: [pendingTransferRow()], rowCount: 1 });
       }
-      if (sql.includes("FROM rail_attestation_history WHERE transfer_id=$1 ORDER BY id DESC LIMIT 1")) {
+      if (
+        sql.includes("FROM rail_attestation_history WHERE transfer_id=$1 ORDER BY id DESC LIMIT 1")
+      ) {
         return Promise.resolve({ rows: [{ id: "7" }], rowCount: 1 });
       }
       return Promise.resolve({ rows: [], rowCount: 0 });
@@ -129,7 +131,10 @@ async function startBufferingProxy(upstreamOrigin: string): Promise<{
     origin: `http://127.0.0.1:${String(address.port)}`,
     close: () =>
       new Promise<void>((resolve, reject) =>
-        server.close((err) => (err ? reject(err) : resolve())),
+        server.close((err) => {
+          if (err) reject(err);
+          else resolve();
+        }),
       ),
   };
 }
@@ -143,7 +148,7 @@ describe("transfer SSE stream behind a buffering reverse proxy (#411)", () => {
   });
   const { logger } = capturingLogger();
   const apps: FastifyInstance[] = [];
-  const proxies: Array<{ close(): Promise<void> }> = [];
+  const proxies: { close(): Promise<void> }[] = [];
 
   afterEach(async () => {
     await Promise.all(apps.splice(0).map((app) => app.close().catch(() => undefined)));
@@ -186,10 +191,9 @@ describe("transfer SSE stream behind a buffering reverse proxy (#411)", () => {
       const chunk = await Promise.race([
         reader.read(),
         new Promise<never>((_, reject) =>
-          setTimeout(
-            () => reject(new Error("initial SSE frame was delayed behind buffering proxy")),
-            remaining,
-          ),
+          setTimeout(() => {
+            reject(new Error("initial SSE frame was delayed behind buffering proxy"));
+          }, remaining),
         ),
       ]);
       if (chunk.done) break;
