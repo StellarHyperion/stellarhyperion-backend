@@ -68,7 +68,7 @@ export function registerHealthRoutes(app: FastifyInstance, deps: ServerDeps): vo
         // A readiness check that throws is itself a failure, and swallowing it would report
         // ready for a component nobody can hear from.
         checks.push({
-          name: "unknown",
+          name: source.name ?? "unknown",
           state: "down",
           detail: `readiness check threw: ${messageOf(error)}`,
         });

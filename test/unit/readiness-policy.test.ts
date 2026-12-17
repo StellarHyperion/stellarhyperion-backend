@@ -6,12 +6,33 @@ import { buildServer } from "../../src/http/server.js";
 import {
   evaluateReadiness,
   inferDeploymentMode,
+  ReadinessRegistry,
   resolveReadinessPolicy,
 } from "../../src/runtime/readiness.js";
 import { completeEnv } from "../helpers.js";
 import { capturingLogger } from "../stellar-fakes.js";
 
 describe("readiness dependency policy configuration (#116)", () => {
+  it("preserves throwing source names and reports two failures independently", async () => {
+    const registry = new ReadinessRegistry();
+    registry.register({
+      name: "rail:cctp",
+      readiness: () => {
+        throw new Error("CCTP unavailable");
+      },
+    });
+    registry.register({
+      name: "rail:axelar",
+      readiness: () => {
+        throw new Error("Axelar unavailable");
+      },
+    });
+
+    const checked = await registry.check();
+    expect(checked.state).toBe("down");
+    expect(checked.checks.map((check) => check.name)).toEqual(["rail:cctp", "rail:axelar"]);
+  });
+
   it("does not certify absent disabled workers or missing required dependencies", () => {
     const evaluated = evaluateReadiness([{ name: "indexer", state: "ready", detail: "disabled" }], {
       database: "required",
