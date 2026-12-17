@@ -188,10 +188,7 @@ export interface ScanWindowMetrics {
 }
 
 export type ProviderContinuityState =
-  | "unknown"
-  | "continuous"
-  | "historical_ledgers_unavailable"
-  | "head_read_timeout";
+  "unknown" | "continuous" | "historical_ledgers_unavailable" | "head_read_timeout";
 
 export interface ProviderContinuityReport {
   readonly chainKey: string;
@@ -223,10 +220,7 @@ export class StellarWatcher {
   private retentionRangeRefused = false;
   private lastContinuityObservedAt: Date | null = null;
   private lastContinuityKind:
-    | "continuous"
-    | "historical_ledgers_unavailable"
-    | "head_read_timeout"
-    | null = null;
+    "continuous" | "historical_ledgers_unavailable" | "head_read_timeout" | null = null;
 
   private openGapCount = 0;
   private readonly ownerId: string;
@@ -443,7 +437,10 @@ export class StellarWatcher {
     if (this.lastContinuityKind === null && !historicalLedgersUnavailable) {
       state = "unknown";
       detail = "has not queried the live RPC yet";
-    } else if (this.lastContinuityKind === "head_read_timeout" || (headReadTimedOut && !historicalLedgersUnavailable)) {
+    } else if (
+      this.lastContinuityKind === "head_read_timeout" ||
+      (headReadTimedOut && !historicalLedgersUnavailable)
+    ) {
       state = "head_read_timeout";
       detail = "timed out reading the current head from the live RPC";
     } else if (historicalLedgersUnavailable) {
@@ -1019,8 +1016,11 @@ export class StellarWatcher {
     let pagination: Pick<EventsQuery, "startLedger" | "cursor"> = fresh
       ? { startLedger: this.options.startLedger }
       : { cursor: endOfLedgerCursor(base) };
+    // Read through a function so control-flow analysis does not treat the loop's cancellation
+    // checks as still true after an await: the signal and the drain flag can change while fetching.
+    const cancellationRequested = () => signal.aborted || this.draining;
 
-    while (pages < maxPages && !signal.aborted && !this.draining) {
+    while (pages < maxPages && !cancellationRequested()) {
       const query: EventsQuery = {
         ...pagination,
         ...(endLedger === undefined ? {} : { endLedger }),
@@ -1032,7 +1032,7 @@ export class StellarWatcher {
       try {
         page = await this.fetch(query, base, signal);
       } catch (error) {
-        if (!signal.aborted && !this.draining && isProviderTimeoutError(error)) {
+        if (isProviderTimeoutError(error) && !cancellationRequested()) {
           const shrunk = Math.max(windowConfig.minLedgers, Math.floor(requestedWindow / 2));
           this.scanWindowLedgers = shrunk;
           if (shrunk < requestedWindow) {

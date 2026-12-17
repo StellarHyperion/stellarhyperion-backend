@@ -1,6 +1,6 @@
 import { readFile } from "node:fs/promises";
 import { loadConfig } from "../../config/config.js";
-import { Database, type Transactional } from "../../db/pool.js";
+import { Database } from "../../db/pool.js";
 import { createLogger } from "../../logging/logger.js";
 import {
   EvmBackfillManager,
@@ -14,11 +14,6 @@ function decimalBlock(value: string | undefined, label: string): bigint {
     throw new Error(`${label} must be a decimal integer of at most 20 digits.`);
   return BigInt(value);
 }
-
-const READ_ONLY_DB: Transactional = {
-  query: () => Promise.reject(new Error("read-only preview does not query the database")),
-  transaction: () => Promise.reject(new Error("read-only preview does not mutate the database")),
-};
 
 async function main(): Promise<void> {
   const args = process.argv.slice(2);
@@ -63,28 +58,6 @@ async function main(): Promise<void> {
   process.on("SIGINT", cancelWaiting);
   process.on("SIGTERM", cancelWaiting);
 
-  if (command === "preview") {
-    try {
-      if (arg3 !== undefined && !/^\d{1,6}$/.test(arg3)) {
-        throw new Error("Preview radius must be a non-negative integer of at most 6 digits.");
-      }
-      const manager = new EvmBackfillManager(config.indexer.evm, READ_ONLY_DB, createLogger(config));
-      const plan = await manager.previewFromTransaction(arg1, arg2 as Hex, {
-        ...(arg3 === undefined ? {} : { radius: BigInt(arg3) }),
-        signal: controller.signal,
-      });
-      process.stdout.write(`${JSON.stringify(plan)}\n`);
-    } finally {
-      process.off("SIGINT", cancelWaiting);
-      process.off("SIGTERM", cancelWaiting);
-    }
-    return;
-  }
-
-  const owner = arg1;
-  const first = arg2;
-  const from = arg3;
-  const to = arg4;
   const db = Database.open(config.databaseUrl, { applicationName: "hyperion-evm-backfill" });
   const manager = new EvmBackfillManager(config.indexer.evm, db, createLogger(config));
   try {

@@ -1294,7 +1294,9 @@ describe("adaptive scan-window sizing", () => {
     for (const ev of denseEvents) {
       expect(serializedMetrics).not.toContain(ev.id);
     }
-    const adjustmentLogs = lines.filter((line) => line.message === "adjusted stellar catch-up scan window");
+    const adjustmentLogs = lines.filter(
+      (line) => line.message === "adjusted stellar catch-up scan window",
+    );
     expect(adjustmentLogs.length).toBe(3);
   });
 });
@@ -1378,13 +1380,13 @@ describe("ledger record normalization at the JavaScript integer boundary (#424)"
         { sequence: "4966659.5" }, // fractional string
       ];
       for (const result of badPayloads) {
-        globalThis.fetch = (() =>
+        globalThis.fetch = () =>
           Promise.resolve(
             new Response(JSON.stringify({ jsonrpc: "2.0", id: 1, result }), {
               status: 200,
               headers: { "content-type": "application/json" },
             }),
-          )) as typeof fetch;
+          );
         const client = new StellarRpc("https://provider.invalid");
         await expect(client.latestLedger()).rejects.toThrow(StellarRpcError);
       }
@@ -1396,17 +1398,17 @@ describe("ledger record normalization at the JavaScript integer boundary (#424)"
         { events: [], cursor: null, latestLedger: 4_966_659, oldestLedger: 1.25 },
       ];
       for (const result of badEventsPayloads) {
-        globalThis.fetch = (() =>
+        globalThis.fetch = () =>
           Promise.resolve(
             new Response(JSON.stringify({ jsonrpc: "2.0", id: 1, result }), {
               status: 200,
               headers: { "content-type": "application/json" },
             }),
-          )) as typeof fetch;
+          );
         const client = new StellarRpc("https://provider.invalid");
-        await expect(client.events({ contractIds: [LIVE_ROUTER], startLedger: 1, limit: 10 })).rejects.toThrow(
-          StellarRpcError,
-        );
+        await expect(
+          client.events({ contractIds: [LIVE_ROUTER], startLedger: 1, limit: 10 }),
+        ).rejects.toThrow(StellarRpcError);
       }
     } finally {
       globalThis.fetch = originalFetch;
@@ -1452,7 +1454,9 @@ describe("ledger record normalization at the JavaScript integer boundary (#424)"
         logger,
       });
 
-      await expect(watcher.tick(AbortSignal.timeout(5_000))).rejects.toThrow(EventCompletenessError);
+      await expect(watcher.tick(AbortSignal.timeout(5_000))).rejects.toThrow(
+        EventCompletenessError,
+      );
       expect(cursorWrites(db)).toEqual([]);
       expect(watcher.progress).toBeNull();
     }
