@@ -355,7 +355,10 @@ export class IrisClient implements RailClient {
 
     const reports = messages.map(reportFor);
     const activeReports = reports.filter((candidate) => candidate.status !== "expired");
-    const selectedReport = activeReports.at(-1) ?? reports[0];
+    const eligible = activeReports.length > 0 ? activeReports : reports;
+    const selectedReport = eligible.reduce((best, candidate) =>
+      compareReports(candidate, best) > 0 ? candidate : best,
+    );
     if (!selectedReport) return { kind: "missing" };
     const report =
       activeReports.length === 0
@@ -761,6 +764,40 @@ function messageLimitViolation(message: IrisMessage): string | null {
     return `attestation exceeds ${MAX_IRIS_ATTESTATION_BYTES} characters`;
   }
   return null;
+}
+
+/**
+ * Order candidate reports independent of the provider's response order.
+ *
+ * The newest observation wins so a replacement attestation outranks the older one whichever way
+ * Circle lists them. When timestamps are missing or equal, a stable content key breaks the tie so
+ * equivalent responses always select the same candidate.
+ */
+function compareReports(a: RailReport, b: RailReport): number {
+  const aTime = a.attestationTimestamp?.getTime();
+  const bTime = b.attestationTimestamp?.getTime();
+  const aHasTime = typeof aTime === "number" && Number.isFinite(aTime);
+  const bHasTime = typeof bTime === "number" && Number.isFinite(bTime);
+  if (aHasTime !== bHasTime) return aHasTime ? 1 : -1;
+  if (aHasTime && bHasTime && aTime !== bTime) return aTime - bTime;
+  const aKey = reportTieBreakKey(a);
+  const bKey = reportTieBreakKey(b);
+  return aKey < bKey ? -1 : aKey > bKey ? 1 : 0;
+}
+
+function reportTieBreakKey(report: RailReport): string {
+  const version = report.cctpMessageVersion;
+  return JSON.stringify([
+    report.messageDigest ?? "",
+    report.messageNonce ?? "",
+    report.reference ?? "",
+    report.messageBytes ?? "",
+    report.attestationSignature ?? "",
+    report.railStatus,
+    version?.messageDigest ?? "",
+    version?.attestationDigest ?? "",
+    version?.expirationBlock ?? "",
+  ]);
 }
 
 function describe(cause: unknown): string {
