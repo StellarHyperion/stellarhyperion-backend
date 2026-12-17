@@ -20,6 +20,7 @@
     "build": "tsc -p tsconfig.build.json",
     "start": "node dist/main.js",
     "rails:backlog": "node --env-file-if-exists=.env --experimental-strip-types src/rails/inspect.ts",
+    "cctp:fixture:scrub": "node --experimental-strip-types test/tooling/scrub-cctp-iris-fixture.ts",
     "migrate": "node --env-file-if-exists=.env bin/migrate.mjs --migrations-dir migrations --migrations-table pgmigrations --advisory-lock-mode wait",
     "migrate:up": "npm run migrate -- up",
     "migrate:down": "npm run migrate -- down",
