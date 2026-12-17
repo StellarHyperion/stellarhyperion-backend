@@ -22,6 +22,21 @@
  * A 429 is not an ordinary retry. Circle's documented behaviour is that exceeding forty requests a
  * second blocks *every* request for the next five minutes, so it is reported as its own error kind
  * with that wait attached, and the pass holds off rather than doubling from a second.
+ *
+ * Iris status versus verified CCTP completion (provider status is NOT final delivery evidence):
+ *
+ * | Iris/lookup observation | `look()` / `reportFor()` result | Backend meaning | Final evidence requirement |
+ * | --- | --- | --- | --- |
+ * | No message (HTTP 404, or 200 with no `messages`/`data`/`message`) | `{ kind: "missing" }` | Provider has no discoverable record for the source tx yet; normal early-life/transient indexing state. | No rail attestation and no destination payout proof. Keep polling/indexing; do not mark delivered. |
+ * | Pending attestation (`status` pending/`pending_confirmations`, unknown, or attestation `"PENDING"`/absent) | `{ kind: "found", report.status: "pending" }` (`railStatus` carries sanitized provider status) | Circle sees the message but attestation is not usable/complete. | Not final. Backend may record pending rail state only; destination payout remains unproven until confirmed inbound delivery evidence exists. |
+ * | Completed attestation (`status` complete/completed/attested/signed/fast_*) | `{ kind: "found", report.status: "attested" }` with message/attestation fields when present and valid | Circle reports an attested message/signature is available. | Not final payout proof. Attestation is provider-side rail evidence used for CCTP progression/verification, but backend delivery is finalized only from confirmed inbound destination evidence (indexed inbound delivery / destination tx + provenance), never from Iris status alone. |
+ * | Finalized destination payout (USDC minted/received on destination) | Not representable by Iris (`reportFor` never returns `delivered`) | Provider status cannot prove destination execution/payout. | Backend final evidence requires confirmed destination-side delivery observation (`inbound_delivery` / transfer destination provenance marked delivered with confirmed tx/block/log evidence). Only that evidence makes the transfer delivered/settled in API state. |
+ *
+ * Notes:
+ * - `failed`/`expired` provider states are mapped for rail diagnostics, but they are still provider
+ *   observations; they do not create destination payout proof.
+ * - A message selected after expired-candidate filtering can still be surfaced as pending when only
+ *   expired candidates exist, so callers do not treat expiry metadata as a completed payout.
  */
 import { CHAINS, IRIS_API, isChainKey, type NetworkMode } from "@hyperion/protocol";
 import { keccak256, type Hex } from "viem";
