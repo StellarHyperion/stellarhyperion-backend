@@ -116,6 +116,44 @@ describe("HTTP queries against the migrated PostgreSQL schema", () => {
     expect(response.json().routes[0].flowAvailable).toBe("90000000");
     expect(response.json().routes[0].observedAt).toMatch(/^\d{4}-/);
   });
+  it("returns one complete route health sample when a newer sample is written", async () => {
+    const identity = ["health-write-test", "destination", 1, "TOKEN"] as const;
+    await pg.query(
+      `INSERT INTO route_health
+         (sampled_at, origin_chain, destination_chain, route, token, available, blocker, flow_available)
+       VALUES ('2026-10-07T12:00:00Z', $1, $2, $3, $4, false, 1, 100)`,
+      [...identity],
+    );
+
+    const firstRead = await app.inject("/v1/routes/health");
+    expect(firstRead.statusCode).toBe(200);
+    const first = firstRead.json().routes.find(
+      (route: { originChain: string }) => route.originChain === identity[0],
+    );
+    expect(first).toMatchObject({
+      blocker: { code: 1 },
+      flowAvailable: "100",
+      observedAt: "2026-10-07T12:00:00.000Z",
+    });
+
+    await pg.query(
+      `INSERT INTO route_health
+         (sampled_at, origin_chain, destination_chain, route, token, available, blocker, flow_available)
+       VALUES ('2026-10-07T12:01:00Z', $1, $2, $3, $4, true, 2, 200)`,
+      [...identity],
+    );
+
+    const secondRead = await app.inject("/v1/routes/health");
+    expect(secondRead.statusCode).toBe(200);
+    const second = secondRead.json().routes.find(
+      (route: { originChain: string }) => route.originChain === identity[0],
+    );
+    expect(second).toMatchObject({
+      blocker: { code: 2 },
+      flowAvailable: "200",
+      observedAt: "2026-10-07T12:01:00.000Z",
+    });
+  });
   it("reads actual cursor position/hash column names in metrics", async () => {
     const response = await app.inject("/v1/metrics");
     expect(response.statusCode).toBe(200);
