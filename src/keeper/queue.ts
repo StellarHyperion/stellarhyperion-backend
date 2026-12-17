@@ -14,6 +14,7 @@ import type { Transactional } from "../db/pool.js";
 import { processClaimSettlement } from "./jobs/claims.js";
 import { processTtlBump } from "./jobs/ttl.js";
 import { reconcileKeeperCheckpointsBeforeRetry } from "./stellar.js";
+import { measureKeeperJob } from "./telemetry.js";
 import type { KeeperContext, KeeperJobName, KeeperJobResult } from "./types.js";
 
 export const KEEPER_QUEUE_NAME = "hyperion-keeper";
@@ -79,7 +80,11 @@ export async function startKeeperQueue(
             throw new Error(`unknown keeper job name: ${job.name}`);
         }
       };
-      return ctx.workerPolicy?.run(processAtVersion) ?? processAtVersion();
+      return measureKeeperJob(
+        job.name,
+        job.timestamp,
+        () => ctx.workerPolicy?.run(processAtVersion) ?? processAtVersion(),
+      );
     },
     {
       connection: createKeeperRedis(redisUrl),
