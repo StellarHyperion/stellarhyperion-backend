@@ -234,6 +234,80 @@ describe("Axelar stored proof and schema fault boundaries", () => {
     expect(JSON.stringify(payload)).not.toContain("never-print");
     expect(JSON.stringify(payload).length).toBeLessThanOrEqual(16384);
   });
+  it("summarizes readiness over a required bounded window without treating provider status as proof", async () => {
+    const calls: { sql: string; params: readonly unknown[] }[] = [];
+    const { logger } = capturingLogger();
+    const app = buildServer({
+      config,
+      logger,
+      readiness: [],
+      db: {
+        query: async (sql: string, params: readonly unknown[] = []) => {
+          calls.push({ sql, params });
+          return {
+            rows: [
+              {
+                destination_chain: "sepolia",
+                queued: 2,
+                candidate_only: 3,
+                verified: 4,
+                stale: 5,
+              },
+            ],
+            rowCount: 1,
+          };
+        },
+      } as unknown as Database,
+    });
+    try {
+      const response = await app.inject("/v1/axelar/evidence-readiness?windowHours=24");
+      expect(response.statusCode).toBe(200);
+      expect(response.json()).toMatchObject({
+        window: { hours: 24 },
+        providerStatusSufficient: false,
+        routes: expect.arrayContaining([
+          {
+            route: "axelar_its",
+            destinationChain: "sepolia",
+            queued: 2,
+            candidateOnly: 3,
+            verified: 4,
+            stale: 5,
+          },
+        ]),
+      });
+      expect(calls).toHaveLength(1);
+      expect(calls[0]?.params[1]).toContain("sepolia");
+      expect(calls[0]?.sql).toContain("e.status = 'canonical' THEN 'verified'");
+      expect(calls[0]?.sql).toContain("e.status IN ('orphaned', 'superseded')");
+    } finally {
+      await app.close();
+    }
+  });
+  it("requires a recent window within the supported bounds before querying", async () => {
+    let queries = 0;
+    const { logger } = capturingLogger();
+    const app = buildServer({
+      config,
+      logger,
+      readiness: [],
+      db: {
+        query: async () => {
+          queries++;
+          return { rows: [], rowCount: 0 };
+        },
+      } as unknown as Database,
+    });
+    try {
+      for (const windowHours of ["", "0", "721", "1.5", "24,48"]) {
+        const query = windowHours === "" ? "" : `?windowHours=${windowHours}`;
+        expect((await app.inject(`/v1/axelar/evidence-readiness${query}`)).statusCode).toBe(400);
+      }
+      expect(queries).toBe(0);
+    } finally {
+      await app.close();
+    }
+  });
   it("rejects invalid evidence identifiers before querying PostgreSQL", async () => {
     let queries = 0;
     const { logger } = capturingLogger();
