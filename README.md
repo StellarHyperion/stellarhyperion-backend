@@ -524,7 +524,7 @@ snapshot and matching destination chain, command, transaction, recipient, token 
 amount. Migration179320 adds nullable source bindings; legacy proofs without that snapshot are
 reported as `missing_source_binding`. Missing backend history and missing canonical proof are
 reported explicitly. Source changes during verification are rejected before proof admission.
-Recoverable provider gas errors remain retryable and cannot by themselves establish payment.
+Recoverable provider gas errors remain retryable and cannot by themselves establish payment. See [Axelar recovery without gas top-ups](docs/axelar-receipt-evidence.md#4-interpreting-axelar-recovery-without-gas-top-ups) for read-only operator checks, supported recovery paths, and manual actions not available in the backend.
 
 ### Public API error compatibility
 

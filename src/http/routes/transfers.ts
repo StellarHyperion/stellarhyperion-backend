@@ -3,6 +3,7 @@ import {
   CHAINS,
   type EvmTokenDeployment,
   type StellarTokenDeployment,
+  RouteKind,
   isRouteKind,
   adapterFor,
   RAIL_CONTRACTS,
@@ -50,6 +51,10 @@ import {
 } from "../server.js";
 import { transferStreamIntervals } from "../stream-intervals.js";
 import { sanitizeRailDiagnostic } from "../../rails/diagnostics.js";
+import {
+  summarizeCctpAttestationTimeline,
+  type CctpAttestationTimelineObservationInput,
+} from "../../rails/cctp/iris.js";
 import { CCTP_VERIFICATION_FAILURES, type CctpVerificationFailure } from "../../rails/types.js";
 import { negotiateSchemaVersion, withSchemaMetadata } from "../schema-version.js";
 import { CursorError, decodeCursor, encodeCursor, type CursorScope } from "../cursor.js";
@@ -1190,6 +1195,94 @@ export function registerTransferRoutes(app: FastifyInstance, deps: ServerDeps): 
             ...(cursor === undefined ? { offset: parsedOffset } : {}),
             count: rows.length,
             nextCursor,
+          },
+          version,
+        ),
+      );
+    },
+  );
+
+  // 5. Read-only CCTP attestation timeline summary
+  app.get<{ Params: { id: string } }>(
+    "/v1/transfers/:id/cctp-timeline",
+    async (request, reply) => {
+      const version = negotiateSchemaVersion(request, reply);
+      if (version === null) return;
+      const transferId = request.params.id;
+      if (!/^[1-9][0-9]{0,18}$/.test(transferId) || BigInt(transferId) > 9223372036854775807n) {
+        return reply.code(400).send({
+          error: "invalid_transfer_id",
+          message: "transfer id must be a positive database identifier",
+        });
+      }
+      const { rows: transfers } = await requestQuery(
+        request,
+        db,
+        `SELECT id, route FROM outbound_transfer WHERE id = $1 LIMIT 1`,
+        [transferId],
+      );
+      const transfer = transfers[0];
+      if (transfer === undefined) {
+        return reply.code(404).send({
+          error: "not_found",
+          message: `no transfer found with id ${transferId}`,
+        });
+      }
+      if (integer(transfer, "route") !== RouteKind.Cctp) {
+        return reply.send(
+          withSchemaMetadata(
+            {
+              transferId: text(transfer, "id"),
+              applicable: false,
+              timeline: null,
+            },
+            version,
+          ),
+        );
+      }
+
+      const [{ rows: attestationRows }, { rows: evidenceRows }] = await Promise.all([
+        requestQuery(
+          request,
+          db,
+          `SELECT cctp_message_versions FROM rail_attestation WHERE transfer_id = $1 LIMIT 1`,
+          [transferId],
+        ),
+        requestQuery(
+          request,
+          db,
+          `SELECT message_nonce, message_digest, verified_at, status
+             FROM cctp_delivery_evidence
+            WHERE transfer_id = $1 AND status = 'canonical'
+            ORDER BY verified_at DESC, id DESC
+            LIMIT 1`,
+          [transferId],
+        ),
+      ]);
+
+      const rawVersions = attestationRows[0]?.cctp_message_versions;
+      const observations: readonly CctpAttestationTimelineObservationInput[] = Array.isArray(
+        rawVersions,
+      )
+        ? (rawVersions as readonly CctpAttestationTimelineObservationInput[])
+        : [];
+      const evidence = evidenceRows[0];
+      const verifiedEvidence =
+        evidence === undefined
+          ? null
+          : {
+              messageNonce: text(evidence, "message_nonce"),
+              messageDigest: text(evidence, "message_digest"),
+              verifiedAt: timestampOrNull(evidence, "verified_at"),
+              status: text(evidence, "status"),
+            };
+
+      return reply.send(
+        withSchemaMetadata(
+          {
+            transferId: text(transfer, "id"),
+            applicable: true,
+            timeline: summarizeCctpAttestationTimeline(observations, verifiedEvidence),
           },
           version,
         ),
