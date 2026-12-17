@@ -24,6 +24,7 @@
  * deleted money records to tidy up after a reorg deeper than the chain's own stated finality would
  * be a worse failure than the one it was cleaning up. So that case is reported and left.
  */
+import { randomUUID } from "node:crypto";
 import type { Logger } from "pino";
 import type { Hex } from "viem";
 
@@ -31,10 +32,39 @@ import { createHash } from "node:crypto";
 import type { Queryable, Transactional } from "../../db/pool.js";
 import type { ReadinessReport } from "../../runtime/readiness.js";
 import { readCursor, writeCursor } from "../stellar/store.js";
-import type { Position } from "../writers.js";
-import { ClaimPairing, applyRouterLog, quarantineEvmLog } from "./store.js";
-import { decodeRouterLog, signatureOf } from "./logs.js";
+import {
+  reconcileIngestionRejection,
+  recordIngestionRejection,
+  recordSourceEvent,
+  type IngestionErrorClass,
+  type IngestionSource,
+  type Position,
+} from "../writers.js";
+import {
+  acquireLease,
+  applyRouterLog,
+  assertLeaseHeld,
+  ClaimPairing,
+  recordEvmDeploymentRevision,
+  recordEvmScanProvenance,
+  quarantineEvmLog,
+  readQuarantinedEvmLogs,
+  releaseLease,
+  rewindEvmEvents,
+  type EvmFinalityPolicy,
+  type EvmFinalityPolicyChange,
+} from "./store.js";
+import { decodeRouterLog, fetchEvmLogsAdaptive, LogShapeError, signatureOf } from "./logs.js";
+import type { EvmLogFetchTimingOptions } from "./logs.js";
 import type { EvmClient, RawEvmLog } from "./client.js";
+import { readEvmBlockCheckpointHash, recordEvmBlockCheckpoint } from "./checkpoints.js";
+import {
+  EvmReadTelemetry,
+  instrumentEvmClient,
+  observeEvmRead,
+  type EvmProviderCategory,
+  type EvmProviderReadTelemetrySnapshot,
+} from "./telemetry.js";
 
 /**
  * How far behind the confirmation line still counts as current.
@@ -45,6 +75,8 @@ import type { EvmClient, RawEvmLog } from "./client.js";
  * chain in the registry.
  */
 const CURRENT_WITHIN_BLOCKS = 2;
+const DEFAULT_LEASE_TTL_MS = 30_000;
+const MAX_POLICY_CHANGES_CACHED = 50;
 const MAX_QUARANTINED_LOGS_PER_PASS = 100;
 
 export interface EvmWatcherOptions {
@@ -54,8 +86,13 @@ export interface EvmWatcherOptions {
   readonly chainId: number;
   /** The block the router was deployed in. Where a fresh cursor starts. */
   readonly startBlock: bigint;
+  /** Explicit deployment revision from the registry, when supplied. */
+  readonly deploymentRevision?: number;
   /** How many blocks behind the head this chain's own finality needs. */
   readonly confirmations: number;
+  readonly finalityMode?: "confirmations" | "finalized";
+  /** Only this explicit configuration permits falling back from finalized evidence to depth. */
+  readonly allowFinalityFallback?: boolean;
   /** How far back to wind the cursor when a reorg is found below that depth. */
   readonly reorgDepth: number;
   /** Blocks per `getLogs` call. Public endpoints reject wide ranges. */
@@ -63,6 +100,20 @@ export interface EvmWatcherOptions {
   readonly client: EvmClient;
   readonly db: Transactional;
   readonly logger: Logger;
+  /** Optional bounded collector for independently timed checkpoint and log reads. */
+  readonly telemetry?: EvmReadTelemetry;
+  readonly readTelemetry?: EvmReadTelemetry;
+  readonly provider?: EvmProviderCategory;
+  readonly providerCategory?: EvmProviderCategory;
+  readonly now?: () => number;
+  readonly clock?: () => number;
+  readonly nowMs?: () => number;
+  /** Unique worker identity for expiring database lease ownership (#46). */
+  readonly ownerId?: string;
+  /** Lease TTL in milliseconds (#46). Defaults to 30_000. */
+  readonly leaseTtlMs?: number;
+  /** Release the lease at the end of each tick (useful for scheduled/one-shot workers). */
+  readonly releaseLeaseOnTick?: boolean;
 }
 
 export interface EvmProgress {
@@ -74,18 +125,59 @@ export interface EvmProgress {
   /** Blocks between the cursor and the deepest block this watcher will read. */
   readonly behind: number;
   readonly reorgs: number;
+  readonly policy: EvmFinalityPolicy;
   readonly at: Date;
 }
 
 export class EvmWatcher {
   private lastProgress: EvmProgress | null = null;
+  private activeDeploymentRevision = 1;
   private reorgs = 0;
+  private pendingReorgRecovery = false;
   /** Set once the node has confirmed which chain it is. */
   private chainConfirmed = false;
   /** Signatures seen once and logged once. A router ahead of this build is not a log flood. */
   private readonly reportedUnknown = new Set<string>();
+  private readonly ownerId: string;
+  private readonly leaseTtlMs: number;
+  private readonly recentPolicyChanges: EvmFinalityPolicyChange[] = [];
+  private readonly latencyTelemetry: EvmReadTelemetry;
+  private readonly client: EvmClient;
+  private readonly providerOption: EvmProviderCategory | undefined;
+  private readonly clock: (() => number) | undefined;
+  private readonly nowMs: (() => number) | undefined;
 
-  constructor(private readonly options: EvmWatcherOptions) {}
+  constructor(private readonly options: EvmWatcherOptions) {
+    this.ownerId = options.ownerId ?? randomUUID();
+    this.leaseTtlMs = options.leaseTtlMs ?? DEFAULT_LEASE_TTL_MS;
+    if (!Number.isSafeInteger(this.leaseTtlMs) || this.leaseTtlMs < 1)
+      throw new RangeError("invalid EVM lease TTL");
+    if (
+      !Number.isSafeInteger(options.confirmations) ||
+      options.confirmations < 0 ||
+      !Number.isSafeInteger(options.reorgDepth) ||
+      options.reorgDepth < 1 ||
+      !Number.isSafeInteger(options.logRange) ||
+      options.logRange < 1
+    )
+      throw new RangeError("invalid EVM scan policy");
+    if (
+      options.deploymentRevision !== undefined &&
+      (!Number.isSafeInteger(options.deploymentRevision) || options.deploymentRevision < 1)
+    )
+      throw new RangeError("invalid EVM deployment revision");
+    const telemetry = options.telemetry ?? options.readTelemetry ?? new EvmReadTelemetry();
+    this.latencyTelemetry = telemetry;
+    this.providerOption = options.provider ?? options.providerCategory;
+    this.clock = options.now ?? options.clock;
+    this.nowMs = options.nowMs;
+    this.client = instrumentEvmClient(options.client, {
+      telemetry,
+      ...(this.providerOption === undefined ? {} : { provider: this.providerOption }),
+      ...(this.clock === undefined ? {} : { now: this.clock }),
+      ...(this.nowMs === undefined ? {} : { nowMs: this.nowMs }),
+    });
+  }
 
   get name(): string {
     return this.options.chainKey;
@@ -93,6 +185,144 @@ export class EvmWatcher {
 
   get progress(): EvmProgress | null {
     return this.lastProgress;
+  }
+
+  get recoveryPending(): boolean {
+    return this.pendingReorgRecovery;
+  }
+
+  get telemetry(): EvmReadTelemetry {
+    return this.latencyTelemetry;
+  }
+
+  get readTelemetry(): EvmReadTelemetry {
+    return this.latencyTelemetry;
+  }
+
+  telemetrySnapshot(): EvmProviderReadTelemetrySnapshot {
+    return this.latencyTelemetry.snapshot();
+  }
+
+  readTelemetrySnapshot(): EvmProviderReadTelemetrySnapshot {
+    return this.latencyTelemetry.snapshot();
+  }
+
+  get policy(): EvmFinalityPolicy {
+    return {
+      confirmations: this.options.confirmations,
+      reorgDepth: this.options.reorgDepth,
+      finalityMode: this.options.finalityMode ?? "confirmations",
+      allowFinalityFallback: this.options.allowFinalityFallback ?? false,
+    };
+  }
+
+  get policyChanges(): readonly EvmFinalityPolicyChange[] {
+    return [...this.recentPolicyChanges];
+  }
+
+  async release(): Promise<boolean> {
+    return releaseLease(this.options.db, {
+      chainKey: this.options.chainKey,
+      contract: this.options.router.toLowerCase(),
+      ownerId: this.ownerId,
+    });
+  }
+
+  /** Decode retained raw evidence only after confirming its configured deployment and canonical block. */
+  async replayQuarantined(
+    signal: AbortSignal,
+    limit = 100,
+  ): Promise<{ written: number; ignored: number }> {
+    throwIfAborted(signal);
+    const { db, chainKey, router } = this.options;
+    const client = this.client;
+    await this.confirmChain(signal);
+    const evidence = await readQuarantinedEvmLogs(db, chainKey, router, limit);
+    const head = await client.blockNumber(signal);
+    const boundary = (await this.scanLimit(head, signal)).boundary;
+    const blocks = await client.blocks(
+      [...new Set(evidence.map((entry) => entry.log.blockNumber))],
+      signal,
+    );
+    // A quarantined BridgeIn may be replayed after its ClaimParked already succeeded, or
+    // after the bounded evidence page split their transaction. Reconstruct the canonical
+    // transaction context rather than interpreting the delivery as successful in isolation.
+    const context = new Map<string, readonly RawEvmLog[]>();
+    const contextsByBlock = new Map<bigint, readonly RawEvmLog[]>();
+    let contextLogCount = 0;
+    for (const entry of evidence) {
+      if (decodeRouterLog(entry.log)?.name !== "BridgeIn") continue;
+      let logs = contextsByBlock.get(entry.log.blockNumber);
+      if (logs === undefined) {
+        logs = await client.logs(
+          {
+            address: router,
+            fromBlock: entry.log.blockNumber,
+            toBlock: entry.log.blockNumber,
+          },
+          signal,
+        );
+        contextLogCount += logs.length;
+        if (contextLogCount > 1000)
+          throw new Error("Canonical replay context exceeds its log budget.");
+        contextsByBlock.set(entry.log.blockNumber, logs);
+      }
+      const transaction = logs.filter(
+        (log) =>
+          !log.removed &&
+          log.address.toLowerCase() === router.toLowerCase() &&
+          log.blockNumber === entry.log.blockNumber &&
+          log.transactionHash.toLowerCase() === entry.log.transactionHash.toLowerCase(),
+      );
+      const retained = transaction.find((log) => log.logIndex === entry.log.logIndex);
+      if (
+        retained?.data !== entry.log.data ||
+        retained.topics.join("|") !== entry.log.topics.join("|") ||
+        transaction.some((log) => decodeRouterLog(log) === null)
+      )
+        throw new Error("Canonical replay transaction context is missing or unsupported.");
+      context.set(logKey(entry.log), transaction);
+    }
+    const pairing = new ClaimPairing();
+    const conflicts = this.findOrderingConflicts(
+      [
+        ...evidence.map((entry) => entry.log).filter((log) => !context.has(logKey(log))),
+        ...[...context.values()].flat(),
+      ].filter(
+        (log, index, logs) => logs.findIndex((other) => logKey(other) === logKey(log)) === index,
+      ),
+    );
+    let written = 0;
+    let ignored = 0;
+    await db.transaction(async (tx) => {
+      await tx.query("SELECT pg_advisory_xact_lock(hashtextextended($1,0))", [
+        "evm-events:" + chainKey,
+      ]);
+      for (const entry of evidence) {
+        throwIfAborted(signal);
+        const stamp = blocks.get(entry.log.blockNumber);
+        if (
+          entry.log.blockNumber < this.options.startBlock ||
+          entry.log.blockNumber > boundary ||
+          stamp?.hash.toLowerCase() !== entry.blockHash.toLowerCase()
+        )
+          throw new Error("Quarantined evidence is outside the confirmed canonical deployment.");
+        if (conflicts.has(logKey(entry.log))) {
+          ignored++;
+          continue;
+        }
+        for (const support of context.get(logKey(entry.log)) ?? []) {
+          if (
+            support.logIndex < entry.log.logIndex &&
+            decodeRouterLog(support)?.name === "ClaimParked"
+          )
+            await this.apply(tx, support, stamp.timestamp, pairing, stamp.hash);
+        }
+        if (await this.apply(tx, entry.log, stamp.timestamp, pairing, stamp.hash)) written++;
+        else ignored++;
+      }
+    });
+    return { written, ignored };
   }
 
   /**
@@ -114,12 +344,18 @@ export class EvmWatcher {
     )
       throw new Error("backfill range exceeds the configured deployment or page bound");
     throwIfAborted(signal);
-    const { router, client, db, chainKey } = this.options;
+    const { router, db, chainKey } = this.options;
+    const client = this.client;
     await this.confirmChain(signal);
     const head = await client.blockNumber(signal);
-    if (to > head - BigInt(this.options.confirmations))
+    if (to > (await this.scanLimit(head, signal)).boundary)
       throw new Error("backfill range is not confirmed");
-    const fetched = await client.logs({ address: router, fromBlock: from, toBlock: to }, signal);
+    const fetched = await fetchEvmLogsAdaptive(
+      client,
+      { address: router, fromBlock: from, toBlock: to },
+      signal,
+      this.logTiming(),
+    );
     if (
       fetched.some(
         (log) =>
@@ -161,6 +397,8 @@ export class EvmWatcher {
         if (conflict) {
           const timestamp = blocks.get(log.blockNumber)?.timestamp;
           if (timestamp === undefined) throw new Error("missing canonical quarantine timestamp");
+          // The raw diagnostic is capped per pass; the durable rejection never is.
+          await this.reject(tx, log, "ordering_conflict", conflict.reason, conflict.eventName);
           if (diagnosticCount++ < MAX_QUARANTINED_LOGS_PER_PASS)
             await quarantineEvmLog(
               tx,
@@ -171,17 +409,18 @@ export class EvmWatcher {
                 logIndex: log.logIndex,
                 eventName: conflict.eventName,
                 reason: conflict.reason,
+                raw: log,
               },
               new Date(Number(timestamp) * 1000),
             );
           ignored += 1;
           continue;
         }
-        const timestamp = blocks.get(log.blockNumber)?.timestamp;
-        if (timestamp === undefined) {
+        const stamp = blocks.get(log.blockNumber);
+        if (stamp === undefined) {
           throw new Error(`no timestamp for block ${log.blockNumber.toString()} on ${chainKey}`);
         }
-        if (await this.apply(tx, log, timestamp, pairing)) written += 1;
+        if (await this.apply(tx, log, stamp.timestamp, pairing, stamp.hash)) written += 1;
         else ignored += 1;
       }
     });
@@ -196,6 +435,12 @@ export class EvmWatcher {
    * reason to stop answering about the chains that are reachable.
    */
   readiness(): ReadinessReport {
+    if (this.pendingReorgRecovery)
+      return {
+        name: this.name,
+        state: "degraded",
+        detail: "reorg recovery has not committed; indexed progress is unverified",
+      };
     const progress = this.lastProgress;
     if (progress === null) {
       return {
@@ -228,183 +473,437 @@ export class EvmWatcher {
    * a watcher starting from a deployment block months back catches up without sleeping per range.
    */
   async tick(signal: AbortSignal): Promise<boolean> {
-    const { chainKey, router, db, logger, client, confirmations } = this.options;
+    const { chainKey, chainId, router, db, logger, confirmations, reorgDepth } = this.options;
+    const client = this.client;
+    const leaseContract = router.toLowerCase();
 
-    const stored = await readCursor(db, chainKey);
-    if (stored !== null && stored.contract.toLowerCase() !== router.toLowerCase()) {
-      // A different router at a different address shares no history with this cursor. Carrying it
-      // over would skip everything the new deployment has ever done, silently.
-      throw new Error(
-        `the cursor for ${chainKey} was written for router ${stored.contract} and this process is watching ${router}. ` +
-          "A redeployed router needs its cursor reset rather than reused.",
-      );
-    }
-
-    await this.confirmChain(signal);
-
-    const head = await client.blockNumber(signal);
-    // The deepest block this chain considers settled. Nothing past it is read, so nothing past it
-    // can be written and then taken back.
-    const confirmed = head - BigInt(confirmations);
-
-    let from = stored === null ? this.options.startBlock : stored.position + 1n;
-    if (stored !== null && stored.hash !== null) {
-      const rewound = await this.checkForReorg(stored.position, stored.hash, signal);
-      if (rewound !== null) from = rewound;
-    }
-
-    if (from > confirmed) {
-      // Caught up to the confirmation line. Normal, and the common case on a fast chain.
-      this.lastProgress = {
-        block: stored?.position ?? this.options.startBlock - 1n,
-        written: 0,
-        ignored: 0,
-        head,
-        behind: Number(confirmed - (stored?.position ?? this.options.startBlock - 1n)),
-        reorgs: this.reorgs,
-        at: new Date(),
-      };
-      return false;
-    }
-
-    const to = min(from + BigInt(this.options.logRange) - 1n, confirmed);
-    const fetched = await client.logs({ address: router, fromBlock: from, toBlock: to }, signal);
-    if (
-      fetched.some(
-        (log) =>
-          log.address.toLowerCase() !== router.toLowerCase() ||
-          log.blockNumber < from ||
-          log.blockNumber > to,
-      )
-    )
-      throw new Error("provider returned logs outside the requested router or block range");
-    const logs = [...fetched].sort((a, b) =>
-      a.blockNumber < b.blockNumber
-        ? -1
-        : a.blockNumber > b.blockNumber
-          ? 1
-          : a.logIndex - b.logIndex,
-    );
-
-    // Block timestamps, which `getLogs` does not return and three columns need. One call per block
-    // that actually has logs, plus the range end for its hash, rather than one per block in range.
-    const wanted = new Set<bigint>(logs.map((log) => log.blockNumber));
-    wanted.add(to);
-    const blocks = await client.blocks([...wanted], signal);
-
-    const endHash = blocks.get(to)?.hash ?? null;
-    if (endHash === null) {
-      // The range end vanished between the log read and the block read, which is a reorg landing
-      // mid pass. Nothing is written and the next pass finds it through the cursor hash.
-      logger.warn(
-        { chain: chainKey, block: to.toString() },
-        "the block at the end of this range disappeared mid pass, so nothing was committed",
+    const lease = await acquireLease(db, {
+      chainKey,
+      contract: leaseContract,
+      ownerId: this.ownerId,
+      ttlMs: this.leaseTtlMs,
+    });
+    if (lease === null) {
+      logger.debug(
+        { chain: chainKey, router, ownerId: this.ownerId },
+        "skipping evm tick; lease held by another worker",
       );
       return false;
     }
 
-    let written = 0;
-    let ignored = 0;
-    const pairing = new ClaimPairing();
-    const quarantined = this.findOrderingConflicts(logs);
-    let recordedQuarantines = 0;
+    try {
+      const stored = await readCursor(db, chainKey);
+      const deployment = this.resolveDeployment(stored);
+      const { base, fresh, revision, previous } = deployment;
+      const expectedRevision = stored?.revision ?? null;
+      this.activeDeploymentRevision = revision;
 
-    // One transaction for the range and the cursor advance past it. This is the restart guarantee,
-    // and splitting it would turn every crash into either a lost range or a duplicated one.
-    await db.transaction(async (tx: Queryable) => {
-      await tx.query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))", [
-        "evm-events:" + chainKey,
-      ]);
-      for (const log of logs) {
-        if (log.removed) {
-          // viem marks a log from an orphaned block. Indexing one would record a transfer that is
-          // no longer on the chain.
-          ignored += 1;
-          continue;
+      await this.confirmChain(signal);
+
+      const head = await client.blockNumber(signal);
+      // The deepest block this chain considers settled. Nothing past it is read, so nothing past it
+      // can be written and then taken back.
+      const finality = await this.scanLimit(head, signal);
+      const confirmed = finality.boundary;
+
+      let from = base + 1n;
+      let reorgDetected = false;
+      let checkpointHash: string | null = null;
+      if (!fresh && stored !== null && stored.hash === null) {
+        const position = stored.position;
+        checkpointHash = await observeEvmRead(
+          {
+            telemetry: this.latencyTelemetry,
+            kind: "checkpoint",
+            provider: "database",
+            ...(this.clock === undefined ? {} : { now: this.clock }),
+            ...(this.nowMs === undefined ? {} : { nowMs: this.nowMs }),
+          },
+          () =>
+            readEvmBlockCheckpointHash(
+              db,
+              { chainKey, contract: router, deploymentRevision: revision },
+              position,
+            ),
+        );
+      }
+      const expectedHash = stored?.hash ?? checkpointHash;
+      if (!fresh && stored !== null && expectedHash !== null) {
+        const rewound = await this.checkForReorg(stored.position, expectedHash, signal);
+        if (rewound !== null) {
+          from = rewound;
+          reorgDetected = true;
         }
-        const conflict = quarantined.get(logKey(log));
-        if (conflict !== undefined) {
-          const timestamp = blocks.get(log.blockNumber)?.timestamp;
-          if (timestamp === undefined) {
-            throw new Error(
-              `no timestamp for quarantined block ${log.blockNumber.toString()} on ${chainKey}`,
-            );
-          }
-          if (recordedQuarantines < MAX_QUARANTINED_LOGS_PER_PASS) {
-            recordedQuarantines += 1;
-            await quarantineEvmLog(
-              tx,
-              {
-                chainKey,
-                block: log.blockNumber,
-                txHash: log.transactionHash,
-                logIndex: log.logIndex,
-                eventName: conflict.eventName,
-                reason: conflict.reason,
-              },
-              new Date(Number(timestamp) * 1000),
-            );
-          }
-          if (recordedQuarantines < MAX_QUARANTINED_LOGS_PER_PASS)
-            logger.warn(
-              {
-                chain: chainKey,
-                block: log.blockNumber.toString(),
-                txHash: log.transactionHash,
-                logIndex: log.logIndex,
-                event: conflict.eventName,
-                reason: conflict.reason,
-              },
-              "quarantined EVM log with invalid lifecycle ordering",
-            );
-          ignored += 1;
-          continue;
-        }
-        const timestamp = blocks.get(log.blockNumber)?.timestamp;
-        if (timestamp === undefined) {
-          throw new Error(
-            `no timestamp for block ${log.blockNumber.toString()} on ${chainKey}, which three columns need`,
-          );
-        }
-        if (await this.apply(tx, log, timestamp, pairing)) written += 1;
-        else ignored += 1;
       }
 
-      await writeCursor(tx, {
-        chainKey,
-        family: "evm",
-        contract: router,
-        position: to,
-        observedAt: timestampOf(blocks.get(to)?.timestamp ?? null),
-        // The whole reason the column exists. Without it the next pass cannot tell advancing from
-        // being handed a different history.
-        hash: endHash,
-      });
-    });
+      if (from > confirmed) {
+        // Caught up to the confirmation line. Normal, and the common case on a fast chain.
+        this.lastProgress = {
+          block: base,
+          written: 0,
+          ignored: 0,
+          head,
+          behind: Number(confirmed - (stored?.position ?? this.options.startBlock - 1n)),
+          reorgs: this.reorgs,
+          policy: this.policy,
+          at: new Date(),
+        };
+        return false;
+      }
 
-    const behind = Number(confirmed - to);
-    this.lastProgress = {
-      block: to,
-      written,
-      ignored,
-      head,
-      behind,
-      reorgs: this.reorgs,
-      at: new Date(),
-    };
-    logger.info(
-      {
-        chain: chainKey,
-        from: from.toString(),
-        to: to.toString(),
+      const to = min(from + BigInt(this.options.logRange) - 1n, confirmed);
+      const fetched = await fetchEvmLogsAdaptive(
+        client,
+        { address: router, fromBlock: from, toBlock: to },
+        signal,
+        this.logTiming(),
+      );
+      if (
+        fetched.some(
+          (log) =>
+            log.address.toLowerCase() !== router.toLowerCase() ||
+            log.blockNumber < from ||
+            log.blockNumber > to,
+        )
+      )
+        throw new Error("provider returned logs outside the requested router or block range");
+      const logs = [...fetched].sort((a, b) =>
+        a.blockNumber < b.blockNumber
+          ? -1
+          : a.blockNumber > b.blockNumber
+            ? 1
+            : a.logIndex - b.logIndex,
+      );
+
+      // Block timestamps, which `getLogs` does not return and three columns need. One call per block
+      // that actually has logs, plus the range end for its hash, rather than one per block in range.
+      const wanted = new Set<bigint>(logs.map((log) => log.blockNumber));
+      wanted.add(to);
+      const blocks = await client.blocks([...wanted], signal);
+
+      const endHash = blocks.get(to)?.hash ?? null;
+      if (endHash === null) {
+        // The range end vanished between the log read and the block read, which is a reorg landing
+        // mid pass. Nothing is written and the next pass finds it through the cursor hash.
+        logger.warn(
+          { chain: chainKey, block: to.toString() },
+          "the block at the end of this range disappeared mid pass, so nothing was committed",
+        );
+        return false;
+      }
+
+      let written = 0;
+      let ignored = 0;
+      const pairing = new ClaimPairing();
+      const quarantined = this.findOrderingConflicts(logs);
+      let recordedQuarantines = 0;
+
+      // One transaction for the range, the cursor advance, and the finality-policy provenance.
+      // Asserting the lease inside the transaction ensures a worker whose lease expired during RPC
+      // calls cannot commit stale state.
+      const policyChange = await db.transaction(async (tx: Queryable) => {
+        await tx.query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))", [
+          "evm-events:" + chainKey,
+        ]);
+        await assertLeaseHeld(tx, {
+          chainKey,
+          contract: leaseContract,
+          ownerId: this.ownerId,
+          ttlMs: this.leaseTtlMs,
+        });
+
+        if (fresh)
+          await recordEvmDeploymentRevision(tx, {
+            chainKey,
+            chainId,
+            deploymentRevision: revision,
+            contract: router,
+            startBlock: this.options.startBlock,
+            previousRevision: previous?.revision ?? null,
+            previousContract: previous?.contract ?? null,
+            previousCursor: previous?.cursor ?? null,
+            previousCursorHash: previous?.hash ?? null,
+          });
+        if (reorgDetected) await rewindEvmEvents(tx, chainKey, leaseContract, from, revision);
+
+        for (const log of logs) {
+          throwIfAborted(signal);
+          if (log.removed) {
+            // viem marks a log from an orphaned block. Indexing one would record a transfer that is
+            // no longer on the chain.
+            ignored += 1;
+            continue;
+          }
+          const conflict = quarantined.get(logKey(log));
+          if (conflict !== undefined) {
+            const timestamp = blocks.get(log.blockNumber)?.timestamp;
+            if (timestamp === undefined) {
+              throw new Error(
+                `no timestamp for quarantined block ${log.blockNumber.toString()} on ${chainKey}`,
+              );
+            }
+            // The raw diagnostic is capped per pass; the durable rejection never is, so the
+            // cursor advance in this transaction cannot pass the log silently.
+            await this.reject(tx, log, "ordering_conflict", conflict.reason, conflict.eventName);
+            if (recordedQuarantines < MAX_QUARANTINED_LOGS_PER_PASS) {
+              recordedQuarantines += 1;
+              await quarantineEvmLog(
+                tx,
+                {
+                  chainKey,
+                  block: log.blockNumber,
+                  txHash: log.transactionHash,
+                  logIndex: log.logIndex,
+                  eventName: conflict.eventName,
+                  reason: conflict.reason,
+                  raw: log,
+                },
+                new Date(Number(timestamp) * 1000),
+              );
+            }
+            if (recordedQuarantines < MAX_QUARANTINED_LOGS_PER_PASS)
+              logger.warn(
+                {
+                  chain: chainKey,
+                  block: log.blockNumber.toString(),
+                  txHash: log.transactionHash,
+                  logIndex: log.logIndex,
+                  event: conflict.eventName,
+                  reason: conflict.reason,
+                },
+                "quarantined EVM log with invalid lifecycle ordering",
+              );
+            ignored += 1;
+            continue;
+          }
+          const stamp = blocks.get(log.blockNumber);
+          if (stamp === undefined) {
+            throw new Error(
+              `no timestamp for block ${log.blockNumber.toString()} on ${chainKey}, which three columns need`,
+            );
+          }
+          if (await this.apply(tx, log, stamp.timestamp, pairing, stamp.hash)) written += 1;
+          else ignored += 1;
+        }
+        await recordEvmBlockCheckpoint(tx, {
+          chainKey,
+          contract: router,
+          deploymentRevision: revision,
+          block: to,
+          hash: endHash,
+          ...(reorgDetected ? { rewindFrom: from } : {}),
+        });
+        await writeCursor(tx, {
+          chainKey,
+          family: "evm",
+          contract: router,
+          position: to,
+          observedAt: timestampOf(blocks.get(to)?.timestamp ?? null),
+          // The whole reason the column exists. Without it the next pass cannot tell advancing from
+          // being handed a different history.
+          hash: endHash,
+          expectedRevision,
+          deploymentRevision: revision,
+          expectedContract: stored?.contract ?? router,
+          expectedDeploymentRevision: stored?.deploymentRevision ?? revision,
+          allowEvmRewind: reorgDetected,
+        });
+
+        return recordEvmScanProvenance(tx, {
+          chainKey,
+          contract: router,
+          chainId,
+          fromBlock: from,
+          toBlock: to,
+          endBlockHash: endHash,
+          headBlock: head,
+          policy: this.policy,
+          evidenceKind: finality.kind,
+          finalizedBlock: finality.finalized?.number ?? null,
+          finalizedHash: finality.finalized?.hash ?? null,
+          logsWritten: written,
+          logsIgnored: ignored,
+          reorgDetected,
+          ownerId: this.ownerId,
+        });
+      });
+
+      if (reorgDetected) this.reorgs += 1;
+      this.pendingReorgRecovery = false;
+      if (policyChange !== null) {
+        this.recentPolicyChanges.push(policyChange);
+        if (this.recentPolicyChanges.length > MAX_POLICY_CHANGES_CACHED) {
+          this.recentPolicyChanges.shift();
+        }
+        logger.warn(
+          {
+            chain: chainKey,
+            contract: router,
+            from: from.toString(),
+            to: to.toString(),
+            previousConfirmations: policyChange.previousConfirmations,
+            confirmations: policyChange.confirmations,
+            previousReorgDepth: policyChange.previousReorgDepth,
+            reorgDepth: policyChange.reorgDepth,
+          },
+          "evm finality policy changed across committed scans",
+        );
+      }
+
+      const behind = Number(confirmed - to);
+      this.lastProgress = {
+        block: to,
         written,
         ignored,
+        head,
         behind,
-      },
-      "evm range indexed",
-    );
+        reorgs: this.reorgs,
+        policy: this.policy,
+        at: new Date(),
+      };
+      logger.info(
+        {
+          chain: chainKey,
+          from: from.toString(),
+          to: to.toString(),
+          written,
+          ignored,
+          behind,
+          confirmations,
+          reorgDepth,
+        },
+        "evm range indexed",
+      );
 
-    return behind > 0;
+      return behind > 0;
+    } finally {
+      if (this.options.releaseLeaseOnTick) {
+        await this.release().catch(() => undefined);
+      }
+    }
+  }
+
+  private logTiming(): EvmLogFetchTimingOptions {
+    return {
+      telemetry: this.latencyTelemetry,
+      ...(this.providerOption === undefined ? {} : { provider: this.providerOption }),
+      ...(this.clock === undefined ? {} : { now: this.clock }),
+      ...(this.nowMs === undefined ? {} : { nowMs: this.nowMs }),
+    };
+  }
+
+  private resolveDeployment(stored: Awaited<ReturnType<typeof readCursor>>): {
+    readonly base: bigint;
+    readonly fresh: boolean;
+    readonly revision: number;
+    readonly previous: {
+      readonly revision: number;
+      readonly contract: string;
+      readonly cursor: bigint;
+      readonly hash: string | null;
+    } | null;
+  } {
+    const { chainKey, router, startBlock, deploymentRevision, logger } = this.options;
+    if (stored === null)
+      return {
+        base: startBlock - 1n,
+        fresh: true,
+        revision: deploymentRevision ?? 1,
+        previous: null,
+      };
+
+    if (stored.contract.toLowerCase() !== router.toLowerCase()) {
+      if (deploymentRevision === undefined || deploymentRevision <= stored.deploymentRevision)
+        throw new Error(
+          `router changed on ${chainKey}; it needs its cursor reset rather than reused without an explicit newer deployment revision`,
+        );
+      const nextRevision = deploymentRevision;
+      logger.warn(
+        {
+          chain: chainKey,
+          previousRouter: stored.contract,
+          router,
+          previousRevision: stored.deploymentRevision,
+          deploymentRevision: nextRevision,
+          startBlock: startBlock.toString(),
+        },
+        "router changed; starting a new EVM deployment revision at its activation block",
+      );
+      return {
+        base: startBlock - 1n,
+        fresh: true,
+        revision: nextRevision,
+        previous: {
+          revision: stored.deploymentRevision,
+          contract: stored.contract,
+          cursor: stored.position,
+          hash: stored.hash,
+        },
+      };
+    }
+    if (deploymentRevision !== undefined && deploymentRevision < stored.deploymentRevision)
+      throw new Error(
+        `configured deployment revision ${String(deploymentRevision)} for ${chainKey} is older than stored revision ${String(stored.deploymentRevision)}`,
+      );
+    if (deploymentRevision !== undefined && deploymentRevision > stored.deploymentRevision) {
+      if (startBlock <= stored.position)
+        throw new Error(
+          "a new deployment at the same router must activate after the previous cursor",
+        );
+      return {
+        base: startBlock - 1n,
+        fresh: true,
+        revision: deploymentRevision,
+        previous: {
+          revision: stored.deploymentRevision,
+          contract: stored.contract,
+          cursor: stored.position,
+          hash: stored.hash,
+        },
+      };
+    }
+    return {
+      base: stored.position,
+      fresh: false,
+      revision: stored.deploymentRevision,
+      previous: null,
+    };
+  }
+
+  private async scanLimit(
+    head: bigint,
+    signal: AbortSignal,
+  ): Promise<{
+    boundary: bigint;
+    kind: "confirmations" | "finalized";
+    finalized: { number: bigint; hash: Hex } | null;
+  }> {
+    const depth = head - BigInt(this.options.confirmations);
+    if (this.options.finalityMode !== "finalized")
+      return { boundary: depth, kind: "confirmations", finalized: null };
+    let finalized: { number: bigint; hash: Hex };
+    try {
+      const finalizedBlock = this.client.finalizedBlock?.bind(this.client);
+      if (finalizedBlock === undefined) throw new Error("finalized block tags are unsupported");
+      finalized = await finalizedBlock(signal);
+    } catch {
+      throwIfAborted(signal);
+      if (!this.options.allowFinalityFallback)
+        throw new Error("finalized block evidence unavailable; depth fallback is disabled");
+      this.options.logger.warn(
+        { chain: this.options.chainKey },
+        "using explicitly configured confirmation-depth finality fallback",
+      );
+      return { boundary: depth, kind: "confirmations", finalized: null };
+    }
+    if (
+      finalized.number < 0n ||
+      finalized.number > head ||
+      !/^0x[0-9a-fA-F]{64}$/.test(finalized.hash)
+    ) {
+      throw new Error("invalid finalized block evidence");
+    }
+    return { boundary: min(depth, finalized.number), kind: "finalized", finalized };
   }
 
   /**
@@ -417,7 +916,7 @@ export class EvmWatcher {
    */
   private async confirmChain(signal: AbortSignal): Promise<void> {
     if (this.chainConfirmed) return;
-    const actual = await this.options.client.chainId(signal);
+    const actual = await this.client.chainId(signal);
     if (actual !== this.options.chainId) {
       throw new Error(
         `the endpoint for ${this.options.chainKey} reports chain id ${String(actual)} and the deployment record says ${String(this.options.chainId)}. ` +
@@ -441,12 +940,12 @@ export class EvmWatcher {
     signal: AbortSignal,
   ): Promise<bigint | null> {
     const { chainKey, logger, reorgDepth, confirmations } = this.options;
-    const blocks = await this.options.client.blocks([position], signal);
+    const blocks = await this.client.blocks([position], signal);
     const actual = blocks.get(position)?.hash ?? null;
 
     if (actual !== null && actual.toLowerCase() === expected.toLowerCase()) return null;
 
-    this.reorgs += 1;
+    this.pendingReorgRecovery = true;
     const rewound = position - BigInt(reorgDepth) + 1n;
     const from = rewound < this.options.startBlock ? this.options.startBlock : rewound;
     logger.error(
@@ -470,23 +969,59 @@ export class EvmWatcher {
     log: RawEvmLog,
     timestamp: bigint,
     pairing: ClaimPairing,
+    blockHash: Hex,
   ): Promise<boolean> {
     const { chainKey, router, logger } = this.options;
     const decoded = decodeRouterLog(log);
     if (decoded === null) {
       const signature = signatureOf(log);
-      if (!this.reportedUnknown.has(signature)) {
+      if (!this.reportedUnknown.has(signature) && this.reportedUnknown.size < 64) {
         this.reportedUnknown.add(signature);
         logger.warn(
           { chain: chainKey, signature },
           "the router emitted an event signature this build does not know; it is running ahead of the indexer",
         );
       }
+      await quarantineEvmLog(
+        tx,
+        {
+          chainKey,
+          block: log.blockNumber,
+          txHash: log.transactionHash,
+          logIndex: log.logIndex,
+          eventName: signature.slice(0, 200),
+          reason: "unsupported_signature_or_payload",
+          raw: log,
+          blockHash,
+        },
+        new Date(Number(timestamp) * 1000),
+      );
+      await this.reject(tx, log, "unknown_event", "unsupported signature", signature);
       return false;
     }
 
     const digest = createHash("sha256").update(log.data).update(log.topics.join("|")).digest("hex");
     const key = [chainKey, router, log.blockNumber.toString(), log.transactionHash, log.logIndex];
+    // Raw identity first, kept apart from the rows it materializes. A replay resolves to the same
+    // source event; a different payload at the same position is evidence, never a replacement.
+    const source = await recordSourceEvent(tx, {
+      ...this.sourceOf(log),
+      eventKind: decoded.name,
+      payloadDigest: digest,
+    });
+    if (source.kind === "conflict") {
+      logger.warn(
+        {
+          chain: chainKey,
+          block: log.blockNumber.toString(),
+          logIndex: log.logIndex,
+          originalDigest: source.originalDigest,
+          incomingDigest: source.incomingDigest,
+        },
+        "an EVM log arrived with a different payload at an already recorded source position; keeping the original",
+      );
+      return false;
+    }
     const evidence = await tx.query(
       `SELECT digest FROM evm_applied_event
       WHERE chain_key=$1 AND contract=$2 AND block_number=$3 AND tx_hash=$4 AND log_index=$5`,
@@ -526,9 +1061,35 @@ export class EvmWatcher {
       // Unlike Soroban, which orders events within a transaction instead.
       logIndex: log.logIndex,
       observedAt: new Date(Number(timestamp) * 1000),
+      sourceEventId: source.id,
     };
 
-    const applied = await applyRouterLog(tx, at, decoded, pairing);
+    await tx.query("SAVEPOINT evm_log_decode");
+    let applied;
+    try {
+      applied = await applyRouterLog(tx, at, decoded, pairing);
+      await tx.query("RELEASE SAVEPOINT evm_log_decode");
+    } catch (error) {
+      if (!(error instanceof LogShapeError)) throw error;
+      await tx.query("ROLLBACK TO SAVEPOINT evm_log_decode");
+      await tx.query("RELEASE SAVEPOINT evm_log_decode");
+      await quarantineEvmLog(
+        tx,
+        {
+          chainKey,
+          block: log.blockNumber,
+          txHash: log.transactionHash,
+          logIndex: log.logIndex,
+          eventName: decoded.name,
+          reason: "unsupported_payload",
+          raw: log,
+          blockHash,
+        },
+        at.observedAt,
+      );
+      await this.reject(tx, log, "unsupported_payload", error.name, decoded.name);
+      return false;
+    }
     if (applied.kind === "unmatched") {
       // A settlement for a row this indexer never saw created, which means the creating log is
       // before the start block. Inventing a row from a settlement would record a claim with no
@@ -539,13 +1100,43 @@ export class EvmWatcher {
       );
       return false;
     }
-    if (applied.kind === "written")
+    if (applied.kind === "written") {
       await tx.query(
         `INSERT INTO evm_applied_event
       (chain_key,contract,block_number,tx_hash,log_index,digest) VALUES($1,$2,$3,$4,$5,$6)`,
         [...key, digest],
       );
+      await reconcileIngestionRejection(tx, this.sourceOf(log));
+    }
     return applied.kind === "written";
+  }
+
+  private sourceOf(log: RawEvmLog): IngestionSource {
+    return {
+      chainKey: this.options.chainKey,
+      family: "evm",
+      contract: this.options.router.toLowerCase(),
+      deploymentRevision: this.activeDeploymentRevision,
+      block: log.blockNumber,
+      txHash: log.transactionHash,
+      position: log.logIndex,
+    };
+  }
+
+  /** Durable, uncapped evidence written in the transaction that advances past the log. */
+  private async reject(
+    tx: Queryable,
+    log: RawEvmLog,
+    errorClass: IngestionErrorClass,
+    detail: string,
+    eventName: string,
+  ): Promise<void> {
+    await recordIngestionRejection(tx, {
+      ...this.sourceOf(log),
+      errorClass,
+      detail,
+      payload: { event: eventName.slice(0, 200) },
+    });
   }
 
   private findOrderingConflicts(logs: readonly RawEvmLog[]): Map<string, OrderingConflict> {
