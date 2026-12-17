@@ -14,6 +14,14 @@ import { LIST_CACHE_CONTROL } from "../etag.js";
 import type { ServerDeps } from "../server.js";
 import { requestQuery } from "../request-budget.js";
 
+export interface RouteHealthSampleAgePolicy {
+  readonly maxSampleAgeMs: number;
+}
+
+export const ROUTE_HEALTH_SAMPLE_AGE_POLICY: RouteHealthSampleAgePolicy = {
+  maxSampleAgeMs: 120_000,
+};
+
 export interface FormattedRouteHealth {
   readonly originChain: string;
   readonly destinationChain: string;
@@ -27,6 +35,8 @@ export interface FormattedRouteHealth {
   };
   readonly flowAvailable: string | null;
   readonly observedAt: string;
+  readonly sampleAgeMs: number | null;
+  readonly stale: boolean;
 }
 
 export function registerRouteHealthRoutes(app: FastifyInstance, deps: ServerDeps): void {
@@ -50,18 +60,18 @@ export function registerRouteHealthRoutes(app: FastifyInstance, deps: ServerDeps
               flow_available,
               sampled_at AS observed_at
          FROM route_health
-        ORDER BY origin_chain, destination_chain, route, token, id DESC`;
+        ORDER BY origin_chain, destination_chain, route, token, id DESC`,
+    );
 
-export function registerRouteHealthRoutes(app: FastifyInstance, deps: ServerDeps): void {
-  const db: Database = deps.db;
-
-  app.get("/v1/routes/health", async (_request, reply: FastifyReply) => {
-    // Return latest sample per (origin_chain, destination_chain, route, token)
-    const { rows } = await db.query(LATEST_ROUTE_HEALTH_QUERY);
-
+    const nowMs = Date.now();
     const routes: FormattedRouteHealth[] = rows.map((row) => {
       const blockerCode = integer(row, "blocker") as QuoteBlocker;
       const blockerInfo = describeBlocker(blockerCode);
+      const observedAtDate = new Date(row.observed_at as string | number | Date);
+      const observedAtMs = observedAtDate.getTime();
+      const sampleAgeMs = Number.isFinite(observedAtMs) ? Math.max(0, nowMs - observedAtMs) : null;
+      const stale =
+        sampleAgeMs === null || sampleAgeMs > ROUTE_HEALTH_SAMPLE_AGE_POLICY.maxSampleAgeMs;
 
       return {
         originChain: text(row, "origin_chain"),
@@ -75,11 +85,22 @@ export function registerRouteHealthRoutes(app: FastifyInstance, deps: ServerDeps
           detail: blockerInfo.detail,
         },
         flowAvailable: textOrNull(row, "flow_available"),
-        observedAt: new Date(row.observed_at as string | number | Date).toISOString(),
+        observedAt: observedAtDate.toISOString(),
+        sampleAgeMs,
+        stale,
       };
     });
 
     reply.header("Cache-Control", LIST_CACHE_CONTROL);
-    return reply.send(withSchemaMetadata({ routes, count: routes.length }, version));
+    return reply.send(
+      withSchemaMetadata(
+        {
+          routes,
+          count: routes.length,
+          sampleAgePolicy: ROUTE_HEALTH_SAMPLE_AGE_POLICY,
+        },
+        version,
+      ),
+    );
   });
 }

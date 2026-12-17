@@ -5,10 +5,11 @@
  * and lifecycle stage derivation without requiring a live Postgres instance.
  */
 import { readFileSync } from "node:fs";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 
 import { loadConfig } from "../../src/config/config.js";
 import type { Database } from "../../src/db/pool.js";
+import { ROUTE_HEALTH_SAMPLE_AGE_POLICY } from "../../src/http/routes/routes.js";
 import { buildServer } from "../../src/http/server.js";
 import { completeEnv } from "../helpers.js";
 import { capturingLogger } from "../stellar-fakes.js";
@@ -469,6 +470,84 @@ describe("REST API endpoints", () => {
     expect(body.routes[0].available).toBe(true);
     expect(body.routes[0].blocker.code).toBe(0);
     expect(body.routes[0].blocker.label).toBe("Ready");
+    expect(body.sampleAgePolicy).toEqual(ROUTE_HEALTH_SAMPLE_AGE_POLICY);
+    expect(typeof body.routes[0].sampleAgeMs).toBe("number");
+    expect(typeof body.routes[0].stale).toBe("boolean");
+  });
+
+  it("#390 exposes sample-age policy and stale hint without rewriting route availability", async () => {
+    vi.useFakeTimers();
+    try {
+      const now = new Date("2026-10-07T12:05:00.000Z");
+      vi.setSystemTime(now);
+
+      const staleObservedAt = new Date(
+        now.getTime() - ROUTE_HEALTH_SAMPLE_AGE_POLICY.maxSampleAgeMs - 1_000,
+      );
+      const freshObservedAt = new Date(now.getTime() - 10_000);
+
+      const db = new MockDb({
+        route_health: [
+          {
+            origin_chain: "stellar-testnet",
+            destination_chain: "sepolia",
+            route: 0,
+            token: "CAS_STALE_AVAILABLE",
+            available: true,
+            blocker: 0,
+            flow_available: "10000000",
+            observed_at: staleObservedAt,
+          },
+          {
+            origin_chain: "stellar-testnet",
+            destination_chain: "sepolia",
+            route: 1,
+            token: "CAS_FRESH_UNAVAILABLE",
+            available: false,
+            blocker: 1,
+            flow_available: "0",
+            observed_at: freshObservedAt,
+          },
+        ],
+      });
+
+      const app = buildServer({
+        config,
+        logger,
+        db: db as unknown as Database,
+        readiness: [],
+      });
+
+      const res = await app.inject({
+        method: "GET",
+        url: "/v1/routes/health",
+      });
+
+      expect(res.statusCode).toBe(200);
+      const body = res.json();
+      expect(body.sampleAgePolicy).toEqual(ROUTE_HEALTH_SAMPLE_AGE_POLICY);
+      expect(body.routes).toHaveLength(2);
+
+      // Stale sample keeps original available: true
+      expect(body.routes[0]).toMatchObject({
+        token: "CAS_STALE_AVAILABLE",
+        available: true,
+        sampleAgeMs: ROUTE_HEALTH_SAMPLE_AGE_POLICY.maxSampleAgeMs + 1_000,
+        stale: true,
+      });
+
+      // Fresh sample does not claim route is usable when original available is false
+      expect(body.routes[1]).toMatchObject({
+        token: "CAS_FRESH_UNAVAILABLE",
+        available: false,
+        sampleAgeMs: 10_000,
+        stale: false,
+      });
+
+      await app.close();
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("serves system aggregate metrics", async () => {
