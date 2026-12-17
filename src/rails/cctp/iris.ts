@@ -359,7 +359,6 @@ export class IrisClient implements RailClient {
     const selectedReport = eligible.reduce((best, candidate) =>
       compareReports(candidate, best) > 0 ? candidate : best,
     );
-    if (!selectedReport) return { kind: "missing" };
     const report =
       activeReports.length === 0
         ? { ...selectedReport, status: "pending" as const }
