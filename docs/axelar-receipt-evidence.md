@@ -154,22 +154,18 @@ endpoint remains `evidenceStatus: "unavailable"` with `providerExecutionSufficie
 null receipt, mapping, and payment fields. A rail attestation such as `attested` is not a recorded
 delivery; only the verified inbound delivery is.
 
-The verifier stores bounded diagnostics separately for a missing candidate status, malformed
-candidate output, and destination receipt/read failures. These outcomes remain retryable and do
-not turn provider discovery or RPC availability into a delivery decision.
-
 ## Fields to compare
 
-| Evidence | Qualifying value | Why it matters |
-| --- | --- | --- |
-| `command.id` | Matches the source transfer's expected Axelar command ID | Binds the candidate to the expected message |
-| `destinationReceipt.status` | `success` | A reverted receipt cannot pay out |
-| `destinationReceipt.canonical` | `true` | The receipt block hash must still be canonical |
-| `tokenManagerMapping.proofBlockNumber` / `proofBlockHash` | Same as the destination receipt | Prevents using a mapping from a different chain state |
-| `tokenManagerMapping.tokenId` / `registeredToken` / `tokenManager` | Match the configured ITS mapping | Identifies the token representation and authorized payout sender |
-| `tokenPayment.token` / `recipient` / `amount` | Registered token, expected recipient, exact base-unit amount | Proves the actual payment rather than a similar transfer |
-| `tokenPayment.transactionHash` | Same as the verified destination receipt | Ties the payment log to the receipt being checked |
-| `tokenPayment.logIndex` | Index of the matching ERC-20 `Transfer` log | Identifies the exact payment log |
+| Evidence                                                           | Qualifying value                                             | Why it matters                                                   |
+| ------------------------------------------------------------------ | ------------------------------------------------------------ | ---------------------------------------------------------------- |
+| `command.id`                                                       | Matches the source transfer's expected Axelar command ID     | Binds the candidate to the expected message                      |
+| `destinationReceipt.status`                                        | `success`                                                    | A reverted receipt cannot pay out                                |
+| `destinationReceipt.canonical`                                     | `true`                                                       | The receipt block hash must still be canonical                   |
+| `tokenManagerMapping.proofBlockNumber` / `proofBlockHash`          | Same as the destination receipt                              | Prevents using a mapping from a different chain state            |
+| `tokenManagerMapping.tokenId` / `registeredToken` / `tokenManager` | Match the configured ITS mapping                             | Identifies the token representation and authorized payout sender |
+| `tokenPayment.token` / `recipient` / `amount`                      | Registered token, expected recipient, exact base-unit amount | Proves the actual payment rather than a similar transfer         |
+| `tokenPayment.transactionHash`                                     | Same as the verified destination receipt                     | Ties the payment log to the receipt being checked                |
+| `tokenPayment.logIndex`                                            | Index of the matching ERC-20 `Transfer` log                  | Identifies the exact payment log                                 |
 
 Use `GET /v1/transfers/:id/evidence` for the indexed interpretation. It reads stored evidence and
 does not query live RPC. The verifier and event matcher are implemented in
