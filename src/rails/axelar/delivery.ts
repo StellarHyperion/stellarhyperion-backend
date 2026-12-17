@@ -29,6 +29,7 @@ import {
   ITS_ABI,
   inspectPayment,
   inspectTokenMapping,
+  normalizeVerificationDiagnostics,
   type VerificationDiagnostic,
 } from "./events.js";
 import type { AxelarDeliveryEvidenceRow } from "../../chains/writers.js";
@@ -209,16 +210,47 @@ export async function verifyItsDelivery(
   report: RailReport,
   options: ItsVerificationOptions = {},
 ): Promise<VerifiedItsDelivery | VerificationFailure | null> {
-  const execution = report.execution;
   const source = config.indexer.stellar;
   if (
-    !execution ||
     !source ||
     transfer.route !== RouteKind.AxelarIts ||
     transfer.originChain !== source.chain ||
     !isChainKey(transfer.destinationChain)
   )
     return null;
+  const execution = report.execution;
+  if (
+    report.quarantine?.schema === "missing_status" ||
+    typeof report.railStatus !== "string" ||
+    report.railStatus.trim().length === 0
+  )
+    return {
+      state: "payout_unverified",
+      diagnostics: normalizeVerificationDiagnostics([
+        { category: "discovery_status", expected: "Axelar candidate status", observed: "missing" },
+      ]),
+    };
+  if (report.quarantine || (execution !== undefined && !isExecutionCandidate(execution)))
+    return {
+      state: "payout_unverified",
+      diagnostics: normalizeVerificationDiagnostics([
+        { category: "discovery_output", expected: "valid Axelar candidate", observed: "invalid" },
+      ]),
+    };
+  if (!execution) {
+    if (report.railStatus.toLowerCase().split("/").includes("executed"))
+      return {
+        state: "payout_unverified",
+        diagnostics: normalizeVerificationDiagnostics([
+          {
+            category: "discovery_output",
+            expected: "execution transaction and command ID",
+            observed: "missing",
+          },
+        ]),
+      };
+    return null;
+  }
   const destination = CHAINS[transfer.destinationChain];
   const its = RAIL_CONTRACTS[transfer.destinationChain]?.axelar?.interchainTokenService;
   if (
@@ -423,7 +455,27 @@ export async function verifyItsDelivery(
     );
   } catch (error) {
     if (error instanceof DestinationVerificationRpcError)
-      return { state: "receipt_unavailable", diagnostics: [] };
+      return {
+        state: "receipt_unavailable",
+        diagnostics: normalizeVerificationDiagnostics([
+          {
+            category: "receipt_read",
+            expected: "destination receipt and verification reads",
+            observed: error.reason,
+          },
+        ]),
+      };
     throw error;
   }
+}
+
+function isExecutionCandidate(value: unknown): value is NonNullable<RailReport["execution"]> {
+  if (typeof value !== "object" || value === null) return false;
+  const candidate = value as Record<string, unknown>;
+  return (
+    typeof candidate.txHash === "string" &&
+    /^0x[0-9a-fA-F]{64}$/.test(candidate.txHash) &&
+    typeof candidate.commandId === "string" &&
+    /^0x[0-9a-fA-F]{64}$/.test(candidate.commandId)
+  );
 }

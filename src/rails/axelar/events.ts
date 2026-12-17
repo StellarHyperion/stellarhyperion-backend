@@ -229,6 +229,9 @@ export function inspectAxelarGasEvidence<T extends DeliveryLog>(
 }
 
 export type VerificationMismatchCategory =
+  | "discovery_status"
+  | "discovery_output"
+  | "receipt_read"
   | "source_identity"
   | "command"
   | "token"
@@ -379,6 +382,9 @@ export function normalizeVerificationDiagnostics(
   items: readonly VerificationDiagnostic[],
 ): readonly VerificationDiagnostic[] {
   const categories: readonly VerificationMismatchCategory[] = [
+    "discovery_status",
+    "discovery_output",
+    "receipt_read",
     "source_identity",
     "command",
     "token",
