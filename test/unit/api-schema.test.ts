@@ -257,8 +257,8 @@ describe("HTTP queries against the migrated PostgreSQL schema", () => {
     );
     const queried: { sql: string; params: readonly unknown[] }[] = [];
     const originalQuery = db.query;
-    db.query = async (sql, params = []) => {
-      if (sql.includes("jsonb_to_recordset")) queried.push({ sql, params });
+    db.query = async (sql, params) => {
+      if (sql.includes("jsonb_to_recordset")) queried.push({ sql, params: params ?? [] });
       return originalQuery(sql, params);
     };
     let response;
@@ -278,10 +278,12 @@ describe("HTTP queries against the migrated PostgreSQL schema", () => {
 
     expect(response.statusCode).toBe(200);
     expect(
-      response.json().results.map(
-        (result: { identity: { originChain: string; originRouter: string; nonce: string } }) =>
-          result.identity,
-      ),
+      response
+        .json()
+        .results.map(
+          (result: { identity: { originChain: string; originRouter: string; nonce: string } }) =>
+            result.identity,
+        ),
     ).toEqual([stellarIdentity, evmIdentity, stellarIdentity]);
     expect(response.json().results.map((result: { status: string }) => result.status)).toEqual([
       "missing",
@@ -294,7 +296,7 @@ describe("HTTP queries against the migrated PostgreSQL schema", () => {
   it("returns an empty bulk result without querying the database", async () => {
     const originalQuery = db.query;
     let queryCount = 0;
-    db.query = async (sql, params = []) => {
+    db.query = async (sql, params) => {
       queryCount += 1;
       return originalQuery(sql, params);
     };

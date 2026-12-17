@@ -50,16 +50,16 @@ describe("independent EVM checkpoint and log read timings (#436)", () => {
         attempts: 2,
         now: () => clock.value,
       },
-      async () => {
+      () => {
         clock.value += 13;
-        return null;
+        return Promise.resolve(null);
       },
     );
 
     // Log retry path: the provider rejects the wide range, so adaptive retrieval splits it.
     const retryingLogs: Pick<EvmClient, "logs"> = {
       logs: (query: LogQuery) => {
-        clock.value += (query.toBlock - query.fromBlock > 1n ? 10 : 4);
+        clock.value += query.toBlock - query.fromBlock > 1n ? 10 : 4;
         if (query.toBlock - query.fromBlock > 1n) {
           return Promise.reject(new Error("query returned more than 10000 results"));
         }

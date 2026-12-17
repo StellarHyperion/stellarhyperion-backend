@@ -510,10 +510,7 @@ function parseTransferIdentities(body: unknown, network: AppConfig["network"]): 
   if (typeof body !== "object" || body === null || Array.isArray(body))
     throw invalidFilter("body must be an object containing an identities array");
   const identitiesValue = (body as Record<string, unknown>).identities;
-  if (
-    !Array.isArray(identitiesValue) ||
-    identitiesValue.length > MAX_BULK_TRANSFER_IDENTITIES
-  ) {
+  if (!Array.isArray(identitiesValue) || identitiesValue.length > MAX_BULK_TRANSFER_IDENTITIES) {
     throw invalidFilter(
       `identities must contain between 0 and ${MAX_BULK_TRANSFER_IDENTITIES} items`,
     );
@@ -608,8 +605,7 @@ export function registerTransferRoutes(app: FastifyInstance, deps: ServerDeps): 
 
       const identityKey = (
         identity: Pick<TransferIdentity, "originChain" | "originRouter" | "nonce">,
-      ): string =>
-        JSON.stringify([identity.originChain, identity.originRouter, identity.nonce]);
+      ): string => JSON.stringify([identity.originChain, identity.originRouter, identity.nonce]);
       const lookupIdentities = [
         ...new Map(identities.map((identity) => [identityKey(identity), identity])).values(),
       ];
@@ -867,6 +863,7 @@ export function registerTransferRoutes(app: FastifyInstance, deps: ServerDeps): 
       reply.raw.off("close", cleanup);
       reply.raw.off("error", cleanup);
     };
+    const isClosed = () => stream.closed;
     const end = () => {
       cleanup();
       if (!reply.raw.destroyed && !reply.raw.writableEnded) {
@@ -949,7 +946,7 @@ export function registerTransferRoutes(app: FastifyInstance, deps: ServerDeps): 
           await emitTransitions(await readStreamTransitions(reads, id, afterId));
           if (stream.closed) return;
           const current = await queryTransferById(request, id);
-          if (stream.closed || current === null) {
+          if (isClosed() || current === null) {
             end();
             return;
           }

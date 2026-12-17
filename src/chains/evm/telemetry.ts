@@ -13,12 +13,7 @@ import type { EvmClient } from "./client.js";
 
 export type EvmReadKind = "checkpoint" | "logs" | "log";
 export type EvmReadBucketKind = "checkpoint" | "logs";
-export type EvmProviderCategory =
-  | "primary"
-  | "fallback"
-  | "secondary"
-  | "database"
-  | "unknown";
+export type EvmProviderCategory = "primary" | "fallback" | "secondary" | "database" | "unknown";
 
 export const DEFAULT_EVM_READ_LATENCY_SAMPLES = 256;
 export const DEFAULT_MAX_SAMPLES_PER_EVM_READ_BUCKET = DEFAULT_EVM_READ_LATENCY_SAMPLES;
@@ -107,8 +102,7 @@ class BoundedLatencyRing {
         p50Ms: 0,
         p95Ms: 0,
         p99Ms: 0,
-        lastReadAt:
-          this.lastReadAtMs !== null ? new Date(this.lastReadAtMs).toISOString() : null,
+        lastReadAt: this.lastReadAtMs !== null ? new Date(this.lastReadAtMs).toISOString() : null,
       };
     }
     const active = this.samples.slice(0, this.filled).sort((a, b) => a - b);
@@ -124,8 +118,7 @@ class BoundedLatencyRing {
       p50Ms: roundMs(percentile(active, 0.5)),
       p95Ms: roundMs(percentile(active, 0.95)),
       p99Ms: roundMs(percentile(active, 0.99)),
-      lastReadAt:
-        this.lastReadAtMs !== null ? new Date(this.lastReadAtMs).toISOString() : null,
+      lastReadAt: this.lastReadAtMs !== null ? new Date(this.lastReadAtMs).toISOString() : null,
     };
   }
 }
@@ -299,9 +292,7 @@ export class EvmReadTelemetry {
   snapshot(): EvmProviderReadTelemetrySnapshot {
     const bucketOf = (kind: EvmReadBucketKind, provider: EvmProviderCategory): ReadBucket => {
       let bucket = this.buckets.get(`${kind}:${provider}`);
-      if (bucket === undefined) {
-        bucket = new ReadBucket(1);
-      }
+      bucket ??= new ReadBucket(1);
       return bucket;
     };
     const bucketFor = (kind: EvmReadBucketKind): EvmReadLatencyBucket => {
@@ -451,7 +442,7 @@ export interface EvmClientTelemetryOptions {
   readonly nowMs?: () => number;
 }
 
-const instrumentedClients = new WeakMap<EvmClient, EvmReadTelemetry | null>();
+const instrumentedClients = new WeakMap<object, EvmReadTelemetry | null>();
 
 /** Wrap any EvmClient so checkpoint reads and log retrieval are timed independently. */
 export function instrumentEvmClient(
@@ -496,7 +487,7 @@ export function markEvmClientInstrumented(
   return client;
 }
 
-export function isEvmClientInstrumented(client: EvmClient): boolean {
+export function isEvmClientInstrumented(client: object): boolean {
   return instrumentedClients.has(client);
 }
 

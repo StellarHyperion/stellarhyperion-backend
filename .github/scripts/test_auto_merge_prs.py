@@ -42,6 +42,7 @@ class FakeGitHub:
                       "assignees": [{"login": "alice"}]}
         self.refs = set()
         self.issues = {}
+        self.missing_issues = set()
         self.comments, self.reviews, self.statuses, self.checks = [], [], [], []
         self.safety_status = [{"context": "PR safety", "state": "success", "description": f"Passed (base {BASE})",
                                "creator": {"login": "github-actions[bot]"}}]
@@ -83,7 +84,10 @@ class FakeGitHub:
         if "/contents/" in path:
             return {"type": "file", "encoding": "base64", "content": base64.b64encode(b"## Summary\nDescribe change").decode()}
         if "/issues/" in path:
-            return copy.deepcopy(self.issues.get(path.rsplit("/", 1)[1], self.issue))
+            number = path.rsplit("/", 1)[1].split("?", 1)[0]
+            if number in self.missing_issues:
+                raise urllib.error.HTTPError("https://api.github.com", 404, "not found", {}, None)
+            return copy.deepcopy(self.issues.get(number, self.issue))
         if "/compare/" in path:
             return {"base_commit": {"sha": BASE}, "merge_base_commit": {"sha": self.branch},
                     "status": "ahead", "files": copy.deepcopy(self.files)}
@@ -196,6 +200,11 @@ class IssueCompletionTests(unittest.TestCase):
         self.assertEqual(self.bot.process(1), "COMPLETED: 0 issue(s)")
         self.assertEqual(len(self.api.writes), 1)
 
+    def test_missing_completion_reference_is_ignored(self):
+        self.api.pr["body"] = "Closes #42, #999"
+        self.api.missing_issues.add("999")
+        self.assertEqual(self.bot.process(1), "COMPLETED: 1 issue(s)")
+
     def test_assignment_revoked_while_checks_are_read_is_preserved(self):
         verifier = merger.AutoMerge.current_ci
         def revoke(bot, candidate):
@@ -284,6 +293,40 @@ class AutoMergeTests(unittest.TestCase):
                 self.api.pr["body"] = body
                 self.api.issue = issue
                 self.assert_wait("real StellarHyperion issue")
+
+    def test_external_anchor_and_missing_reference_do_not_crash_merge(self):
+        self.api.pr["title"] = "Fix bug"
+        self.api.pr["body"] = (
+            '## Summary\nFixes #42 and #999. '
+            '<a href="https://redirect.github.com/upstream/project/issues/44640">#44640</a>'
+        )
+        self.api.missing_issues.add("999")
+        self.assertTrue(self.bot.process(1).startswith("MERGED"))
+        self.assertNotIn("issues/44640", self.api.reads)
+
+    def test_dependency_release_notes_cannot_supply_or_break_issue_links(self):
+        self.api.pr.update(title="Bump a dependency", user={"login": "dependabot[bot]", "type": "Bot"},
+                           body='<details><summary>Release notes</summary><details>Nested notes</details>'
+                                '<a href="https://redirect.github.com/upstream/project/pull/5838">#5838</a>'
+                                ' and #42</details>')
+        request = self.api.request
+
+        def missing_changelog_issue(path, method="GET", data=None):
+            if path.endswith("/issues/5838"):
+                raise urllib.error.HTTPError("https://api.github.com", 404, "not found", {}, None)
+            return request(path, method, data)
+
+        with patch.object(self.api, "request", side_effect=missing_changelog_issue):
+            self.assert_wait("real StellarHyperion issue")
+            self.api.refs.add((REPO.lower(), 42))
+            self.assertEqual(self.bot.issues(self.api.pr)[0][1], 42)
+            self.api.refs.clear()
+            self.api.pr["body"] += "\nCloses #42"
+            self.assertEqual(self.bot.issues(self.api.pr)[0][1], 42)
+
+    def test_regular_contributors_can_refer_to_issues_in_details(self):
+        self.api.pr.update(title="Fix a bug", body="<details>Related #42</details>")
+        self.assertEqual(self.bot.issues(self.api.pr)[0][1], 42)
 
     def test_current_description_is_validated_even_after_green_ci(self):
         self.api.pr["body"] = "Closes #42"
