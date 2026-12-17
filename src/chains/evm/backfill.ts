@@ -94,7 +94,6 @@ function finalityOf(config: EvmWatchConfig): EvmBackfillPlanManifest["finality"]
   const mode = config.finalityMode ?? "confirmations";
   const allowFallback = config.allowFinalityFallback ?? false;
   if (
-    (mode !== "confirmations" && mode !== "finalized") ||
     !Number.isSafeInteger(config.confirmations) ||
     config.confirmations < 0 ||
     !Number.isSafeInteger(config.reorgDepth) ||
@@ -168,8 +167,7 @@ function recordOf(value: unknown, label: string): Record<string, unknown> {
 }
 
 function exactKeys(value: Record<string, unknown>, keys: readonly string[], label: string): void {
-  for (const key of keys)
-    if (!(key in value)) throw new Error(`${label} is missing field ${key}`);
+  for (const key of keys) if (!(key in value)) throw new Error(`${label} is missing field ${key}`);
   for (const key of Object.keys(value))
     if (!keys.includes(key)) throw new Error(`${label} has unexpected field ${key}`);
 }
@@ -235,8 +233,7 @@ export function parseEvmBackfillPlanManifest(input: unknown): EvmBackfillPlanMan
     deployment.deploymentRevision,
     "backfill plan deployment revision",
   );
-  if (deploymentRevision < 1)
-    throw new Error("backfill plan deployment revision must be positive");
+  if (deploymentRevision < 1) throw new Error("backfill plan deployment revision must be positive");
 
   const range = recordOf(root.range, "backfill plan range");
   exactKeys(range, ["fromBlock", "toBlock", "inclusive", "blockCount"], "backfill plan range");
@@ -259,10 +256,7 @@ export function parseEvmBackfillPlanManifest(input: unknown): EvmBackfillPlanMan
   const mode = finality.mode;
   if (mode !== "confirmations" && mode !== "finalized")
     throw new Error("backfill plan finality mode is invalid");
-  const confirmations = nonNegativeIntegerOf(
-    finality.confirmations,
-    "backfill plan confirmations",
-  );
+  const confirmations = nonNegativeIntegerOf(finality.confirmations, "backfill plan confirmations");
   const allowFallback = finality.allowFallback;
   if (typeof allowFallback !== "boolean")
     throw new Error("backfill plan allowFallback must be a boolean");
@@ -281,7 +275,7 @@ export function parseEvmBackfillPlanManifest(input: unknown): EvmBackfillPlanMan
       fromBlock,
       toBlock,
       inclusive: true,
-      blockCount: range.blockCount as string,
+      blockCount: range.blockCount,
     },
     finality: {
       mode,
@@ -306,7 +300,7 @@ export function previewEvmBackfillPlanManifest(
 ): EvmBackfillPlanPreview {
   const manifest = parseEvmBackfillPlanManifest(input);
   const config = configs.find((entry) => entry.chain === manifest.chain.key);
-  if (!config || config.chainId !== manifest.chain.chainId)
+  if (config?.chainId !== manifest.chain.chainId)
     throw new Error("backfill plan chain does not match a configured deployment");
   if (
     config.routerAddress.toLowerCase() !== manifest.deployment.routerAddress.toLowerCase() ||

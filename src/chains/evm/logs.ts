@@ -84,10 +84,7 @@ export async function fetchEvmLogsAdaptive(
       ...(clock === undefined ? {} : { now: clock }),
       ...(timing.nowMs === undefined ? {} : { nowMs: timing.nowMs }),
     },
-    () =>
-      withoutEvmReadTelemetry(["logs"], () =>
-        fetchEvmLogsAdaptiveInner(client, query, signal),
-      ),
+    () => withoutEvmReadTelemetry(["logs"], () => fetchEvmLogsAdaptiveInner(client, query, signal)),
   );
 }
 
@@ -108,11 +105,7 @@ async function fetchEvmLogsAdaptiveInner(
     if (midpoint < query.fromBlock || midpoint >= query.toBlock)
       throw new EvmLogRangeLimitError(query.fromBlock, query.toBlock, error);
     markEvmReadRetried();
-    const left = await fetchEvmLogsAdaptiveInner(
-      client,
-      { ...query, toBlock: midpoint },
-      signal,
-    );
+    const left = await fetchEvmLogsAdaptiveInner(client, { ...query, toBlock: midpoint }, signal);
     const right = await fetchEvmLogsAdaptiveInner(
       client,
       { ...query, fromBlock: midpoint + MIN_PROVIDER_LOG_RANGE },

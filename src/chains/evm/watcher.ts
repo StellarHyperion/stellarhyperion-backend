@@ -884,8 +884,7 @@ export class EvmWatcher {
     let finalized: { number: bigint; hash: Hex };
     try {
       const finalizedBlock = this.client.finalizedBlock?.bind(this.client);
-      if (finalizedBlock === undefined)
-        throw new Error("finalized block tags are unsupported");
+      if (finalizedBlock === undefined) throw new Error("finalized block tags are unsupported");
       finalized = await finalizedBlock(signal);
     } catch {
       throwIfAborted(signal);

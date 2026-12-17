@@ -45,9 +45,9 @@ Client implications:
 
 Optional query parameters on `GET /v1/transfers/:id/stream`:
 
-| Query parameter       | Allowed range / values | Default | Notes                                                |
-| --------------------- | ---------------------- | ------- | ---------------------------------------------------- |
-| `schemaVersion`       | `"1.0"` or `"1.1"`     | `"1.0"` | Unsupported values return `400`.                     |
+| Query parameter       | Allowed range / values | Default | Notes                                                 |
+| --------------------- | ---------------------- | ------- | ----------------------------------------------------- |
+| `schemaVersion`       | `"1.0"` or `"1.1"`     | `"1.0"` | Unsupported values return `400`.                      |
 | `pollIntervalMs`      | `1000`–`30000` ms      | `1000`  | Out-of-range values are clamped (`stream-intervals`). |
 | `heartbeatIntervalMs` | `5000`–`60000` ms      | `15000` | Out-of-range values are clamped (`stream-intervals`). |
 
@@ -61,12 +61,12 @@ Every SSE event frame includes an opaque `id:` cursor token, an `event:` name, a
 payload. Heartbeat comments (`: ping\n\n`) are emitted on `heartbeatIntervalMs` to keep idle
 connections alive.
 
-| Event name        | When emitted                                                                                        | Payload shape                                                                                        |
-| ----------------- | --------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------- |
-| `rail_transition` | During `Last-Event-ID` replay (up to 100 rows) and when new `rail_attestation_history` rows commit  | `{ transferId, historyId, oldStatus, newStatus, reason, railStatus, evidenceReference, observedAt }` |
-| `transfer_update` | Immediately on connect (after any replayed `rail_transition` events) and on state changes           | `Transfer` (or `Transfer` + `schemaVersion` + `metadata` when `schemaVersion=1.1`)                   |
-| `complete`        | When `destination.delivered === true`, `stage === "delivered"`, or `stage === "settled"`            | Same `Transfer` shape as `transfer_update`; server closes the stream immediately afterward           |
-| `resync`          | Mid-stream if polling detects an unusable cursor window (for example, `> 100` missed transitions)   | `{ error: "cursor_expired", message: "...", resync: true }`; server closes the stream                |
+| Event name        | When emitted                                                                                       | Payload shape                                                                                        |
+| ----------------- | -------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------- |
+| `rail_transition` | During `Last-Event-ID` replay (up to 100 rows) and when new `rail_attestation_history` rows commit | `{ transferId, historyId, oldStatus, newStatus, reason, railStatus, evidenceReference, observedAt }` |
+| `transfer_update` | Immediately on connect (after any replayed `rail_transition` events) and on state changes          | `Transfer` (or `Transfer` + `schemaVersion` + `metadata` when `schemaVersion=1.1`)                   |
+| `complete`        | When `destination.delivered === true`, `stage === "delivered"`, or `stage === "settled"`           | Same `Transfer` shape as `transfer_update`; server closes the stream immediately afterward           |
+| `resync`          | Mid-stream if polling detects an unusable cursor window (for example, `> 100` missed transitions)  | `{ error: "cursor_expired", message: "...", resync: true }`; server closes the stream                |
 
 Notes on lifecycle semantics:
 
