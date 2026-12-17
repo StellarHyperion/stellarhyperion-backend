@@ -1,5 +1,7 @@
 # Migration reports
 
+<!-- documented-env: HYPERION_MIGRATION_BACKUP_ID -->
+
 Build first with `npm run build`, then run `npm run migration:report` with
 `DATABASE_URL` set. The command uses a read-only connection and exits nonzero
 if migration history, constraints, a verified backup boundary, or migration-lock
