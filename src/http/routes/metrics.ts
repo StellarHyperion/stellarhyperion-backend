@@ -17,6 +17,7 @@ import {
 import type { ServerDeps } from "../server.js";
 import { readProofRejectionMetrics } from "../proof-rejection-metrics.js";
 import { readKeeperSubmissionMetrics } from "../../keeper/outcomes.js";
+import { keeperJobTelemetry } from "../../keeper/telemetry.js";
 import { readWorkerRuns } from "../../runtime/worker-runs.js";
 import { readCommittedReorgRecovery, reorgRecoveryState } from "../reorg-recovery.js";
 import {
@@ -233,6 +234,7 @@ export function registerMetricsRoutes(app: FastifyInstance, deps: ServerDeps): v
         downWorkers,
       },
       keeperSubmissions,
+      keeperJobLatency: keeperJobTelemetry.snapshot(),
     });
   });
 }
