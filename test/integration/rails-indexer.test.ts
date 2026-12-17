@@ -20,6 +20,7 @@ import {
   type RailLookup,
 } from "../../src/rails/types.js";
 import { capturingLogger } from "../stellar-fakes.js";
+import { RateLimitSimulator, concurrencyBarrier } from "../helpers.js";
 
 const CONNECTION = process.env.TEST_DATABASE_URL;
 const suite = CONNECTION === undefined ? describe.skip : describe;
@@ -43,6 +44,22 @@ suite("rail pollers against real Postgres", () => {
   });
 
   beforeEach(clean);
+
+  const settleWithin = async <T>(work: Promise<T>, ms: number): Promise<T | "timeout"> => {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      return await Promise.race([
+        work,
+        new Promise<"timeout">((resolve) => {
+          timer = setTimeout(() => {
+            resolve("timeout");
+          }, ms);
+        }),
+      ]);
+    } finally {
+      if (timer !== undefined) clearTimeout(timer);
+    }
+  };
 
   afterAll(async () => {
     await clean();
@@ -135,6 +152,31 @@ suite("rail pollers against real Postgres", () => {
     expect(row.rail_reference).toBe("iris-ref-101");
     expect(row.attested_at).toBeInstanceOf(Date);
     expect((row.attested_at as Date).toISOString()).toBe("2026-10-07T12:00:00.000Z");
+
+    const history = await db.query(
+      `SELECT old_status, new_status, rail_status, evidence_reference
+         FROM rail_attestation_history
+        WHERE transfer_id = $1
+        ORDER BY id`,
+      [first.transferId.toString()],
+    );
+    expect(history.rows).toEqual([
+      {
+        old_status: "unobserved",
+        new_status: "attested",
+        rail_status: "complete",
+        evidence_reference: "iris-ref-101",
+      },
+    ]);
+
+    // Replaying the same provider result is harmless: the current state is updated, but history
+    // keeps one copy of the same committed observation.
+    await pass.tick(new AbortController().signal);
+    const replay = await db.query(
+      "SELECT count(*)::int AS n FROM rail_attestation_history WHERE transfer_id = $1",
+      [first.transferId.toString()],
+    );
+    expect(replay.rows[0]?.n).toBe(1);
   });
 
   it("short-circuits to delivered when inbound_delivery exists", async () => {
@@ -439,14 +481,72 @@ suite("rail pollers against real Postgres", () => {
     expect(rows[0]?.status).toBe("pending");
     expect(rows[0]?.delivered).toBe(false);
   });
-  async function seedRetry(nonce: bigint): Promise<void> {
+  async function seedRetry(
+    nonce: bigint,
+    route = 0,
+    destinationChain = DESTINATION_CHAIN,
+  ): Promise<void> {
+    await db.transaction(async (tx) => {
+      await writeOutbound(
+        tx,
+        {
+          chainKey: ORIGIN_CHAIN,
+          block: 1_010n,
+          txHash: `0xretry${nonce}`,
+          logIndex: 0,
+          observedAt: new Date(),
+        },
+        {
+          route,
+          nonce,
+          sender: "0x1111111111111111111111111111111111111111",
+          token: "0x3333333333333333333333333333333333333333",
+          grossAmount: 1001000n,
+          fee: 1000n,
+          netAmount: 1000000n,
+          destinationChain,
+          destination: "0x2222222222222222222222222222222222222222",
+          railRef: "0x0000",
+        },
+      );
+    });
+  }
+
+  async function seedCircuitTransfer(nonce: bigint, route: number): Promise<void> {
     await db.transaction(async (tx) => {
       await writeOutbound(
         tx,
         {
           chainKey: ORIGIN_CHAIN,
           block: nonce,
-          txHash: `0xretry${nonce}`,
+          txHash: `0xcircuit${route}${nonce}`,
+          logIndex: 0,
+          observedAt: new Date(),
+        },
+        {
+          route,
+          nonce,
+          sender: "0x1111111111111111111111111111111111111111",
+          token: "0x3333333333333333333333333333333333333333",
+          grossAmount: 1001000n,
+          fee: 1000n,
+          netAmount: 1000000n,
+          destinationChain: DESTINATION_CHAIN,
+          destination: "0x2222222222222222222222222222222222222222",
+          railRef: "0x0000",
+        },
+      );
+    });
+  }
+
+  async function seedWideTransfer(nonce: bigint, netAmount: bigint): Promise<void> {
+    await db.transaction(async (tx) => {
+      await writeOutbound(
+        tx,
+        {
+          chainKey: ORIGIN_CHAIN,
+          block: 1_009n,
+          txHash: `0xwide${nonce.toString(16)}`,
           logIndex: 0,
           observedAt: new Date(),
         },
@@ -455,9 +555,9 @@ suite("rail pollers against real Postgres", () => {
           nonce,
           sender: "0x1111111111111111111111111111111111111111",
           token: "0x3333333333333333333333333333333333333333",
-          grossAmount: 1001000n,
-          fee: 1000n,
-          netAmount: 1000000n,
+          grossAmount: netAmount + 1_000n,
+          fee: 1_000n,
+          netAmount,
           destinationChain: DESTINATION_CHAIN,
           destination: "0x2222222222222222222222222222222222222222",
           railRef: "0x0000",
@@ -578,6 +678,303 @@ suite("rail pollers against real Postgres", () => {
         maxCheckFailures: 5,
       }),
     ).toHaveLength(1);
+  });
+
+  it("isolates a failing provider so another rail keeps polling", async () => {
+    await seedCircuitTransfer(1201n, 0);
+    await seedCircuitTransfer(1202n, 1);
+    const { logger } = capturingLogger();
+    let now = new Date("2026-11-19T00:00:00.000Z");
+    let downCalls = 0;
+    const downPass = new RailPass({
+      route: 0,
+      client: {
+        rail: "cctp",
+        providerId: "https://cctp-down.invalid",
+        look: () => {
+          downCalls += 1;
+          return Promise.reject(new RailError("cctp", "transient", "Bearer secret", 0));
+        },
+      },
+      db,
+      logger,
+      batchSize: 10,
+      recheckAfterMs: 1_000,
+      maxCheckFailures: 5,
+      circuitFailureThreshold: 2,
+      circuitCooldownMs: 60_000,
+      now: () => now,
+    });
+
+    await downPass.tick(new AbortController().signal);
+    now = new Date(now.getTime() + 2_000);
+    await downPass.tick(new AbortController().signal);
+    expect(downPass.circuitState()[0]).toMatchObject({
+      key: "discovery:https://cctp-down.invalid",
+      state: "open",
+      failures: 2,
+    });
+    expect(downPass.readiness().state).toBe("degraded");
+    expect(downPass.readiness().detail).toContain("no delivery claim");
+
+    now = new Date(now.getTime() + 1_000);
+    await downPass.tick(new AbortController().signal);
+    expect(downCalls).toBe(2);
+
+    let healthyCalls = 0;
+    const healthyPass = new RailPass({
+      route: 1,
+      client: {
+        rail: "axelar",
+        providerId: "https://axelar-ok.invalid",
+        look: () => {
+          healthyCalls += 1;
+          return Promise.resolve({
+            kind: "found",
+            report: {
+              status: "attested",
+              railStatus: "complete",
+              reference: "healthy-ref",
+              attestedAt: new Date("2026-11-19T01:00:00.000Z"),
+            },
+          });
+        },
+      },
+      db,
+      logger,
+      batchSize: 10,
+      recheckAfterMs: 0,
+      maxCheckFailures: 5,
+      now: () => now,
+    });
+    await healthyPass.tick(new AbortController().signal);
+    expect(healthyCalls).toBe(1);
+    expect(healthyPass.circuitState()).toEqual([]);
+
+    const attestations = await db.query(
+      `SELECT route, status, rail_reference
+         FROM rail_attestation
+        ORDER BY route`,
+    );
+    expect(attestations.rows).toEqual([
+      { route: 0, status: "pending", rail_reference: null },
+      { route: 1, status: "attested", rail_reference: "healthy-ref" },
+    ]);
+    const inbound = await db.query(
+      "SELECT count(*)::int AS n FROM inbound_delivery WHERE route IN (0, 1)",
+    );
+    expect(inbound.rows[0]?.n).toBe(0);
+  });
+
+  it("resumes after a circuit probe without resetting stored evidence", async () => {
+    await seedCircuitTransfer(1203n, 0);
+    const { logger } = capturingLogger();
+    let now = new Date("2026-11-19T00:00:00.000Z");
+    let failing = false;
+    let lookCount = 0;
+    const pass = new RailPass({
+      route: 0,
+      client: {
+        rail: "cctp",
+        providerId: "https://cctp-probe.invalid",
+        look: () => {
+          lookCount += 1;
+          if (failing) return Promise.reject(new RailError("cctp", "transient", "private", 0));
+          return Promise.resolve({
+            kind: "found",
+            report: {
+              status: "attested",
+              railStatus: "complete",
+              reference: lookCount >= 3 ? "iris-recovered" : "iris-initial",
+              attestedAt: now,
+            },
+          });
+        },
+      },
+      db,
+      logger,
+      batchSize: 10,
+      recheckAfterMs: 0,
+      maxCheckFailures: 5,
+      circuitFailureThreshold: 1,
+      circuitCooldownMs: 1_000,
+      now: () => now,
+    });
+
+    await pass.tick(new AbortController().signal);
+    const initial = await db.query(
+      `SELECT evidence_reference
+         FROM rail_attestation_history
+        ORDER BY id`,
+    );
+    expect(initial.rows).toEqual([{ evidence_reference: "iris-initial" }]);
+    expect(pass.circuitState()).toEqual([]);
+
+    failing = true;
+    await pass.tick(new AbortController().signal);
+    expect(pass.circuitState()[0]?.state).toBe("open");
+
+    failing = false;
+    now = new Date(now.getTime() + 2_000);
+    await pass.tick(new AbortController().signal);
+    expect(pass.circuitState()).toEqual([]);
+
+    const current = await db.query(
+      "SELECT status, rail_reference FROM rail_attestation WHERE route = 0",
+    );
+    expect(current.rows).toEqual([{ status: "attested", rail_reference: "iris-recovered" }]);
+    const history = await db.query(
+      `SELECT evidence_reference
+         FROM rail_attestation_history
+        ORDER BY id`,
+    );
+    expect(history.rows.map((row) => row.evidence_reference)).toEqual([
+      "iris-initial",
+      "iris-initial",
+      "iris-recovered",
+    ]);
+    const inbound = await db.query("SELECT count(*)::int AS n FROM inbound_delivery");
+    expect(inbound.rows[0]?.n).toBe(0);
+  });
+
+  it("bounds a provider read that ignores the signal and leaves the transfer for a fresh pass", async () => {
+    const nonce = 2n ** 64n + 11n;
+    const netAmount = 2n ** 80n + 2n;
+    await seedWideTransfer(nonce, netAmount);
+    const { logger } = capturingLogger();
+    const controller = new AbortController();
+    let started!: () => void;
+    const startedPromise = new Promise<void>((resolve) => {
+      started = resolve;
+    });
+    let calls = 0;
+    const tick = new RailPass({
+      route: 0,
+      client: {
+        rail: "cctp",
+        look: (): Promise<RailLookup> => {
+          calls += 1;
+          started();
+          return new Promise<RailLookup>(() => undefined);
+        },
+      },
+      db,
+      logger,
+      batchSize: 1,
+      recheckAfterMs: 60_000,
+      maxCheckFailures: 5,
+    }).tick(controller.signal);
+    await startedPromise;
+    controller.abort();
+
+    const outcome = await settleWithin(
+      tick.then(
+        () => "resolved" as const,
+        () => "rejected" as const,
+      ),
+      2_000,
+    );
+    expect(outcome).toBe("rejected");
+    expect(calls).toBe(1);
+    expect((await db.query("SELECT * FROM rail_attestation")).rows).toHaveLength(0);
+
+    const seen: bigint[] = [];
+    await new RailPass({
+      route: 0,
+      client: {
+        rail: "cctp",
+        look: (transfer: PendingTransfer): Promise<RailLookup> => {
+          seen.push(transfer.nonce);
+          return Promise.resolve({ kind: "missing" });
+        },
+      },
+      db,
+      logger,
+      batchSize: 1,
+      recheckAfterMs: 60_000,
+      maxCheckFailures: 5,
+    }).tick(new AbortController().signal);
+    expect(seen).toEqual([nonce]);
+
+    const { rows } = await db.query(
+      `SELECT a.status, a.retry_class, t.nonce, t.net_amount::text AS net_amount
+         FROM rail_attestation a
+         JOIN outbound_transfer t ON t.id = a.transfer_id
+        WHERE t.route = 0`,
+    );
+    expect(rows).toHaveLength(1);
+    expect(rows[0]?.status).toBe("pending");
+    expect(rows[0]?.retry_class).toBeNull();
+    expect(rows[0]?.nonce).toBe(nonce.toString());
+    expect(rows[0]?.net_amount).toBe(netAmount.toString());
+  });
+
+  it("stops immediate evaluation on shutdown without recording a failure", async () => {
+    const nonce = 2n ** 64n + 12n;
+    await seedRetry(nonce);
+    const { logger } = capturingLogger();
+    const shutdown = new AbortController();
+    const pending = await pendingForRail(db, {
+      route: 0,
+      limit: 1,
+      now: new Date(),
+      notCheckedSince: new Date(0),
+      maxCheckFailures: 5,
+    });
+    const transfer = pending.find((candidate) => candidate.nonce === nonce);
+    expect(transfer).toBeDefined();
+    if (transfer === undefined) return;
+
+    let started!: () => void;
+    const startedPromise = new Promise<void>((resolve) => {
+      started = resolve;
+    });
+    const evaluating = new RailPass({
+      route: 0,
+      client: {
+        rail: "cctp",
+        look: (): Promise<RailLookup> => {
+          started();
+          return new Promise<RailLookup>(() => undefined);
+        },
+      },
+      db,
+      logger,
+      batchSize: 1,
+      recheckAfterMs: 60_000,
+      maxCheckFailures: 5,
+      shutdownSignal: shutdown.signal,
+    }).evaluateTransfer(transfer.transferId);
+    await startedPromise;
+    shutdown.abort();
+
+    const outcome = await settleWithin(
+      evaluating.then(
+        () => "resolved" as const,
+        () => "rejected" as const,
+      ),
+      2_000,
+    );
+    expect(outcome).toBe("resolved");
+    expect((await db.query("SELECT * FROM rail_attestation")).rows).toHaveLength(0);
+
+    const seen: bigint[] = [];
+    await new RailPass({
+      route: 0,
+      client: {
+        rail: "cctp",
+        look: (candidate: PendingTransfer): Promise<RailLookup> => {
+          seen.push(candidate.nonce);
+          return Promise.resolve({ kind: "missing" });
+        },
+      },
+      db,
+      logger,
+      batchSize: 1,
+      recheckAfterMs: 60_000,
+      maxCheckFailures: 5,
+    }).tick(new AbortController().signal);
+    expect(seen).toEqual([nonce]);
   });
 
   it("does not settle a parked or wrong-recipient destination event", async () => {
@@ -1161,5 +1558,336 @@ suite("rail pollers against real Postgres", () => {
     });
     expect(snapshot.candidates.map((row) => row.nonce)).toEqual(["1101"]);
     expect((await db.query("SELECT * FROM rail_attestation")).rows).toHaveLength(0);
+  });
+
+  it("emulates Retry-After backoff and cooldown using RateLimitSimulator", async () => {
+    await seedRetry(1201n);
+    const { logger } = capturingLogger();
+    let now = new Date();
+    const sim = new RateLimitSimulator();
+    sim.simulateRetryAfter(30);
+
+    const options = {
+      route: 0,
+      client: sim,
+      db,
+      logger,
+      batchSize: 10,
+      recheckAfterMs: 5_000,
+      maxCheckFailures: 5,
+      now: () => now,
+    };
+
+    await new RailPass(options).tick(new AbortController().signal);
+    expect(sim.callCount).toBe(1);
+
+    const { rows } = await db.query(
+      `SELECT a.retry_class, a.next_attempt_at
+         FROM rail_attestation a
+         JOIN outbound_transfer t ON t.id = a.transfer_id
+        WHERE t.nonce = 1201 AND t.route = 0`,
+    );
+    expect(rows).toHaveLength(1);
+    expect(rows[0]?.retry_class).toBe("rate_limited");
+    expect(rows[0]?.next_attempt_at).toEqual(new Date(now.getTime() + 30_000));
+
+    // Advancing 15s - should not recheck
+    now = new Date(now.getTime() + 15_000);
+    await new RailPass(options).tick(new AbortController().signal);
+    expect(sim.callCount).toBe(1);
+
+    // Advancing past cooldown
+    now = new Date(now.getTime() + 16_000);
+    await new RailPass(options).tick(new AbortController().signal);
+    expect(sim.callCount).toBe(2);
+  });
+  it("overlaps provider workers while PostgreSQL prevents duplicate transfer claims", async () => {
+    await seedRetry(31701n);
+    await seedRetry(31702n);
+    const barrier = concurrencyBarrier(2);
+    const { logger } = capturingLogger();
+    const provider: RailClient = {
+      rail: "cctp",
+      look: async () => {
+        await barrier.wait();
+        return {
+          kind: "found",
+          report: { status: "pending", railStatus: "pending", reference: null, attestedAt: null },
+        };
+      },
+    };
+    const simulator = new RateLimitSimulator(provider);
+    const options = {
+      route: 0,
+      client: simulator,
+      db,
+      logger,
+      batchSize: 1,
+      recheckAfterMs: 5000,
+      maxCheckFailures: 5,
+    };
+    await Promise.all([
+      new RailPass(options).tick(new AbortController().signal),
+      new RailPass(options).tick(new AbortController().signal),
+    ]);
+    const rows = await db.query(
+      "SELECT t.id::text,a.status FROM outbound_transfer t JOIN rail_attestation a ON a.transfer_id=t.id WHERE t.nonce IN (31701,31702)",
+    );
+    expect(rows.rows).toHaveLength(2);
+    for (const row of rows.rows) {
+      expect(simulator.callsFor(BigInt(String(row.id)))).toBe(1);
+      expect(row.status).toBe("pending");
+    }
+    expect(simulator.callCount).toBe(2);
+  });
+
+  it("enforces provider budgets while a slow destination does not block healthy destinations", async () => {
+    await seedRetry(31721n, 0, "slow-destination");
+    await seedRetry(31722n, 0, "healthy-destination");
+    await seedRetry(31723n, 0, "other-healthy-destination");
+    const { logger } = capturingLogger();
+    let active = 0;
+    let peak = 0;
+    let releaseSlow: (() => void) | undefined;
+    let releaseHealthy: (() => void) | undefined;
+    let markSlowStarted: (() => void) | undefined;
+    let markHealthyStarted: (() => void) | undefined;
+    let markOtherStarted: (() => void) | undefined;
+    const slowGate = new Promise<void>((resolve) => {
+      releaseSlow = resolve;
+    });
+    const healthyGate = new Promise<void>((resolve) => {
+      releaseHealthy = resolve;
+    });
+    const slowStarted = new Promise<void>((resolve) => {
+      markSlowStarted = resolve;
+    });
+    const healthyStarted = new Promise<void>((resolve) => {
+      markHealthyStarted = resolve;
+    });
+    const otherStarted = new Promise<void>((resolve) => {
+      markOtherStarted = resolve;
+    });
+    const provider: RailClient = {
+      rail: "cctp",
+      look: async (transfer) => {
+        active += 1;
+        peak = Math.max(peak, active);
+        try {
+          if (transfer.destinationChain === "slow-destination") {
+            markSlowStarted?.();
+            await slowGate;
+          } else if (transfer.destinationChain === "healthy-destination") {
+            markHealthyStarted?.();
+            await healthyGate;
+          } else {
+            markOtherStarted?.();
+          }
+          return {
+            kind: "found",
+            report: {
+              status: "pending",
+              railStatus: "pending",
+              reference: null,
+              attestedAt: null,
+            },
+          };
+        } finally {
+          active -= 1;
+        }
+      },
+    };
+    const pass = new RailPass({
+      route: 0,
+      client: provider,
+      db,
+      logger,
+      batchSize: 3,
+      providerConcurrency: 2,
+      destinationRpcConcurrency: 1,
+      maxPerDestination: 1,
+      recheckAfterMs: 0,
+      maxCheckFailures: 5,
+    });
+    const tick = pass.tick(new AbortController().signal);
+
+    try {
+      expect(await settleWithin(Promise.all([slowStarted, healthyStarted]), 1000)).not.toBe(
+        "timeout",
+      );
+      const thirdClaimed = async (): Promise<boolean> => {
+        for (let attempt = 0; attempt < 50; attempt += 1) {
+          const { rows } = await db.query(
+            `SELECT 1
+               FROM rail_work_lease l
+               JOIN outbound_transfer t ON t.id = l.transfer_id
+              WHERE t.nonce = 31723 AND t.route = 0`,
+          );
+          if (rows.length === 1) return true;
+          await new Promise<void>((resolve) => setTimeout(resolve, 10));
+        }
+        return false;
+      };
+      expect(await settleWithin(thirdClaimed(), 1000)).toBe(true);
+      expect(await settleWithin(otherStarted, 100)).toBe("timeout");
+      releaseHealthy?.();
+      const healthyPersisted = async (): Promise<string | null> => {
+        for (let attempt = 0; attempt < 50; attempt += 1) {
+          const { rows } = await db.query(
+            `SELECT a.status
+               FROM rail_attestation a
+               JOIN outbound_transfer t ON t.id = a.transfer_id
+              WHERE t.nonce = 31722 AND a.route = 0`,
+          );
+          if (rows.length === 1 && rows[0]?.status === "pending") return "pending";
+          await new Promise<void>((resolve) => setTimeout(resolve, 10));
+        }
+        return null;
+      };
+      expect(await settleWithin(healthyPersisted(), 1000)).toBe("pending");
+      expect(await settleWithin(otherStarted, 1000)).not.toBe("timeout");
+      expect(peak).toBeLessThanOrEqual(2);
+    } finally {
+      releaseSlow?.();
+      releaseHealthy?.();
+      await tick;
+    }
+
+    expect(
+      (
+        await db.query(
+          "SELECT count(*)::int AS n FROM rail_attestation WHERE route = 0 AND transfer_id IN (SELECT id FROM outbound_transfer WHERE nonce IN (31721,31722,31723))",
+        )
+      ).rows[0]?.n,
+    ).toBe(3);
+  });
+
+  it("retains simulator backoff through closed pools and new provider/pass instances", async () => {
+    await seedRetry(31703n);
+    const { logger } = capturingLogger();
+    let now = new Date();
+    const initial = new RateLimitSimulator();
+    initial.simulateRetryAfter(30);
+    const options = {
+      route: 0,
+      db,
+      logger,
+      batchSize: 1,
+      recheckAfterMs: 5000,
+      maxCheckFailures: 5,
+      now: () => now,
+    };
+    await new RailPass({ ...options, client: initial }).tick(new AbortController().signal);
+    const before = await db.query("SELECT next_attempt_at,retry_attempts FROM rail_attestation");
+    expect(before.rows[0]?.next_attempt_at).toEqual(new Date(now.getTime() + 30000));
+    await db.close();
+    db = Database.open(CONNECTION ?? "", { applicationName: "hyperion-simulator-restart" });
+    const restarted = new RateLimitSimulator();
+    now = new Date(now.getTime() + 15000);
+    await new RailPass({ ...options, db, client: restarted }).tick(new AbortController().signal);
+    expect(restarted.callCount).toBe(0);
+    expect(
+      (await db.query("SELECT next_attempt_at,retry_attempts FROM rail_attestation")).rows,
+    ).toEqual(before.rows);
+    now = new Date(now.getTime() + 16000);
+    await new RailPass({ ...options, db, client: restarted }).tick(new AbortController().signal);
+    expect(restarted.callCount).toBe(1);
+  });
+
+  it("does not starve a separate provider while another rail is cooling down", async () => {
+    await seedRetry(31704n, 0);
+    await seedRetry(31705n, 1);
+    const { logger } = capturingLogger();
+    const limited = new RateLimitSimulator();
+    limited.simulateRetryAfter(30);
+    const unrelated = new RateLimitSimulator({
+      rail: "axelar-its",
+      look: (): Promise<RailLookup> => Promise.resolve({ kind: "missing" }),
+    });
+    const options = { db, logger, batchSize: 1, recheckAfterMs: 5000, maxCheckFailures: 5 };
+    const pass = new RailPass({ ...options, route: 0, client: limited });
+    await Promise.all([
+      pass.tick(new AbortController().signal),
+      new RailPass({ ...options, route: 1, client: unrelated }).tick(new AbortController().signal),
+    ]);
+    await pass.tick(new AbortController().signal);
+    expect(limited.callCount).toBe(1);
+    expect(unrelated.callCount).toBe(1);
+    expect(
+      (await db.query("SELECT route,retry_class,status FROM rail_attestation ORDER BY route")).rows,
+    ).toMatchObject([
+      { route: 0, retry_class: "rate_limited", status: "pending" },
+      { route: 1, status: "pending" },
+    ]);
+  });
+
+  it("cannot create delivered rows or alter source amounts from malformed, timeout or claimed execution responses", async () => {
+    await seedRetry(31706n);
+    await seedRetry(31707n);
+    await seedRetry(31708n);
+    const source = await db.query(
+      "SELECT id::text,nonce::text,gross_amount::text,fee::text,net_amount::text,origin_tx FROM outbound_transfer WHERE route=0 AND nonce IN (31706,31707,31708) ORDER BY id",
+    );
+    const provider: RailClient = {
+      rail: "cctp",
+      look: () =>
+        Promise.resolve({
+          kind: "found",
+          report: {
+            status: "delivered",
+            railStatus: "complete",
+            reference: "claimed",
+            attestedAt: new Date(),
+            forwardTxHash: "0x1234",
+            execution: { txHash: "0x5678", commandId: "0xabcd" },
+            messageBytes: "fake-proof",
+          },
+        }),
+    };
+    const simulator = new RateLimitSimulator(provider);
+    const first = source.rows[0],
+      second = source.rows[1];
+    if (first === undefined || second === undefined)
+      throw new Error("missing simulator source fixtures");
+    simulator.simulateMalformed(BigInt(String(first.id)));
+    simulator.simulateTimeout("timeout", BigInt(String(second.id)));
+    const { logger } = capturingLogger();
+    await new RailPass({
+      route: 0,
+      client: simulator,
+      db,
+      logger,
+      batchSize: 3,
+      recheckAfterMs: 5000,
+      maxCheckFailures: 5,
+    }).tick(new AbortController().signal);
+    // The pass caps work for one destination at ceil(batchSize / 2), so the
+    // third same-destination transfer remains queued for a later pass.
+    expect(simulator.callCount).toBe(2);
+    expect(
+      (await db.query("SELECT count(*)::int AS count FROM inbound_delivery WHERE route=0")).rows[0]
+        ?.count,
+    ).toBe(0);
+    expect(
+      (
+        await db.query(
+          "SELECT count(*)::int AS count FROM rail_attestation WHERE route=0 AND status='delivered'",
+        )
+      ).rows[0]?.count,
+    ).toBe(0);
+    expect(
+      (
+        await db.query(
+          "SELECT count(*)::int AS count FROM rail_attestation WHERE route=0 AND retry_class='transient'",
+        )
+      ).rows[0]?.count,
+    ).toBe(2);
+    expect(
+      (
+        await db.query(
+          "SELECT id::text,nonce::text,gross_amount::text,fee::text,net_amount::text,origin_tx FROM outbound_transfer WHERE route=0 AND nonce IN (31706,31707,31708) ORDER BY id",
+        )
+      ).rows,
+    ).toEqual(source.rows);
   });
 });

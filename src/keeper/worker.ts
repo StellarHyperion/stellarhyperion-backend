@@ -1,3 +1,4 @@
+import type { WorkerPolicyStore } from "../runtime/worker-policy.js";
 /**
  * Worker implementation for the keeper, integrating with the runner lifecycle.
  *
@@ -5,23 +6,29 @@
  * to chain watchers and rail pollers.
  */
 import type { Logger } from "pino";
+import { randomUUID } from "node:crypto";
 
 import type { AppConfig } from "../config/config.js";
 import type { Transactional } from "../db/pool.js";
 import type { ReadinessReport, ReadinessSource } from "../runtime/readiness.js";
 import { startKeeperQueue, type KeeperHandle } from "./queue.js";
+import { activateKeeperSigner } from "./signers.js";
 
 export class KeeperWorker implements ReadinessSource {
   readonly name = "keeper";
   private handle: KeeperHandle | null = null;
   private starting = false;
   private failedError: string | null = null;
+  private readonly signerLeaseOwnerId: string;
 
   constructor(
     private readonly config: AppConfig,
     private readonly db: Transactional,
     private readonly logger: Logger,
-  ) {}
+    private readonly workerPolicy?: WorkerPolicyStore,
+  ) {
+    this.signerLeaseOwnerId = `${this.config.indexerLeaseOwnerId}:${randomUUID()}`;
+  }
 
   readiness(): ReadinessReport {
     if (!this.config.keeper.enabled) {
@@ -35,7 +42,7 @@ export class KeeperWorker implements ReadinessSource {
       return {
         name: this.name,
         state: "degraded",
-        detail: `redis connection failure: ${this.failedError}`,
+        detail: `keeper startup blocked: ${this.failedError}`,
       };
     }
     if (this.handle === null) {
@@ -56,19 +63,38 @@ export class KeeperWorker implements ReadinessSource {
     if (!this.config.keeper.enabled || this.handle !== null || this.starting) return;
     this.starting = true;
 
-    startKeeperQueue(
-      { db: this.db, config: this.config, logger: this.logger },
-      this.config.redisUrl,
-    )
+    Promise.resolve()
+      .then(async () => {
+        if (this.config.keeper.stellarSecrets.length > 0) {
+          const signer = await activateKeeperSigner(this.db, this.config);
+          this.logger.info(
+            { signer: signer.publicKey, balance: signer.balance },
+            "funded keeper signer ownership ready",
+          );
+        }
+        return startKeeperQueue(
+          {
+            db: this.db,
+            config: this.config,
+            logger: this.logger,
+            signerLeaseOwnerId: this.signerLeaseOwnerId,
+            ...(this.workerPolicy === undefined ? {} : { workerPolicy: this.workerPolicy }),
+          },
+          this.config.redisUrl,
+        );
+      })
       .then((handle) => {
         this.handle = handle;
         this.starting = false;
         this.logger.info("keeper BullMQ worker and queue ready");
       })
-      .catch((err: unknown) => {
+      .catch(() => {
         this.starting = false;
-        this.failedError = err instanceof Error ? err.message : String(err);
-        this.logger.error({ err }, "failed to start keeper queue");
+        this.failedError =
+          "signer ownership, balance, network or queue readiness could not be verified";
+        this.logger.error(
+          "failed to start keeper queue; details omitted to protect configured credentials",
+        );
       });
   }
 

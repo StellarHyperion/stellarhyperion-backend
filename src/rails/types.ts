@@ -1,3 +1,4 @@
+import type { AllbridgeSignedIntent, AllbridgeDestinationPayment } from "./allbridge/intent.js";
 /**
  * The part of a transfer's life neither chain can tell you about, and one vocabulary for it.
  *
@@ -44,8 +45,15 @@ export const CCTP_VERIFICATION_FAILURES = [
   "receipt_reverted",
   "confirmations_pending",
   "non_canonical_receipt",
+  "message_already_delivered",
+  "inbound_contract_capability_missing",
+  "parked_claim",
+  "parked_claim_mismatch",
 ] as const;
 export type CctpVerificationFailure = (typeof CCTP_VERIFICATION_FAILURES)[number];
+
+export type CctpDestinationDisposition =
+  "successful_recipient_payment" | "parked_claim" | "unverified";
 
 /** CCTP reconciliation in integer USDC base units: source burns have 7 decimals, destination 6. */
 export interface CctpFeeReconciliation {
@@ -55,6 +63,19 @@ export interface CctpFeeReconciliation {
   readonly actualPayoutDestinationUnits: bigint;
 }
 
+/** Sanitized reference to one observed CCTP message/attestation version. */
+export interface CctpMessageVersionReference {
+  readonly messageNonce: string;
+  readonly messageDigest: string;
+  readonly forwardTxHash: `0x${string}` | null;
+  readonly providerStatus: AttestationStatus;
+  readonly attestationDigest: string | null;
+  readonly attestationType: "fast" | "standard" | null;
+  readonly attestationTimestamp: Date | null;
+  readonly expirationBlock: string | null;
+  readonly observedAt: Date;
+}
+
 /** Terminal states. Nothing polls a transfer again once it reaches one. */
 export const TERMINAL: readonly AttestationStatus[] = ["delivered", "failed", "expired"];
 
@@ -62,9 +83,14 @@ export function isTerminal(status: AttestationStatus): boolean {
   return TERMINAL.includes(status);
 }
 
-export interface RailReport {
+export interface RailCandidate {
   readonly forwardTxHash?: `0x${string}`;
   readonly execution?: { readonly txHash: `0x${string}`; readonly commandId: `0x${string}` };
+  readonly quarantine?: {
+    readonly schema: string;
+    readonly providerReference: string | null;
+    readonly payload: unknown;
+  };
   readonly status: AttestationStatus;
   /**
    * The rail's own word for it, verbatim.
@@ -78,12 +104,38 @@ export interface RailReport {
   /** The identifier to quote at the rail's support. Circle's event nonce, Axelar's message id. */
   readonly reference: string | null;
   readonly attestedAt: Date | null;
+  /**
+   * A provider-side failure is evidence about the rail, not evidence that the destination
+   * receipt or payout is absent. Keeping the two separate prevents a provider error from being
+   * presented as a failed payment.
+   */
+  readonly providerFailure?: {
+    readonly kind: "recoverable" | "fatal";
+    readonly signals: readonly string[];
+  };
   readonly message?: string | null;
   readonly messageBytes?: string | null;
+  /**
+   * The full 32-byte CCTP nonce and keccak256 digest of `messageBytes`, bound when the provider
+   * record was read. A candidate identity only: delivery is still proven from the destination
+   * receipt, which must execute exactly this message.
+   */
+  readonly messageNonce?: string | null;
+  readonly messageDigest?: string | null;
+  /** Private, credential-free audit reference for this CCTP message/attestation version. */
+  readonly cctpMessageVersion?: CctpMessageVersionReference;
   readonly attestation?: string | null;
   readonly attestationSignature?: string | null;
   readonly attestationTimestamp?: Date | null;
   readonly fastTransfer?: boolean;
+  /** Untrusted provider candidates; canonical chain verification is required independently. */
+  readonly allbridgeIntent?: AllbridgeSignedIntent | null;
+  readonly allbridgeDestinationPayment?: AllbridgeDestinationPayment | null;
+}
+
+export interface RailReport extends RailCandidate {
+  /** All provider candidates returned for one source transaction, when there is more than one. */
+  readonly candidates?: readonly RailCandidate[];
 }
 
 export type RailLookup =
@@ -168,8 +220,14 @@ export interface RailRequeueResult {
 /** What a rail client has to offer the pass that polls it. */
 export interface RailClient {
   readonly rail: string;
+  /** Stable, already-redacted provider identity used to isolate circuit breakers. */
+  readonly providerId?: string | undefined;
   /** Throws `RailError`; returns `missing` rather than throwing for a transfer not yet indexed. */
   look(transfer: PendingTransfer, signal?: AbortSignal): Promise<RailLookup>;
+}
+
+export interface RailCancellationOptions {
+  readonly shutdownSignal?: AbortSignal;
 }
 
 export type MissingProofStage =
