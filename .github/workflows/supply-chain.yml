@@ -2,6 +2,10 @@ name: contribution security
 
 on:
   workflow_call:
+    inputs:
+      development:
+        type: boolean
+        default: false
   workflow_dispatch:
 
 permissions:
@@ -17,7 +21,7 @@ jobs:
     timeout-minutes: 15
     steps:
       - name: Restrict build network access
-        uses: step-security/harden-runner@1d88384fd173af6ecb012dfd0264a306b711241a # verified upstream v2 snapshot
+        uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # verified upstream v2 snapshot
         with:
           egress-policy: block
           disable-sudo-and-containers: true
@@ -37,19 +41,45 @@ jobs:
           persist-credentials: false
           fetch-depth: 0
 
+      - name: Determine whether contribution controls changed
+        id: policy-scope
+        if: inputs.development
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha || github.event.before }}
+          HEAD_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          if [[ "$BASE_SHA" =~ ^[0-9a-f]{40}$ && "$HEAD_SHA" =~ ^[0-9a-f]{40}$ ]] &&
+             git merge-base --is-ancestor "$BASE_SHA" "$HEAD_SHA" &&
+             git diff --quiet "$BASE_SHA" "$HEAD_SHA" -- .github; then
+            echo "unchanged=true" >> "$GITHUB_OUTPUT"
+          fi
+
       - name: Test pull request assignment policy
+        if: steps.policy-scope.outputs.unchanged != 'true'
         run: python3 -B .github/scripts/test_enforce_pr_assignments.py
 
       - name: Test automatic PR CI authorization
+        if: steps.policy-scope.outputs.unchanged != 'true'
         run: python3 -B .github/scripts/test_approve_pr_ci.py
 
+      - name: Test trusted changed-file PR safety
+        if: steps.policy-scope.outputs.unchanged != 'true'
+        run: python3 -B .github/scripts/test_pr_safety.py
+
+      - name: Test automatic merge policy and contributor feedback
+        if: steps.policy-scope.outputs.unchanged != 'true'
+        run: python3 -B .github/scripts/test_auto_merge_prs.py
+
       - name: Test privileged workflow isolation and source security gating
+        if: steps.policy-scope.outputs.unchanged != 'true'
         run: |
           python3 -B .github/scripts/test_scan_workflow_security.py
           python3 -B .github/scripts/test_check_source_security.py
           python3 -B .github/scripts/test_check_pr_description.py
 
       - name: Test dependency advisory verification
+        if: steps.policy-scope.outputs.unchanged != 'true'
         run: python3 -B .github/scripts/test_audit_npm_dependencies.py
 
       - name: Install checksum-verified security tools
@@ -70,6 +100,10 @@ jobs:
       - name: Analyze every workflow for unsafe trust boundaries
         run: python3 -B .github/scripts/scan_workflow_security.py
 
+      - name: Verify exact public-token secret scanner boundaries
+        if: steps.policy-scope.outputs.unchanged != 'true'
+        run: python3 -B .github/scripts/test_write_gitleaks_config.py
+
       - name: Scan contributed Git history for secrets
         env:
           BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha || github.event.before }}
@@ -88,13 +122,13 @@ jobs:
             echo "::error::Repository .gitleaksignore files cannot suppress the contribution scan."
             exit 1
           fi
-          printf '[extend]\nuseDefault = true\n' > "$RUNNER_TEMP/gitleaks.toml"
+          python3 -B .github/scripts/write_gitleaks_config.py "$RUNNER_TEMP/gitleaks.toml"
           gitleaks git --redact --no-banner --ignore-gitleaks-allow \
             --config "$RUNNER_TEMP/gitleaks.toml" \
             --gitleaks-ignore-path "$RUNNER_TEMP/security-tools" --log-opts="$range" .
 
       - name: Set up Node.js 22
-        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 22.22.1
 

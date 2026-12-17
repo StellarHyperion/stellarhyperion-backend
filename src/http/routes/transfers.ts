@@ -1,4 +1,16 @@
-import { CHAINS, assetOn, isChainKey, isEvmChain, toEvmAddress } from "@hyperion/protocol";
+import { StrKey } from "@stellar/stellar-sdk";
+import {
+  CHAINS,
+  type EvmTokenDeployment,
+  type StellarTokenDeployment,
+  isRouteKind,
+  adapterFor,
+  RAIL_CONTRACTS,
+  assetOn,
+  isChainKey,
+  isEvmChain,
+  toEvmAddress,
+} from "@hyperion/protocol";
 import type { AppConfig } from "../../config/config.js";
 /**
  * Transfer status and lookup REST API endpoints.
@@ -10,24 +22,37 @@ import type { AppConfig } from "../../config/config.js";
  */
 import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
 
-import type { Database } from "../../db/pool.js";
+import type { Database, Queryable } from "../../db/pool.js";
 import {
-  bigintOrNull,
-  integer,
-  integerOrNull,
-  text,
-  textOrNull,
-  timestampOrNull,
-} from "../../db/rows.js";
+  onServerShutdown,
+  PUBLIC_READ_BUDGET_MS,
+  requestQuery,
+  requestShutdownSignal,
+  RequestShutdownError,
+} from "../request-budget.js";
+import {
+  encodeStreamCursor,
+  decodeStreamCursor,
+  readStreamTransitions,
+  latestStreamTransition,
+  StreamCursorError,
+} from "../stream-cursor.js";
+import { integer, integerOrNull, text, textOrNull, timestampOrNull } from "../../db/rows.js";
 import {
   LIST_CACHE_CONTROL,
   computeCanonicalETag,
   sendConditionalDetailResponse,
 } from "../etag.js";
-import type { ServerDeps } from "../server.js";
+import {
+  DEFAULT_RATE_LIMIT_WINDOW_MS,
+  DEFAULT_STREAM_RATE_LIMIT_MAX,
+  type ServerDeps,
+} from "../server.js";
 import { transferStreamIntervals } from "../stream-intervals.js";
 import { sanitizeRailDiagnostic } from "../../rails/diagnostics.js";
 import { CCTP_VERIFICATION_FAILURES, type CctpVerificationFailure } from "../../rails/types.js";
+import { negotiateSchemaVersion, withSchemaMetadata } from "../schema-version.js";
+import { CursorError, decodeCursor, encodeCursor, type CursorScope } from "../cursor.js";
 
 export type TransferLifecycleStage =
   | "initiated"
@@ -38,6 +63,22 @@ export type TransferLifecycleStage =
   | "parked"
   | "settled"
   | "failed";
+
+export interface SourceProvenance {
+  readonly status: "confirmed";
+  readonly chain: string;
+  readonly txHash: string;
+  readonly block: string;
+  readonly logIndex: number | null;
+}
+
+export interface DestinationProvenance {
+  readonly status: "confirmed" | "unverified";
+  readonly chain: string;
+  readonly txHash: string | null;
+  readonly block: string | null;
+  readonly logIndex: number | null;
+}
 
 export interface FormattedTransfer {
   readonly id: string;
@@ -57,6 +98,7 @@ export interface FormattedTransfer {
     readonly block: string;
     readonly txHash: string;
     readonly observedAt: string;
+    readonly provenance: SourceProvenance;
   };
   readonly destination: {
     readonly token: string | null;
@@ -96,8 +138,10 @@ export interface FormattedTransfer {
     readonly block: string | null;
     readonly txHash: string | null;
     readonly deliveredAt: string | null;
+    readonly provenance: DestinationProvenance;
   };
   readonly rail: {
+    readonly provenance: { readonly status: "candidate"; readonly reference: string | null };
     readonly status: string | null;
     readonly railStatus: string | null;
     readonly verificationFailure: CctpVerificationFailure | null;
@@ -157,6 +201,48 @@ function deriveStage(
     return "attesting";
   }
   return "initiated";
+}
+
+/** Publish only a complete, self-consistent canonical delivery accounting record. */
+function formatCctpFeeReconciliation(
+  row: Record<string, unknown>,
+  receivedAmount: string | null,
+): FormattedTransfer["destination"]["cctpFeeReconciliation"] {
+  if (row.inbound_delivered !== true || integer(row, "route") !== 0) return null;
+  const names = [
+    "cctp_burned_amount_source_units",
+    "cctp_forwarding_budget_destination_units",
+    "cctp_executed_deduction_destination_units",
+    "cctp_actual_payout_destination_units",
+  ] as const;
+  const values = names.map((name) => textOrNull(row, name));
+  if (receivedAmount === null || !/^[0-9]{1,78}$/.test(receivedAmount)) return null;
+  if (values.some((value) => value === null || !/^[0-9]{1,78}$/.test(value))) return null;
+  const [burned, budget, deduction, payout] = values.map((value) => BigInt(value ?? "0"));
+  if (
+    burned === undefined ||
+    budget === undefined ||
+    deduction === undefined ||
+    payout === undefined
+  )
+    return null;
+  if (
+    burned <= 0n ||
+    burned % 10n !== 0n ||
+    budget >= burned / 10n ||
+    deduction > budget ||
+    payout <= 0n ||
+    payout !== BigInt(receivedAmount) ||
+    burned / 10n !== deduction + payout
+  )
+    return null;
+  return {
+    burnedAmount: { amount: burned.toString(), unit: "USDC", decimals: 7 },
+    forwardingBudget: { amount: budget.toString(), unit: "USDC", decimals: 6 },
+    executedDeduction: { amount: deduction.toString(), unit: "USDC", decimals: 6 },
+    actualPayout: { amount: payout.toString(), unit: "USDC", decimals: 6 },
+    plannedMinimum: { amount: (burned / 10n - budget).toString(), unit: "USDC", decimals: 6 },
+  };
 }
 
 function formatRow(row: Record<string, unknown>, config: AppConfig): FormattedTransfer {
@@ -222,6 +308,13 @@ function formatRow(row: Record<string, unknown>, config: AppConfig): FormattedTr
       block: text(row, "origin_block"),
       txHash: text(row, "origin_tx"),
       observedAt: new Date(row.observed_at as string | number | Date).toISOString(),
+      provenance: {
+        status: "confirmed",
+        chain,
+        txHash: text(row, "origin_tx"),
+        block: text(row, "origin_block"),
+        logIndex: integerOrNull(row, "origin_log_index"),
+      },
     },
     destination: {
       token: receivedToken,
@@ -237,11 +330,22 @@ function formatRow(row: Record<string, unknown>, config: AppConfig): FormattedTr
       deliveredAt: row.delivered_at
         ? new Date(row.delivered_at as string | number | Date).toISOString()
         : null,
+      provenance: {
+        status: delivered ? "confirmed" : "unverified",
+        chain: destinationChain,
+        txHash: textOrNull(row, "destination_tx"),
+        block: textOrNull(row, "destination_block"),
+        logIndex: integerOrNull(row, "destination_log_index"),
+      },
     },
     rail:
       railStatus === null
         ? null
         : {
+            provenance: {
+              status: "candidate",
+              reference: sanitizeRailDiagnostic(textOrNull(row, "rail_reference")),
+            },
             status: railStatus,
             railStatus: sanitizeRailDiagnostic(textOrNull(row, "rail_status")),
             verificationFailure: cctpFailureValue(textOrNull(row, "verification_failure")),
@@ -260,46 +364,94 @@ function formatRow(row: Record<string, unknown>, config: AppConfig): FormattedTr
   };
 }
 
-function formatCctpFeeReconciliation(row: Record<string, unknown>, receivedAmount: string | null) {
-  const burned = bigintOrNull(row, "cctp_burned_amount_source_units");
-  const budget = bigintOrNull(row, "cctp_forwarding_budget_destination_units");
-  const deduction = bigintOrNull(row, "cctp_executed_deduction_destination_units");
-  const payout = bigintOrNull(row, "cctp_actual_payout_destination_units");
-  const values = [burned, budget, deduction, payout];
-  if (values.every((value) => value === null)) return null;
-  if (values.some((value) => value === null))
-    throw new Error("CCTP fee reconciliation is incomplete.");
-  if (
-    burned === null ||
-    budget === null ||
-    deduction === null ||
-    payout === null ||
-    burned <= 0n ||
-    burned % 10n !== 0n ||
-    budget < 0n ||
-    deduction < 0n ||
-    deduction > budget ||
-    payout <= 0n ||
-    burned / 10n !== deduction + payout ||
-    receivedAmount !== payout.toString()
-  ) {
-    throw new Error("CCTP fee reconciliation does not match the delivered native-USDC amount.");
+const ROUTE_NAMES = ["cctp", "axelar-its", "axelar-gmp", "allbridge"] as const;
+
+function invalidFilter(message: string): Error {
+  const error = new Error(message);
+  (error as Error & { statusCode?: number }).statusCode = 400;
+  return error;
+}
+
+function validateIdentifierFilter(name: string, value: string, chain?: string): void {
+  const evm = /^0x[0-9a-fA-F]{40}$/.test(value) || /^0x0{24}[0-9a-fA-F]{40}$/.test(value);
+  const stellar = StrKey.isValidEd25519PublicKey(value) || StrKey.isValidContract(value);
+  const family = chain !== undefined && isChainKey(chain) ? CHAINS[chain].family : undefined;
+  if (!(family === "stellar" ? stellar : family === "evm" ? evm : evm || stellar)) {
+    throw invalidFilter(`${name} must be a canonical identity for the selected chain`);
   }
-  return {
-    burnedAmount: { amount: burned.toString(), unit: "USDC" as const, decimals: 7 as const },
-    forwardingBudget: { amount: budget.toString(), unit: "USDC" as const, decimals: 6 as const },
-    executedDeduction: {
-      amount: deduction.toString(),
-      unit: "USDC" as const,
-      decimals: 6 as const,
-    },
-    actualPayout: { amount: payout.toString(), unit: "USDC" as const, decimals: 6 as const },
-    plannedMinimum: {
-      amount: (burned / 10n).toString(),
-      unit: "USDC" as const,
-      decimals: 6 as const,
-    },
-  };
+}
+
+export function validateTransferFilters(
+  config: AppConfig,
+  filters: Readonly<{
+    originChain?: string | undefined;
+    destinationChain?: string | undefined;
+    route?: string | undefined;
+    sender?: string | undefined;
+    recipient?: string | undefined;
+    search?: string | undefined;
+  }>,
+): void {
+  const { originChain, destinationChain, route, sender, recipient, search } = filters;
+  const deployments = config.deployments.networks;
+  for (const [name, chain] of [
+    ["originChain", originChain],
+    ["destinationChain", destinationChain],
+  ] as const) {
+    if (
+      chain !== undefined &&
+      (!isChainKey(chain) ||
+        CHAINS[chain].network !== config.network ||
+        (name === "originChain" && deployments[chain] === undefined))
+    ) {
+      throw invalidFilter(`${name} must name a supported chain on the configured network`);
+    }
+  }
+  if (originChain !== undefined && originChain === destinationChain)
+    throw invalidFilter("originChain and destinationChain must differ");
+  if (route !== undefined) {
+    if (!/^[0-3]$/.test(route)) throw invalidFilter("route must be an integer from 0 to 3");
+    const numericRoute = Number(route);
+    if (!isRouteKind(numericRoute)) throw invalidFilter("unsupported route");
+    const routeName = ROUTE_NAMES[numericRoute];
+    const sources =
+      originChain !== undefined && isChainKey(originChain)
+        ? [deployments[originChain]]
+        : Object.values(deployments);
+    const sourceSupported = sources.some(
+      (deployment) =>
+        deployment !== undefined &&
+        adapterFor(config.deployments, deployment.chain, numericRoute) !== null &&
+        Object.values<EvmTokenDeployment | StellarTokenDeployment>(deployment.tokens).some(
+          (token) => token.routes.includes(numericRoute),
+        ),
+    );
+    if (!sourceSupported)
+      throw invalidFilter("route has no configured source deployment and asset");
+    if (destinationChain !== undefined && isChainKey(destinationChain)) {
+      const deployment = deployments[destinationChain];
+      const registry = RAIL_CONTRACTS[destinationChain];
+      const supported =
+        deployment !== undefined &&
+        Object.values<EvmTokenDeployment | StellarTokenDeployment>(deployment.tokens).some(
+          (token) => token.routes.includes(numericRoute),
+        );
+      if (
+        !supported &&
+        !(routeName === "cctp"
+          ? registry?.cctp
+          : routeName === "axelar-its"
+            ? registry?.axelar
+            : false)
+      ) {
+        throw invalidFilter("route has no supported destination representation");
+      }
+    }
+  }
+  if (sender !== undefined) validateIdentifierFilter("sender", sender, originChain);
+  if (recipient !== undefined) validateIdentifierFilter("recipient", recipient, destinationChain);
+  if (search !== undefined && (search.length > 128 || /[\u0000-\u001f\u007f]/.test(search)))
+    throw invalidFilter("search must be at most 128 printable characters");
 }
 
 const TRANSFER_QUERY = `
@@ -367,6 +519,70 @@ const TRANSFER_QUERY = `
       )))
 `;
 
+const MAX_BULK_TRANSFER_IDENTITIES = 50;
+const MAX_UINT64 = 18446744073709551615n;
+
+interface TransferIdentity {
+  readonly position: number;
+  readonly originChain: string;
+  readonly originRouter: string;
+  readonly nonce: string;
+  readonly family: "stellar" | "evm";
+}
+
+function parseTransferIdentities(body: unknown, network: AppConfig["network"]): TransferIdentity[] {
+  if (typeof body !== "object" || body === null || Array.isArray(body))
+    throw invalidFilter("body must be an object containing an identities array");
+  const identitiesValue = (body as Record<string, unknown>).identities;
+  if (!Array.isArray(identitiesValue) || identitiesValue.length > MAX_BULK_TRANSFER_IDENTITIES) {
+    throw invalidFilter(
+      `identities must contain between 0 and ${MAX_BULK_TRANSFER_IDENTITIES} items`,
+    );
+  }
+
+  return identitiesValue.map((value: unknown, position: number) => {
+    if (typeof value !== "object" || value === null || Array.isArray(value))
+      throw invalidFilter(`identities[${String(position)}] must be an object`);
+    const identity = value as Record<string, unknown>;
+    const { originChain, originRouter, nonce } = identity;
+    if (
+      typeof originChain !== "string" ||
+      !isChainKey(originChain) ||
+      CHAINS[originChain].network !== network
+    ) {
+      throw invalidFilter(
+        `identities[${String(position)}].originChain is not supported on this network`,
+      );
+    }
+
+    const family = CHAINS[originChain].family;
+    const routerValid =
+      typeof originRouter === "string" &&
+      (family === "evm"
+        ? /^0x[0-9a-fA-F]{40}$/.test(originRouter)
+        : StrKey.isValidContract(originRouter));
+    if (!routerValid)
+      throw invalidFilter(`identities[${String(position)}].originRouter is not canonical`);
+
+    if (
+      typeof nonce !== "string" ||
+      !/^(0|[1-9][0-9]{0,19})$/.test(nonce) ||
+      BigInt(nonce) > MAX_UINT64
+    ) {
+      throw invalidFilter(
+        `identities[${String(position)}].nonce must be a canonical uint64 string`,
+      );
+    }
+    return {
+      position,
+      originChain,
+      originRouter,
+      nonce,
+      family,
+    };
+  });
+}
+
 function cctpFailureValue(value: string | null): CctpVerificationFailure | null {
   return CCTP_VERIFICATION_FAILURES.find((failure) => failure === value) ?? null;
 }
@@ -400,14 +616,108 @@ function buildTransferRevision(row: Record<string, unknown>, config: AppConfig) 
 export function registerTransferRoutes(app: FastifyInstance, deps: ServerDeps): void {
   const db: Database = deps.db;
 
-  const queryTransferRevisionById = async (id: string) => {
-    const { rows } = await db.query(`${TRANSFER_QUERY} WHERE t.id = $1 LIMIT 1`, [id]);
+  app.post(
+    "/v1/transfers/bulk",
+    async (request: FastifyRequest<{ Body: unknown }>, reply: FastifyReply) => {
+      const version = negotiateSchemaVersion(request, reply);
+      if (version === null) return;
+
+      const identities = parseTransferIdentities(request.body, deps.config.network);
+      if (identities.length === 0) {
+        return reply.send(withSchemaMetadata({ results: [], count: 0 }, version));
+      }
+
+      const identityKey = (
+        identity: Pick<TransferIdentity, "originChain" | "originRouter" | "nonce">,
+      ): string => JSON.stringify([identity.originChain, identity.originRouter, identity.nonce]);
+      const lookupIdentities = [
+        ...new Map(identities.map((identity) => [identityKey(identity), identity])).values(),
+      ];
+      const { rows } = await requestQuery(
+        request,
+        db,
+        `WITH requested AS (
+           SELECT * FROM jsonb_to_recordset($1::jsonb)
+             AS x(position integer, "originChain" text, "originRouter" text, nonce numeric, family text)
+         )
+         ${TRANSFER_QUERY.replace(
+           "SELECT t.id,",
+           `SELECT i.position AS request_position,
+                     i."originChain" AS requested_origin_chain,
+                     i."originRouter" AS requested_origin_router,
+                     i.nonce::text AS requested_nonce,
+                     EXISTS (
+                       SELECT 1 FROM indexer_cursor cursor
+                        WHERE cursor.chain_key = i."originChain" AND cursor.family = i.family
+                          AND cursor.contract = i."originRouter"
+                     ) AS indexed_source,
+                     t.id,`,
+         ).replace(
+           "FROM outbound_transfer t",
+           `FROM requested i
+             LEFT JOIN outbound_transfer t
+               ON t.origin_chain = i."originChain"
+              AND t.origin_router = i."originRouter"
+              AND t.nonce = i.nonce`,
+         )}
+         ORDER BY i.position`,
+        [JSON.stringify(lookupIdentities)],
+      );
+
+      const resultsByIdentity = new Map<
+        string,
+        {
+          identity: { originChain: string; originRouter: string; nonce: string };
+          status: "found" | "missing" | "unavailable";
+          transfer: FormattedTransfer | null;
+        }
+      >();
+      for (const row of rows) {
+        const identity = {
+          originChain: text(row, "requested_origin_chain"),
+          originRouter: text(row, "requested_origin_router"),
+          nonce: text(row, "requested_nonce"),
+        };
+        if (row.id === null || row.id === undefined) {
+          resultsByIdentity.set(identityKey(identity), {
+            identity,
+            status: row.indexed_source === true ? "missing" : "unavailable",
+            transfer: null,
+          });
+        } else {
+          resultsByIdentity.set(identityKey(identity), {
+            identity,
+            status: "found",
+            transfer: formatRow(row, deps.config),
+          });
+        }
+      }
+
+      const results = identities.map((identity) => {
+        const result = resultsByIdentity.get(identityKey(identity));
+        if (result === undefined) {
+          throw new Error("Bulk transfer lookup omitted a requested identity");
+        }
+        return result;
+      });
+
+      return reply.send(withSchemaMetadata({ results, count: results.length }, version));
+    },
+  );
+
+  const queryTransferRevisionById = async (request: FastifyRequest, id: string) => {
+    const { rows } = await requestQuery(request, db, `${TRANSFER_QUERY} WHERE t.id = $1 LIMIT 1`, [
+      id,
+    ]);
     const row = rows[0];
     return row !== undefined ? buildTransferRevision(row, deps.config) : null;
   };
 
-  const queryTransferById = async (id: string): Promise<FormattedTransfer | null> => {
-    const revision = await queryTransferRevisionById(id);
+  const queryTransferById = async (
+    request: FastifyRequest,
+    id: string,
+  ): Promise<FormattedTransfer | null> => {
+    const revision = await queryTransferRevisionById(request, id);
     return revision?.transfer ?? null;
   };
 
@@ -418,8 +728,13 @@ export function registerTransferRoutes(app: FastifyInstance, deps: ServerDeps): 
       request: FastifyRequest<{ Params: { originChain: string; nonce: string } }>,
       reply: FastifyReply,
     ) => {
+      const version = negotiateSchemaVersion(request, reply);
+      if (version === null) return;
+
       const { originChain, nonce } = request.params;
-      const { rows } = await db.query(
+      const { rows } = await requestQuery(
+        request,
+        db,
         `${TRANSFER_QUERY} WHERE t.origin_chain = $1 AND t.nonce = $2 ORDER BY t.id LIMIT 2`,
         [originChain, nonce],
       );
@@ -440,7 +755,14 @@ export function registerTransferRoutes(app: FastifyInstance, deps: ServerDeps): 
       }
 
       const revision = buildTransferRevision(row, deps.config);
-      return sendConditionalDetailResponse(request, reply, revision.transfer, revision.etag);
+      return sendConditionalDetailResponse(
+        request,
+        reply,
+        withSchemaMetadata(revision.transfer, version),
+        version === "1.0"
+          ? revision.etag
+          : computeCanonicalETag("transfer-v1.1", { base: revision.etag }),
+      );
     },
   );
 
@@ -448,12 +770,23 @@ export function registerTransferRoutes(app: FastifyInstance, deps: ServerDeps): 
   app.get(
     "/v1/transfers/by-tx/:txHash",
     async (request: FastifyRequest<{ Params: { txHash: string } }>, reply: FastifyReply) => {
+      const version = negotiateSchemaVersion(request, reply);
+      if (version === null) return;
+
       const { txHash } = request.params;
-      const { rows } = await db.query(
-        `${TRANSFER_QUERY} WHERE t.origin_tx = $1 OR d.destination_tx = $1 LIMIT 1`,
+      const { rows } = await requestQuery(
+        request,
+        db,
+        `${TRANSFER_QUERY} WHERE t.origin_tx = $1 OR d.destination_tx = $1 LIMIT 2`,
         [txHash],
       );
 
+      if (rows.length > 1) {
+        return reply.code(409).send({
+          error: "ambiguous_transfer",
+          message: "Multiple indexed records match this transaction. Look up the transfer by id.",
+        });
+      }
       const row = rows[0];
       if (row === undefined) {
         return reply.code(404).send({
@@ -463,7 +796,14 @@ export function registerTransferRoutes(app: FastifyInstance, deps: ServerDeps): 
       }
 
       const revision = buildTransferRevision(row, deps.config);
-      return sendConditionalDetailResponse(request, reply, revision.transfer, revision.etag);
+      return sendConditionalDetailResponse(
+        request,
+        reply,
+        withSchemaMetadata(revision.transfer, version),
+        version === "1.0"
+          ? revision.etag
+          : computeCanonicalETag("transfer-v1.1", { base: revision.etag }),
+      );
     },
   );
 
@@ -475,121 +815,238 @@ export function registerTransferRoutes(app: FastifyInstance, deps: ServerDeps): 
     }>,
     reply: FastifyReply,
   ) => {
+    const version = negotiateSchemaVersion(request, reply);
+    if (version === null) return;
+    const shutdownSignal = requestShutdownSignal(request);
+    if (shutdownSignal?.aborted) throw new RequestShutdownError();
     const { id } = request.params;
-    const initial = await queryTransferById(id);
-    if (initial === null) {
-      return reply.code(404).send({
-        error: "not_found",
-        message: `no transfer found with id ${id}`,
-      });
+    const initial = await queryTransferById(request, id);
+    if (initial === null)
+      return reply.code(404).send({ error: "not_found", message: "Transfer not found." });
+    const reads: Queryable = {
+      query: (sql, params, options) =>
+        requestQuery(request, db, sql, params, PUBLIC_READ_BUDGET_MS, options?.signal),
+    };
+    const latest = await latestStreamTransition(reads, id);
+    let afterId = latest;
+    let replay: readonly Record<string, unknown>[] = [];
+    const cursor = request.headers["last-event-id"];
+    if (cursor !== undefined) {
+      try {
+        if (typeof cursor !== "string") throw new StreamCursorError();
+        afterId = decodeStreamCursor(cursor, id);
+        if (BigInt(afterId) > BigInt(latest)) throw new StreamCursorError();
+        if (afterId !== "0") {
+          const known = await requestQuery(
+            request,
+            db,
+            "SELECT 1 FROM rail_attestation_history WHERE transfer_id=$1 AND id=$2::bigint",
+            [id, afterId],
+          );
+          if (known.rows.length !== 1) throw new StreamCursorError();
+        }
+        replay = await readStreamTransitions(reads, id, afterId);
+      } catch (error) {
+        if (!(error instanceof StreamCursorError)) throw error;
+        return reply.code(409).send({ error: error.code, message: error.message, resync: true });
+      }
     }
-
+    if (shutdownSignal?.aborted) throw new RequestShutdownError();
     reply.hijack();
     reply.raw.writeHead(200, {
       "Content-Type": "text/event-stream",
       "Cache-Control": "no-cache",
       Connection: "keep-alive",
       "X-Accel-Buffering": "no",
+      "X-API-Schema-Version": version,
+      Vary: "X-API-Schema-Version",
     });
-
-    const safeWrite = (chunk: string): boolean => {
-      if (reply.raw.writableEnded || reply.raw.destroyed) {
-        return false;
-      }
-      return reply.raw.write(chunk);
+    const stream: {
+      closed: boolean;
+      polling: boolean;
+      pollTimer: ReturnType<typeof setInterval> | null;
+      heartbeatTimer: ReturnType<typeof setInterval> | null;
+      cancelWrite: (() => void) | null;
+      removeShutdown: () => void;
+    } = {
+      closed: false,
+      polling: false,
+      pollTimer: null,
+      heartbeatTimer: null,
+      cancelWrite: null,
+      removeShutdown: () => undefined,
     };
-
-    const safeEnd = (): void => {
-      if (!reply.raw.writableEnded && !reply.raw.destroyed) {
-        reply.raw.end();
+    const cleanup = () => {
+      if (stream.closed) return;
+      stream.closed = true;
+      if (stream.pollTimer !== null) clearInterval(stream.pollTimer);
+      if (stream.heartbeatTimer !== null) clearInterval(stream.heartbeatTimer);
+      stream.cancelWrite?.();
+      stream.cancelWrite = null;
+      stream.removeShutdown();
+      reply.raw.off("close", cleanup);
+      reply.raw.off("error", cleanup);
+    };
+    const isClosed = () => stream.closed;
+    const end = () => {
+      cleanup();
+      if (!reply.raw.destroyed && !reply.raw.writableEnded) {
+        if (reply.raw.writableNeedDrain) reply.raw.destroy();
+        else reply.raw.end();
       }
     };
-
-    safeWrite(`event: transfer_update\ndata: ${JSON.stringify(initial)}\n\n`);
-
-    if (isDeliveryFinalized(initial)) {
-      safeWrite(`event: complete\ndata: ${JSON.stringify(initial)}\n\n`);
-      safeEnd();
+    reply.raw.once("close", cleanup);
+    reply.raw.once("error", cleanup);
+    stream.removeShutdown = onServerShutdown(request, end);
+    const write = async (chunk: string) => {
+      if (stream.closed || reply.raw.destroyed || reply.raw.writableEnded)
+        throw new Error("Stream closed.");
+      if (reply.raw.write(chunk)) return;
+      await new Promise<void>((resolve, reject) => {
+        const done = (error?: Error) => {
+          clearTimeout(timer);
+          stream.cancelWrite = null;
+          reply.raw.off("drain", drained);
+          reply.raw.off("close", disconnected);
+          if (error) reject(error);
+          else resolve();
+        };
+        const drained = () => {
+          done();
+        };
+        const disconnected = () => {
+          done(new Error("Stream closed."));
+        };
+        const timer = setTimeout(() => {
+          done(new Error("Stream backpressure exceeded its budget."));
+        }, PUBLIC_READ_BUDGET_MS);
+        stream.cancelWrite = disconnected;
+        reply.raw.once("drain", drained);
+        reply.raw.once("close", disconnected);
+      });
+    };
+    const event = (name: string, data: unknown) =>
+      write(
+        `id: ${encodeStreamCursor(id, afterId)}\nevent: ${name}\ndata: ${JSON.stringify(data)}\n\n`,
+      );
+    const emitTransitions = async (rows: readonly Record<string, unknown>[]) => {
+      for (const row of rows) {
+        afterId = String(row.id);
+        await event("rail_transition", {
+          transferId: id,
+          historyId: afterId,
+          oldStatus: row.old_status,
+          newStatus: row.new_status,
+          reason: sanitizeRailDiagnostic(textOrNull(row, "reason")),
+          railStatus: sanitizeRailDiagnostic(textOrNull(row, "rail_status")),
+          evidenceReference: sanitizeRailDiagnostic(textOrNull(row, "evidence_reference")),
+          observedAt: new Date(row.observed_at as Date | string).toISOString(),
+        });
+      }
+    };
+    let lastSerialized = JSON.stringify(withSchemaMetadata(initial, version));
+    try {
+      await emitTransitions(replay);
+      await event("transfer_update", withSchemaMetadata(initial, version));
+      if (isDeliveryFinalized(initial)) {
+        await event("complete", withSchemaMetadata(initial, version));
+        end();
+        return;
+      }
+    } catch {
+      end();
       return;
     }
-
-    let lastSerialized = JSON.stringify(initial);
-    let closed = false;
-
+    if (stream.closed || shutdownSignal?.aborted) {
+      end();
+      return;
+    }
     const intervals = transferStreamIntervals(request.query);
-
-    let pollTimer: ReturnType<typeof setInterval> | null = null;
-    let heartbeatTimer: ReturnType<typeof setInterval> | null = null;
-
-    const cleanup = () => {
-      if (closed) return;
-      closed = true;
-      if (pollTimer !== null) {
-        clearInterval(pollTimer);
-      }
-      if (heartbeatTimer !== null) {
-        clearInterval(heartbeatTimer);
-      }
-    };
-
-    request.raw.on("close", cleanup);
-    reply.raw.on("close", cleanup);
-    reply.raw.on("error", cleanup);
-
-    pollTimer = setInterval(() => {
+    stream.pollTimer = setInterval(() => {
+      if (stream.closed || stream.polling) return;
+      stream.polling = true;
       void (async () => {
-        if (closed || reply.raw.writableEnded || reply.raw.destroyed) {
-          cleanup();
-          return;
-        }
-
         try {
-          const current = await queryTransferById(id);
-          if (current === null) return;
-
-          const currentSerialized = JSON.stringify(current);
-          if (currentSerialized !== lastSerialized) {
-            lastSerialized = currentSerialized;
-            safeWrite(`event: transfer_update\ndata: ${JSON.stringify(current)}\n\n`);
-
-            if (isDeliveryFinalized(current)) {
-              safeWrite(`event: complete\ndata: ${JSON.stringify(current)}\n\n`);
-              safeEnd();
-              cleanup();
-            }
+          await emitTransitions(await readStreamTransitions(reads, id, afterId));
+          if (stream.closed) return;
+          const current = await queryTransferById(request, id);
+          if (isClosed() || current === null) {
+            end();
+            return;
+          }
+          const payload = withSchemaMetadata(current, version);
+          const serialized = JSON.stringify(payload);
+          if (serialized !== lastSerialized) {
+            await event("transfer_update", payload);
+            lastSerialized = serialized;
+          }
+          if (isDeliveryFinalized(current)) {
+            await event("complete", payload);
+            end();
           }
         } catch (error) {
-          request.log.warn({ err: error, id }, "transfer stream poll failed");
+          if (!stream.closed && error instanceof StreamCursorError) {
+            try {
+              await event("resync", { error: error.code, message: error.message, resync: true });
+            } catch {
+              /* Connection already closed. */
+            }
+          }
+          end();
+        } finally {
+          stream.polling = false;
         }
       })();
     }, intervals.poll);
-
-    heartbeatTimer = setInterval(() => {
-      if (closed || reply.raw.writableEnded || reply.raw.destroyed) {
-        cleanup();
-        return;
-      }
-      safeWrite(": ping\n\n");
+    stream.heartbeatTimer = setInterval(() => {
+      if (stream.closed || stream.polling) return;
+      stream.polling = true;
+      void write(": ping\n\n")
+        .catch(() => {
+          end();
+        })
+        .finally(() => {
+          stream.polling = false;
+        });
     }, intervals.heartbeat);
   };
 
-  app.get("/v1/transfers/:id/stream", handleStream);
-  app.get("/api/v1/transfers/:id/stream", handleStream);
+  const streamRouteConfig = {
+    config: {
+      rateLimit: {
+        max: deps.rateLimit?.streamMax ?? DEFAULT_STREAM_RATE_LIMIT_MAX,
+        timeWindow: deps.rateLimit?.timeWindowMs ?? DEFAULT_RATE_LIMIT_WINDOW_MS,
+      },
+    },
+  };
+
+  app.get("/v1/transfers/:id/stream", streamRouteConfig, handleStream);
+  app.get("/api/v1/transfers/:id/stream", streamRouteConfig, handleStream);
 
   // 4. Look up by ID
   const getTransferById = async (
     request: FastifyRequest<{ Params: { id: string } }>,
     reply: FastifyReply,
   ) => {
+    const version = negotiateSchemaVersion(request, reply);
+    if (version === null) return;
+
     const { id } = request.params;
-    const revision = await queryTransferRevisionById(id);
+    const revision = await queryTransferRevisionById(request, id);
     if (revision === null) {
       return reply.code(404).send({
         error: "not_found",
         message: `no transfer found with id ${id}`,
       });
     }
-    return sendConditionalDetailResponse(request, reply, revision.transfer, revision.etag);
+    return sendConditionalDetailResponse(
+      request,
+      reply,
+      withSchemaMetadata(revision.transfer, version),
+      version === "1.0"
+        ? revision.etag
+        : computeCanonicalETag("transfer-v1.1", { base: revision.etag }),
+    );
   };
 
   app.get("/v1/transfers/:id", getTransferById);
@@ -610,10 +1067,13 @@ export function registerTransferRoutes(app: FastifyInstance, deps: ServerDeps): 
           projection?: string;
           limit?: string;
           offset?: string;
+          cursor?: string;
         };
       }>,
       reply: FastifyReply,
     ) => {
+      const version = negotiateSchemaVersion(request, reply);
+      if (version === null) return;
       const {
         originChain,
         destinationChain,
@@ -621,67 +1081,144 @@ export function registerTransferRoutes(app: FastifyInstance, deps: ServerDeps): 
         sender,
         recipient,
         search,
-        projection,
         limit,
         offset,
+        cursor,
       } = request.query;
+
+      const scope: CursorScope = {
+        ...(originChain === undefined ? {} : { originChain }),
+        ...(destinationChain === undefined ? {} : { destinationChain }),
+        ...(route === undefined ? {} : { route }),
+        ...(sender === undefined ? {} : { sender }),
+        ...(recipient === undefined ? {} : { recipient }),
+        ...(search?.trim() ? { search: search.trim() } : {}),
+      };
+      if (cursor !== undefined && offset !== undefined && Number(offset) !== 0) {
+        return reply.code(400).send({
+          error: "invalid_cursor",
+          message: "cursor cannot be combined with offset",
+        });
+      }
+
+      validateTransferFilters(deps.config, {
+        originChain,
+        destinationChain,
+        route,
+        sender,
+        recipient,
+        search,
+      });
+
+      const effectiveFilters = {
+        ...(originChain === undefined ? {} : { originChain }),
+        ...(destinationChain === undefined ? {} : { destinationChain }),
+        ...(route === undefined ? {} : { route: Number(route) }),
+        ...(sender === undefined
+          ? {}
+          : { sender: sender.startsWith("0x") ? sender.toLowerCase() : sender }),
+        ...(recipient === undefined
+          ? {}
+          : {
+              recipient: recipient.startsWith("0x")
+                ? `0x${recipient.slice(2).padStart(64, "0")}`.toLowerCase()
+                : recipient,
+            }),
+        ...(search?.trim() ? { search: search.trim() } : {}),
+      };
 
       const conditions: string[] = [];
       const params: unknown[] = [];
 
-      if (originChain) {
-        params.push(originChain);
+      if (effectiveFilters.originChain) {
+        params.push(effectiveFilters.originChain);
         conditions.push(`t.origin_chain = $${String(params.length)}`);
       }
-      if (destinationChain) {
-        params.push(destinationChain);
+      if (effectiveFilters.destinationChain) {
+        params.push(effectiveFilters.destinationChain);
         conditions.push(`t.destination_chain = $${String(params.length)}`);
       }
-      if (route !== undefined) {
-        params.push(Number(route));
+      if (effectiveFilters.route !== undefined) {
+        params.push(effectiveFilters.route);
         conditions.push(`t.route = $${String(params.length)}`);
       }
-      if (sender) {
-        params.push(sender);
-        conditions.push(`t.sender = $${String(params.length)}`);
+      if (effectiveFilters.sender) {
+        params.push(effectiveFilters.sender);
+        conditions.push(
+          effectiveFilters.sender.startsWith("0x")
+            ? `lower(t.sender) = lower($${String(params.length)})`
+            : `t.sender = $${String(params.length)}`,
+        );
       }
-      if (recipient) {
-        params.push(recipient);
-        conditions.push(`t.destination = $${String(params.length)}`);
+      if (effectiveFilters.recipient) {
+        params.push(effectiveFilters.recipient);
+        conditions.push(
+          effectiveFilters.recipient.startsWith("0x")
+            ? `lower(t.destination) = lower($${String(params.length)})`
+            : `t.destination = $${String(params.length)}`,
+        );
       }
 
-      if (search?.trim()) {
-        params.push(`%${search.trim()}%`);
+      if (effectiveFilters.search) {
+        params.push(`%${effectiveFilters.search}%`);
         const parameter = `$${String(params.length)}`;
         conditions.push(
           `(t.origin_tx ILIKE ${parameter} OR d.destination_tx ILIKE ${parameter} OR t.sender ILIKE ${parameter} OR t.destination ILIKE ${parameter} OR t.nonce::text ILIKE ${parameter})`,
         );
       }
 
-      const whereClause = conditions.length > 0 ? `WHERE ${conditions.join(" AND ")}` : "";
       const parsedLimit = Math.min(Math.max(Number(limit) || 20, 1), 100);
       const parsedOffset = Math.max(Number(offset) || 0, 0);
 
+      if (cursor !== undefined) {
+        try {
+          const afterId = decodeCursor(cursor, scope);
+          params.push(afterId);
+          conditions.push(`t.id < $${String(params.length)}`);
+        } catch (error) {
+          if (error instanceof CursorError) {
+            return reply.code(400).send({ error: "invalid_cursor", message: error.message });
+          }
+          throw error;
+        }
+      }
+
+      const finalWhereClause = conditions.length > 0 ? `WHERE ${conditions.join(" AND ")}` : "";
+
       params.push(parsedLimit);
       const limitClause = `LIMIT $${String(params.length)}`;
-      params.push(parsedOffset);
-      const offsetClause = `OFFSET $${String(params.length)}`;
+      let offsetClause = "";
+      if (cursor === undefined) {
+        params.push(parsedOffset);
+        offsetClause = `OFFSET $${String(params.length)}`;
+      }
 
-      const { rows } = await db.query(
-        `${TRANSFER_QUERY} ${whereClause} ORDER BY t.id DESC ${limitClause} ${offsetClause}`,
+      const { rows } = await requestQuery(
+        request,
+        db,
+        `${TRANSFER_QUERY.replace("SELECT t.id,", "SELECT DISTINCT ON (t.id) t.id,")} ${finalWhereClause} ORDER BY t.id DESC, d.destination_block DESC NULLS LAST, d.destination_log_index DESC NULLS LAST ${limitClause} ${offsetClause}`,
         params,
       );
 
+      const lastRow = rows.at(-1);
+      const nextCursor =
+        rows.length === parsedLimit && lastRow !== undefined
+          ? encodeCursor(String(lastRow.id), scope)
+          : null;
       reply.header("Cache-Control", LIST_CACHE_CONTROL);
-      return reply.send({
-        transfers: rows.map((row) => {
-          const transfer = formatRow(row, deps.config);
-          return projection === "summary" ? summarizeTransfer(transfer) : transfer;
-        }),
-        limit: parsedLimit,
-        offset: parsedOffset,
-        count: rows.length,
-      });
+      return reply.send(
+        withSchemaMetadata(
+          {
+            transfers: rows.map((row) => formatRow(row, deps.config)),
+            filters: effectiveFilters,
+            limit: parsedLimit,
+            ...(cursor === undefined ? { offset: parsedOffset } : {}),
+            count: rows.length,
+            nextCursor,
+          },
+          version,
+        ),
+      );
     },
   );
 }

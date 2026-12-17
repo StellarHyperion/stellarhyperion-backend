@@ -22,8 +22,29 @@
  * A 429 is not an ordinary retry. Circle's documented behaviour is that exceeding forty requests a
  * second blocks *every* request for the next five minutes, so it is reported as its own error kind
  * with that wait attached, and the pass holds off rather than doubling from a second.
+ *
+ * Iris status versus verified CCTP completion (provider status is NOT final delivery evidence):
+ *
+ * | Iris/lookup observation | `look()` / `reportFor()` result | Backend meaning | Final evidence requirement |
+ * | --- | --- | --- | --- |
+ * | No message (HTTP 404, or 200 with no `messages`/`data`/`message`) | `{ kind: "missing" }` | Provider has no discoverable record for the source tx yet; normal early-life/transient indexing state. | No rail attestation and no destination payout proof. Keep polling/indexing; do not mark delivered. |
+ * | Pending attestation (`status` pending/`pending_confirmations`, unknown, or attestation `"PENDING"`/absent) | `{ kind: "found", report.status: "pending" }` (`railStatus` carries sanitized provider status) | Circle sees the message but attestation is not usable/complete. | Not final. Backend may record pending rail state only; destination payout remains unproven until confirmed inbound delivery evidence exists. |
+ * | Completed attestation (`status` complete/completed/attested/signed/fast_*) | `{ kind: "found", report.status: "attested" }` with message/attestation fields when present and valid | Circle reports an attested message/signature is available. | Not final payout proof. Attestation is provider-side rail evidence used for CCTP progression/verification, but backend delivery is finalized only from confirmed inbound destination evidence (indexed inbound delivery / destination tx + provenance), never from Iris status alone. |
+ * | Finalized destination payout (USDC minted/received on destination) | Not representable by Iris (`reportFor` never returns `delivered`) | Provider status cannot prove destination execution/payout. | Backend final evidence requires confirmed destination-side delivery observation (`inbound_delivery` / transfer destination provenance marked delivered with confirmed tx/block/log evidence). Only that evidence makes the transfer delivered/settled in API state. |
+ *
+ * Notes:
+ * - `failed`/`expired` provider states are mapped for rail diagnostics, but they are still provider
+ *   observations; they do not create destination payout proof.
+ * - A message selected after expired-candidate filtering can still be surfaced as pending when only
+ *   expired candidates exist, so callers do not treat expiry metadata as a completed payout.
+ *
+ * Outcome latency is measured in `./outcome-latency.ts`, not here. Source-final-to-attestation is
+ * Circle's interval and attestation-to-destination-verification is ours; they are summarized from
+ * stored timestamps as two independent, identifier-free metrics. Iris status alone is never used
+ * as either endpoint of a completed-outcome measurement.
  */
 import { CHAINS, IRIS_API, isChainKey, type NetworkMode } from "@hyperion/protocol";
+import { keccak256, type Hex } from "viem";
 
 import type {
   PendingTransfer,
@@ -31,8 +52,11 @@ import type {
   RailLookup,
   RailReport,
   AttestationStatus,
+  CctpMessageVersionReference,
 } from "../types.js";
 import { RailError } from "../types.js";
+import { sanitizeRailDiagnostic } from "../diagnostics.js";
+import { cctpMessageIdentity } from "./events.js";
 
 /** Circle's own status values. */
 const PENDING = "pending_confirmations";
@@ -52,6 +76,23 @@ const EXPIRED_STATUSES = new Set(["expired"]);
 
 /** What Circle asks for after a 429, which it does not put in a header. */
 const RATE_LIMIT_COOLDOWN_MS = 5 * 60_000;
+
+/** Keep an untrusted provider response from consuming unbounded worker memory. */
+export const MAX_IRIS_RESPONSE_BYTES = 2 * 1024 * 1024;
+/** CCTP messages are fixed-format and small; this leaves room for future v2 fields. */
+export const MAX_IRIS_MESSAGE_BYTES = 64 * 1024;
+/** Attestations are signatures, not arbitrary provider documents. */
+export const MAX_IRIS_ATTESTATION_BYTES = 128 * 1024;
+/** Bound per-transaction parsing and full-identity verification work, including malformed entries. */
+export const MAX_IRIS_MESSAGE_CANDIDATES = 256;
+const MAX_IRIS_ERROR_BYTES = 16 * 1024;
+
+export class IrisResourceLimitError extends RailError {
+  readonly category = "provider_resource_limit";
+  constructor(detail: string) {
+    super("cctp", "permanent", `resource limit exceeded: ${detail}`);
+  }
+}
 
 export interface FastAttestationMetadata {
   readonly signature?: unknown;
@@ -214,6 +255,7 @@ export interface IrisOptions {
   readonly fetch?: typeof globalThis.fetch;
   readonly page?: number;
   readonly pageSize?: number;
+  readonly providerId?: string;
 }
 
 export class IrisClient implements RailClient {
@@ -229,6 +271,10 @@ export class IrisClient implements RailClient {
     // Circle lives and the backend is not allowed its own opinion about it.
     this.baseUrl = (options.baseUrl ?? IRIS_API[network]).replace(/\/+$/, "");
     this.request = options.fetch ?? globalThis.fetch;
+  }
+
+  get providerId(): string | undefined {
+    return this.options.providerId;
   }
 
   async look(transfer: PendingTransfer, signal?: AbortSignal): Promise<RailLookup> {
@@ -261,8 +307,9 @@ export class IrisClient implements RailClient {
 
     let body: unknown;
     try {
-      body = await response.json();
+      body = await readJson(response, MAX_IRIS_RESPONSE_BYTES);
     } catch (cause) {
+      if (cause instanceof RailError) throw cause;
       throw new RailError(this.rail, "transient", `response was not json: ${describe(cause)}`);
     }
 
@@ -287,6 +334,9 @@ export class IrisClient implements RailClient {
       }
     }
 
+    if (rawList.length > MAX_IRIS_MESSAGE_CANDIDATES) {
+      throw new IrisResourceLimitError(`message candidates exceed ${MAX_IRIS_MESSAGE_CANDIDATES}`);
+    }
     const messages = rawList.filter(isIrisMessage);
     if (rawList.length > 0 && messages.length === 0) {
       throw new RailError(this.rail, "transient", "invalid iris message in response payload");
@@ -296,7 +346,27 @@ export class IrisClient implements RailClient {
     // failure would be reporting the normal case.
     if (message === undefined) return { kind: "missing" };
 
-    return { kind: "found", report: reportFor(message) };
+    for (const [index, candidate] of messages.entries()) {
+      const limit = messageLimitViolation(candidate);
+      if (limit !== null) {
+        throw new IrisResourceLimitError(`${limit} (candidate ${String(index + 1)})`);
+      }
+    }
+
+    const reports = messages.map(reportFor);
+    const activeReports = reports.filter((candidate) => candidate.status !== "expired");
+    const eligible = activeReports.length > 0 ? activeReports : reports;
+    const selectedReport = eligible.reduce((best, candidate) =>
+      compareReports(candidate, best) > 0 ? candidate : best,
+    );
+    const report =
+      activeReports.length === 0
+        ? { ...selectedReport, status: "pending" as const }
+        : selectedReport;
+    return {
+      kind: "found",
+      report: reports.length === 1 ? report : { ...report, candidates: reports },
+    };
   }
 
   private async send(url: string, signal?: AbortSignal): Promise<Response> {
@@ -367,7 +437,20 @@ export function reportFor(message: IrisMessage): RailReport {
         : typeof message.rawMessage === "string"
           ? message.rawMessage
           : null;
-  const messageBytes = rawMessage !== null && rawMessage.length <= 8192 ? rawMessage : null;
+  const candidateBytes = rawMessage !== null && rawMessage.length <= 8192 ? rawMessage : null;
+  // Bind the provider record to the exact message it carries. A provider nonce that contradicts
+  // the message's own full nonce means the record cannot be trusted to describe that message, so
+  // the message is withheld rather than attributed to a reference it does not belong to.
+  const identity = candidateBytes === null ? null : cctpMessageIdentity(candidateBytes);
+  const eventNonce =
+    typeof message.eventNonce === "string"
+      ? safeReference(message.eventNonce)
+      : typeof message.eventNonce === "number" && Number.isSafeInteger(message.eventNonce)
+        ? String(message.eventNonce)
+        : null;
+  const consistent = identity === null || providerNonceMatches(eventNonce, identity.nonce);
+  const messageBytes = consistent ? candidateBytes : null;
+  const reference = identity !== null ? (consistent ? identity.nonce : null) : nonce;
 
   let attestationSignature: string | null = null;
   if (
@@ -425,26 +508,66 @@ export function reportFor(message: IrisMessage): RailReport {
     statusLower.includes("fast") ||
     Boolean(message.fastAttestation);
 
+  const forwardTxHash =
+    typeof message.forwardTxHash === "string" && /^0x[0-9a-fA-F]{64}$/.test(message.forwardTxHash)
+      ? (message.forwardTxHash as `0x${string}`)
+      : null;
+  const observedAt = new Date();
+  const expirationBlock = expirationBlockOf(message);
+  const cctpMessageVersion: CctpMessageVersionReference | undefined =
+    identity === null
+      ? undefined
+      : {
+          messageNonce: identity.nonce,
+          messageDigest: identity.digest,
+          forwardTxHash,
+          providerStatus: mapped,
+          attestationDigest:
+            attestationSignature !== null && /^0x(?:[0-9a-fA-F]{2})+$/.test(attestationSignature)
+              ? keccak256(attestationSignature as Hex)
+              : null,
+          attestationType: attestationSignature === null ? null : isFast ? "fast" : "standard",
+          attestationTimestamp,
+          expirationBlock,
+          observedAt,
+        };
+
   const safeStatus = safeRailPart(rawStatus) ?? "unknown";
   let railStatus = delay === null ? safeStatus : `${safeStatus}/${delay}`;
   railStatus = appendExpiry(railStatus, message);
 
   return {
-    ...(typeof message.forwardTxHash === "string" &&
-    /^0x[0-9a-fA-F]{64}$/.test(message.forwardTxHash)
-      ? { forwardTxHash: message.forwardTxHash as `0x${string}` }
-      : {}),
+    ...(forwardTxHash === null ? {} : { forwardTxHash }),
     status: mapped,
     railStatus,
-    reference: nonce,
+    reference,
     attestedAt: attested ? (attestationTimestamp ?? new Date()) : null,
     message: messageBytes,
     messageBytes,
+    messageNonce: consistent ? (identity?.nonce ?? null) : null,
+    messageDigest: consistent ? (identity?.digest ?? null) : null,
     attestation: attestationSignature,
     attestationSignature,
     attestationTimestamp,
     fastTransfer: isFast,
+    ...(cctpMessageVersion === undefined ? {} : { cctpMessageVersion }),
   };
+}
+
+/**
+ * Whether Circle's displayed reference agrees with the message's full nonce.
+ *
+ * Iris may show the full word or only the bottom eight bytes in decimal. The shortened form is
+ * accepted as agreement but never used as an identity, because many full nonces share it.
+ */
+function providerNonceMatches(reference: string | null, fullNonce: string): boolean {
+  if (reference === null) return true;
+  if (/^0x[0-9a-fA-F]{64}$/.test(reference)) return reference.toLowerCase() === fullNonce;
+  if (/^\d{1,78}$/.test(reference)) {
+    const displayed = BigInt(`0x${fullNonce.slice(-16)}`);
+    return BigInt(reference) === displayed;
+  }
+  return false;
 }
 
 function safeRailPart(value: unknown): string | null {
@@ -452,7 +575,7 @@ function safeRailPart(value: unknown): string | null {
     typeof value !== "string" ||
     value.length > 64 ||
     !/^[A-Za-z0-9_. -]+$/.test(value) ||
-    /\b(?:api[_-]?key|token|secret|password|authorization)\b/i.test(value)
+    /\b(?:api[_-]?key|token|secret|password|authorization|credential)\b/i.test(value)
   )
     return null;
   return value;
@@ -481,21 +604,26 @@ function safeReference(value: string): string | null {
  * chain, so the natural home is the pass once it is given that.
  */
 function appendExpiry(railStatus: string, message: IrisMessage): string {
+  const expirationBlock = expirationBlockOf(message);
+  return expirationBlock !== null && !railStatus.includes("expires@")
+    ? `${railStatus} expires@${expirationBlock}`
+    : railStatus;
+}
+
+function expirationBlockOf(message: IrisMessage): string | null {
   const raw =
     message.decodedMessage?.decodedMessageBody?.expirationBlock ??
     (typeof message.fastAttestation === "object" && message.fastAttestation !== null
       ? message.fastAttestation.expirationBlock
       : undefined);
-  if (typeof raw !== "string" && typeof raw !== "number") return railStatus;
+  if (typeof raw !== "string" && typeof raw !== "number") return null;
   try {
-    if (typeof raw === "number" && !Number.isSafeInteger(raw)) return railStatus;
-    if (typeof raw === "string" && (raw.length > 78 || !/^\d+$/.test(raw))) return railStatus;
+    if (typeof raw === "number" && !Number.isSafeInteger(raw)) return null;
+    if (typeof raw === "string" && (raw.length > 78 || !/^\d+$/.test(raw))) return null;
     const block = BigInt(raw);
-    return block > 0n && !railStatus.includes("expires@")
-      ? `${railStatus} expires@${block.toString()}`
-      : railStatus;
+    return block > 0n ? block.toString() : null;
   } catch {
-    return railStatus;
+    return null;
   }
 }
 
@@ -555,19 +683,125 @@ export function domainFor(chainKey: string): number {
 
 async function describeError(response: Response): Promise<string> {
   try {
-    const body = (await response.json()) as { error?: unknown; message?: unknown };
+    const body = (await readJson(response, MAX_IRIS_ERROR_BYTES)) as {
+      error?: unknown;
+      message?: unknown;
+    };
     // Two shapes, both real: the reference documents `{code, message}` and the sandbox returns
-    // `{error}`.
-    if (typeof body.error === "string") return body.error;
-    if (typeof body.message === "string") return body.message;
+    // `{error}`. Redact any sensitive details or credentials from provider responses.
+    if (typeof body.error === "string")
+      return sanitizeRailDiagnostic(body.error) ?? "no reason given";
+    if (typeof body.message === "string")
+      return sanitizeRailDiagnostic(body.message) ?? "no reason given";
     return "no reason given";
-  } catch {
+  } catch (error) {
+    if (error instanceof IrisResourceLimitError) throw error;
     return "no reason given";
   }
 }
 
+async function readJson(response: Response, maxBytes: number): Promise<unknown> {
+  if (response.body === null) {
+    throw new SyntaxError("empty provider body");
+  }
+
+  const contentLength = response.headers.get("content-length");
+  if (contentLength !== null && /^\d+$/.test(contentLength) && Number(contentLength) > maxBytes) {
+    await response.body.cancel().catch(() => undefined);
+    throw new IrisResourceLimitError(`response exceeds ${maxBytes} bytes`);
+  }
+
+  const reader: ReadableStreamDefaultReader<unknown> = response.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let size = 0;
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (!(value instanceof Uint8Array))
+        throw new RailError("cctp", "transient", "invalid provider byte stream");
+      size += value.byteLength;
+      if (size > maxBytes) {
+        await reader.cancel().catch(() => undefined);
+        throw new IrisResourceLimitError(`response exceeds ${maxBytes} bytes`);
+      }
+      chunks.push(value);
+    }
+  } finally {
+    reader.releaseLock();
+  }
+  const bytes = new Uint8Array(size);
+  let offset = 0;
+  for (const chunk of chunks) {
+    bytes.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return JSON.parse(new TextDecoder().decode(bytes));
+}
+
+function messageLimitViolation(message: IrisMessage): string | null {
+  const messageFields = [message.message, message.messageBytes, message.rawMessage];
+  if (
+    messageFields.some(
+      (value) => typeof value === "string" && value.length > MAX_IRIS_MESSAGE_BYTES,
+    )
+  ) {
+    return `message exceeds ${MAX_IRIS_MESSAGE_BYTES} characters`;
+  }
+  const attestationFields = [
+    message.attestation,
+    message.signature,
+    message.attestationSignature,
+    message.fastAttestation?.attestation,
+    message.fastAttestation?.signature,
+  ];
+  if (
+    attestationFields.some(
+      (value) => typeof value === "string" && value.length > MAX_IRIS_ATTESTATION_BYTES,
+    )
+  ) {
+    return `attestation exceeds ${MAX_IRIS_ATTESTATION_BYTES} characters`;
+  }
+  return null;
+}
+
+/**
+ * Order candidate reports independent of the provider's response order.
+ *
+ * The newest observation wins so a replacement attestation outranks the older one whichever way
+ * Circle lists them. When timestamps are missing or equal, a stable content key breaks the tie so
+ * equivalent responses always select the same candidate.
+ */
+function compareReports(a: RailReport, b: RailReport): number {
+  const aTime = a.attestationTimestamp?.getTime();
+  const bTime = b.attestationTimestamp?.getTime();
+  const aHasTime = typeof aTime === "number" && Number.isFinite(aTime);
+  const bHasTime = typeof bTime === "number" && Number.isFinite(bTime);
+  if (aHasTime !== bHasTime) return aHasTime ? 1 : -1;
+  if (aHasTime && bHasTime && aTime !== bTime) return aTime - bTime;
+  const aKey = reportTieBreakKey(a);
+  const bKey = reportTieBreakKey(b);
+  return aKey < bKey ? -1 : aKey > bKey ? 1 : 0;
+}
+
+function reportTieBreakKey(report: RailReport): string {
+  const version = report.cctpMessageVersion;
+  return JSON.stringify([
+    report.messageDigest ?? "",
+    report.messageNonce ?? "",
+    report.reference ?? "",
+    report.messageBytes ?? "",
+    report.attestationSignature ?? "",
+    report.railStatus,
+    version?.messageDigest ?? "",
+    version?.attestationDigest ?? "",
+    version?.expirationBlock ?? "",
+  ]);
+}
+
 function describe(cause: unknown): string {
-  return cause instanceof Error ? cause.message : String(cause);
+  const raw = cause instanceof Error ? cause.message : String(cause);
+  return sanitizeRailDiagnostic(raw) ?? "unknown error";
 }
 
 export { PENDING as IRIS_PENDING, COMPLETE as IRIS_COMPLETE, RATE_LIMIT_COOLDOWN_MS };
