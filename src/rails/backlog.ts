@@ -600,10 +600,7 @@ function formatAgeBandSummary(candidates: readonly BacklogCandidate[]): string[]
   }
 
   if (byRail.size === 0) {
-    return [
-      "Priority aging by rail (age bands): none",
-      "Oldest eligibility by rail: none",
-    ];
+    return ["Priority aging by rail (age bands): none", "Oldest eligibility by rail: none"];
   }
 
   const lines: string[] = ["Priority aging by rail (age bands):"];
@@ -614,9 +611,9 @@ function formatAgeBandSummary(candidates: readonly BacklogCandidate[]): string[]
       const label = ageBandLabel(row.delays.totalAgeMs);
       counts.set(label, (counts.get(label) ?? 0) + 1);
     }
-    const bands = AGE_BANDS.map((band) => `${band.label}=${String(counts.get(band.label) ?? 0)}`).join(
-      ", ",
-    );
+    const bands = AGE_BANDS.map(
+      (band) => `${band.label}=${String(counts.get(band.label) ?? 0)}`,
+    ).join(", ");
     const oldestAgeMs = rows.reduce((max, row) => Math.max(max, row.delays.totalAgeMs), 0);
     // "Eligibility" is when a row is due for retry now (not cooling down / not_due / held).
     const eligible = rows.filter(
@@ -630,7 +627,9 @@ function formatAgeBandSummary(candidates: readonly BacklogCandidate[]): string[]
       oldestEligibleAgeMs === null
         ? "oldest-eligible=none"
         : `oldest-eligible-age-ms=${String(oldestEligibleAgeMs)}`;
-    lines.push(`- rail ${String(route)}: ${bands}; oldest-age-ms=${String(oldestAgeMs)}; ${eligibility}`);
+    lines.push(
+      `- rail ${String(route)}: ${bands}; oldest-age-ms=${String(oldestAgeMs)}; ${eligibility}`,
+    );
   }
   return lines;
 }
