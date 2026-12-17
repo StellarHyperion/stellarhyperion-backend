@@ -149,6 +149,51 @@ describe("HTTP queries against the migrated PostgreSQL schema", () => {
     expect(response.json().routes[0].flowAvailable).toBe("90000000");
     expect(response.json().routes[0].observedAt).toMatch(/^\d{4}-/);
   });
+  it("selects route health by observation time with row id only as a tie-breaker", async () => {
+    const freshAt = "2026-10-08T12:00:00.000Z";
+    const olderAt = "2026-10-07T12:00:00.000Z";
+    const token = "BACKFILL-TEST";
+    await pg.query(
+      `INSERT INTO route_health
+         (origin_chain,destination_chain,route,token,available,flow_available,sampled_at)
+       VALUES
+         ('stellar-testnet','sepolia',1,$1,true,111,$2),
+         ('stellar-testnet','sepolia',1,$1,false,222,$3)`,
+      [token, freshAt, olderAt],
+    );
+    try {
+      const backfilled = await app.inject("/v1/routes/health");
+      expect(backfilled.statusCode).toBe(200);
+      const route = backfilled
+        .json()
+        .routes.find((entry: { token: string }) => entry.token === token);
+      expect(route).toMatchObject({
+        available: true,
+        flowAvailable: "111",
+        observedAt: freshAt,
+      });
+
+      await pg.query(
+        `INSERT INTO route_health
+           (origin_chain,destination_chain,route,token,available,flow_available,sampled_at)
+         VALUES ('stellar-testnet','sepolia',1,$1,false,333,$2)`,
+        [token, freshAt],
+      );
+      const tied = await app.inject("/v1/routes/health");
+      const tiedRoute = tied
+        .json()
+        .routes.find((entry: { token: string }) => entry.token === token);
+      expect(tiedRoute).toMatchObject({
+        available: false,
+        flowAvailable: "333",
+        observedAt: freshAt,
+      });
+    } finally {
+      await pg.query("DELETE FROM route_health WHERE origin_chain='stellar-testnet' AND token=$1", [
+        token,
+      ]);
+    }
+  });
   it("reads actual cursor position/hash column names in metrics", async () => {
     const response = await app.inject("/v1/metrics");
     expect(response.statusCode).toBe(200);
