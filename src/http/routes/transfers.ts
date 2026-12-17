@@ -111,6 +111,30 @@ export interface FormattedTransfer {
   } | null;
 }
 
+export interface TransferSummary {
+  readonly id: string;
+  readonly amount: string;
+  readonly status: TransferLifecycleStage;
+  readonly timestamps: {
+    readonly observedAt: string;
+    readonly attestedAt: string | null;
+    readonly deliveredAt: string | null;
+  };
+}
+
+function summarizeTransfer(transfer: FormattedTransfer): TransferSummary {
+  return {
+    id: transfer.id,
+    amount: transfer.origin.netAmount,
+    status: transfer.stage,
+    timestamps: {
+      observedAt: transfer.origin.observedAt,
+      attestedAt: transfer.rail?.attestedAt ?? null,
+      deliveredAt: transfer.destination.deliveredAt,
+    },
+  };
+}
+
 function deriveStage(
   delivered: boolean,
   hasClaim: boolean,
@@ -583,14 +607,24 @@ export function registerTransferRoutes(app: FastifyInstance, deps: ServerDeps): 
           sender?: string;
           recipient?: string;
           search?: string;
+          projection?: string;
           limit?: string;
           offset?: string;
         };
       }>,
       reply: FastifyReply,
     ) => {
-      const { originChain, destinationChain, route, sender, recipient, search, limit, offset } =
-        request.query;
+      const {
+        originChain,
+        destinationChain,
+        route,
+        sender,
+        recipient,
+        search,
+        projection,
+        limit,
+        offset,
+      } = request.query;
 
       const conditions: string[] = [];
       const params: unknown[] = [];
@@ -640,7 +674,10 @@ export function registerTransferRoutes(app: FastifyInstance, deps: ServerDeps): 
 
       reply.header("Cache-Control", LIST_CACHE_CONTROL);
       return reply.send({
-        transfers: rows.map((row) => formatRow(row, deps.config)),
+        transfers: rows.map((row) => {
+          const transfer = formatRow(row, deps.config);
+          return projection === "summary" ? summarizeTransfer(transfer) : transfer;
+        }),
         limit: parsedLimit,
         offset: parsedOffset,
         count: rows.length,
