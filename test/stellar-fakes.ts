@@ -201,8 +201,53 @@ export class RecordingDb implements Transactional {
     reconciled_at: Date | null;
   }[] = [];
   backfillRow: Record<string, unknown> | null = null;
+  readonly heartbeatRows: Record<string, unknown>[] = [];
+  readonly workerRuns: Record<string, unknown>[] = [];
+  readonly outboundTransfers: {
+    id: bigint;
+    origin_chain: string;
+    origin_router: string;
+    route: number;
+    nonce: bigint;
+    sender: string;
+    token: string;
+    gross_amount: bigint;
+    fee: bigint;
+    net_amount: bigint;
+    destination_chain: string;
+    destination: string;
+    rail_ref: string | null;
+    origin_block: bigint;
+    origin_tx: string;
+    origin_log_index: number | null;
+    observed_at: Date;
+  }[] = [];
+  readonly railAttestations = new Map<
+    bigint,
+    {
+      transfer_id: bigint;
+      route: number;
+      status: string;
+      rail_status: string | null;
+      rail_reference: string | null;
+      attested_at: Date | null;
+      last_checked_at: Date | null;
+      check_failures: number;
+      last_error: string | null;
+      next_attempt_at: Date | null;
+      retry_class: string | null;
+      retry_attempts: number;
+    }
+  >();
   /** Set to make every statement inside the next transaction throw. */
   failInTransaction: Error | null = null;
+  /** One-shot crash points used by the deterministic restart harness. */
+  crashAt: "before-source-write" | "after-source-write" | "before-commit" | "after-commit" | null =
+    null;
+  /** What the open ingestion rejection count reports, to exercise the boundary limit. */
+  openRejections = 0;
+  /** Source events recorded so far; each insert is treated as a first observation. */
+  sourceEvents = 0;
 
   private identities = new Map<string, unknown>();
   private conflicts = new Map<string, unknown>();
@@ -217,11 +262,105 @@ export class RecordingDb implements Transactional {
     if (this.failInTransaction !== null && this.open !== null) {
       return Promise.reject(this.failInTransaction);
     }
+    if (text.includes("INSERT INTO evm_block_checkpoint"))
+      return Promise.resolve({ rows: [{ block_hash: params[4] }], rowCount: 1 });
+    if (text.includes("INSERT INTO evm_deployment_revision"))
+      return Promise.resolve({ rows: [{ chain_key: params[0] }], rowCount: 1 });
+    if (/INSERT INTO source_event\s*\(/.test(text)) {
+      if (this.crashAt === "before-source-write") {
+        this.crashAt = null;
+        return Promise.reject(new Error("injected crash before source write"));
+      }
+      this.sourceEvents += 1;
+      if (this.crashAt === "after-source-write") {
+        this.crashAt = null;
+        return Promise.reject(new Error("injected crash after source write"));
+      }
+      return Promise.resolve({ rows: [{ id: String(this.sourceEvents) }], rowCount: 1 });
+    }
+    if (text.includes("AS open FROM ingestion_rejection")) {
+      return Promise.resolve({ rows: [{ open: this.openRejections }], rowCount: 1 });
+    }
+    if (text.includes("INSERT INTO indexer_worker_run")) {
+      const previous = this.workerRuns.find((row) => row.run_id === params[0]);
+      const row = {
+        run_id: params[0],
+        execution_id: params[1],
+        worker_name: params[2],
+        worker_kind: params[3],
+        chain_key: params[4],
+        state: params[5],
+        successful_ticks: String(Number(previous?.successful_ticks ?? 0) + Number(params[6])),
+        failed_ticks: String(Number(previous?.failed_ticks ?? 0) + Number(params[7])),
+        started_at: previous?.started_at ?? new Date(),
+        updated_at: new Date(),
+        last_caught_up_at:
+          params[5] === "caught_up" ? new Date() : (previous?.last_caught_up_at ?? null),
+        stopped_at: params[5] === "stopped" ? new Date() : null,
+        stellar_scans: 0,
+        evm_scans: 0,
+        verification_transitions: 0,
+      };
+      if (previous !== undefined) Object.assign(previous, row);
+      else this.workerRuns.push(row);
+      return Promise.resolve({ rows: [{ run_id: params[0] }], rowCount: 1 });
+    }
+    if (text.includes("FROM indexer_worker_run r"))
+      return Promise.resolve({ rows: this.workerRuns, rowCount: this.workerRuns.length });
+    if (text.includes("/* historical_coverage_snapshot */")) {
+      // This fake records gap state but does not model committed source coverage.
+      const count = (status: string) =>
+        String(this.gaps.filter((gap) => gap.status === status).length);
+      return Promise.resolve({
+        rows: [
+          {
+            snapshot: {
+              historyGaps: {
+                open: count("open"),
+                reconciling: count("reconciling"),
+                reconciled: count("reconciled"),
+              },
+              sources: [],
+            },
+          },
+        ],
+        rowCount: 1,
+      });
+    }
     if (text.includes("FROM indexer_cursor")) {
       return Promise.resolve({
         rows: this.cursorRow === null ? [] : [this.cursorRow],
         rowCount: this.cursorRow === null ? 0 : 1,
       });
+    }
+    if (text.includes("FROM indexer_worker_heartbeat")) {
+      return Promise.resolve({
+        rows: this.heartbeatRows,
+        rowCount: this.heartbeatRows.length,
+      });
+    }
+    if (text.includes("INSERT INTO indexer_worker_heartbeat")) {
+      const workerName = String(params[0]);
+      const existing = this.heartbeatRows.find((r) => r.worker_name === workerName);
+      const row: Record<string, unknown> = {
+        worker_name: workerName,
+        worker_kind: String(params[1]),
+        chain_key: params[2] ?? null,
+        state: String(params[3]),
+        detail: String(params[4]),
+        last_heartbeat_at: params[5],
+        last_completed_at: params[6] ?? existing?.last_completed_at ?? null,
+        last_cursor_block: params[7] ?? existing?.last_cursor_block ?? null,
+        consecutive_failures: Number(params[8]),
+        last_error: params[9] ?? null,
+        metadata: typeof params[10] === "string" ? JSON.parse(params[10]) : (params[10] ?? {}),
+      };
+      if (existing !== undefined) {
+        Object.assign(existing, row);
+      } else {
+        this.heartbeatRows.push(row);
+      }
+      return Promise.resolve({ rows: [], rowCount: 1 });
     }
     if (text.includes("INSERT INTO indexer_cursor") || text.includes("UPDATE indexer_cursor")) {
       if (text.includes("ON CONFLICT (chain_key) DO NOTHING")) {
@@ -429,6 +568,224 @@ export class RecordingDb implements Transactional {
         rowCount: this.journals.length,
       });
     }
+    if (text.includes("INSERT INTO outbound_transfer")) {
+      const origin_chain = asText(params[0]);
+      const origin_router = asText(params[1]);
+      const route = Number(params[2]);
+      const nonce = BigInt(asText(params[3]));
+      const sender = asText(params[4]);
+      const token = asText(params[5]);
+      const gross_amount = BigInt(asText(params[6]));
+      const fee = BigInt(asText(params[7]));
+      const net_amount = BigInt(asText(params[8]));
+      const destination_chain = asText(params[9]);
+      const destination = asText(params[10]);
+      const rail_ref = params[11] === null || params[11] === undefined ? null : asText(params[11]);
+      const origin_block = BigInt(asText(params[12]));
+      const origin_tx = asText(params[13]);
+      const origin_log_index =
+        params[14] === null || params[14] === undefined ? null : Number(params[14]);
+      const observed_at = params[15] instanceof Date ? params[15] : new Date(asText(params[15]));
+
+      const existing = this.outboundTransfers.find(
+        (t) =>
+          t.origin_chain === origin_chain && t.origin_router === origin_router && t.nonce === nonce,
+      );
+      if (existing) {
+        existing.route = route;
+        existing.sender = sender;
+        existing.token = token;
+        existing.gross_amount = gross_amount;
+        existing.fee = fee;
+        existing.net_amount = net_amount;
+        existing.destination_chain = destination_chain;
+        existing.destination = destination;
+        if (rail_ref !== null) existing.rail_ref = rail_ref;
+        existing.origin_block = origin_block;
+        existing.origin_tx = origin_tx;
+        existing.origin_log_index = origin_log_index;
+        return Promise.resolve({ rows: [{ id: existing.id.toString() }], rowCount: 1 });
+      }
+      const id = BigInt(this.outboundTransfers.length + 1);
+      this.outboundTransfers.push({
+        id,
+        origin_chain,
+        origin_router,
+        route,
+        nonce,
+        sender,
+        token,
+        gross_amount,
+        fee,
+        net_amount,
+        destination_chain,
+        destination,
+        rail_ref,
+        origin_block,
+        origin_tx,
+        origin_log_index,
+        observed_at,
+      });
+      return Promise.resolve({ rows: [{ id: id.toString() }], rowCount: 1 });
+    }
+    if (text.includes("INSERT INTO rail_attestation")) {
+      const transfer_id = BigInt(asText(params[0]));
+      const route = Number(params[1]);
+      const status = asText(params[2]);
+      const rail_status = params[3] === null || params[3] === undefined ? null : asText(params[3]);
+      const rail_reference =
+        params[4] === null || params[4] === undefined ? null : asText(params[4]);
+      const attested_at =
+        params[5] === null || params[5] === undefined
+          ? null
+          : params[5] instanceof Date
+            ? params[5]
+            : new Date(asText(params[5]));
+      const last_checked_at =
+        params[6] === null || params[6] === undefined
+          ? null
+          : params[6] instanceof Date
+            ? params[6]
+            : new Date(asText(params[6]));
+      const check_failures = Number(params[7] ?? 0);
+      const last_error = params[8] === null || params[8] === undefined ? null : asText(params[8]);
+      const next_attempt_at =
+        params[9] === null || params[9] === undefined
+          ? null
+          : params[9] instanceof Date
+            ? params[9]
+            : new Date(asText(params[9]));
+      const retry_class =
+        params[10] === null || params[10] === undefined ? null : asText(params[10]);
+      const retry_attempts = Number(params[11] ?? 0);
+
+      const existing = this.railAttestations.get(transfer_id);
+      this.railAttestations.set(transfer_id, {
+        transfer_id,
+        route,
+        status,
+        rail_status: rail_status ?? existing?.rail_status ?? null,
+        rail_reference: rail_reference ?? existing?.rail_reference ?? null,
+        attested_at: existing?.attested_at ?? attested_at,
+        last_checked_at,
+        check_failures,
+        last_error,
+        next_attempt_at,
+        retry_class,
+        retry_attempts,
+      });
+      return Promise.resolve({ rows: [], rowCount: 1 });
+    }
+    if (
+      text.includes("FROM outbound_transfer t") &&
+      text.includes("LEFT JOIN rail_attestation a")
+    ) {
+      if (text.includes("SELECT count(*)::int AS n")) {
+        const route = Number(params[0]);
+        const matching = this.outboundTransfers.filter((t) => {
+          if (t.route !== route) return false;
+          const a = this.railAttestations.get(t.id);
+          return a === undefined || a.status === "pending" || a.status === "attested";
+        });
+        return Promise.resolve({ rows: [{ n: matching.length }], rowCount: 1 });
+      }
+
+      const route = Number(params[0]);
+      const maxCheckFailures = Number(params[1]);
+      const now = params[2] instanceof Date ? params[2] : new Date(asText(params[2]));
+      const notCheckedSince = params[3] instanceof Date ? params[3] : new Date(asText(params[3]));
+      const limit = Number(params[4]);
+      const excludedIds = Array.isArray(params[5]) ? params[5].map((item) => asText(item)) : [];
+      const onlyTransferId =
+        params[6] === null || params[6] === undefined ? null : asText(params[6]);
+
+      const candidates = this.outboundTransfers.filter((t) => {
+        if (t.route !== route) return false;
+        if (excludedIds.includes(t.id.toString())) return false;
+        if (onlyTransferId !== null && t.id.toString() !== onlyTransferId) return false;
+        const a = this.railAttestations.get(t.id);
+        if (a !== undefined && a.status !== "pending" && a.status !== "attested") return false;
+        if ((a?.check_failures ?? 0) >= maxCheckFailures) return false;
+        if (a?.retry_class === "permanent" || a?.retry_class === "exhausted") return false;
+        if (a?.next_attempt_at !== null && a?.next_attempt_at !== undefined) {
+          if (a.next_attempt_at.getTime() > now.getTime()) return false;
+        } else {
+          if (a?.last_checked_at !== null && a?.last_checked_at !== undefined) {
+            if (a.last_checked_at.getTime() >= notCheckedSince.getTime()) return false;
+          }
+        }
+        return true;
+      });
+
+      candidates.sort((t1, t2) => {
+        const a1 = this.railAttestations.get(t1.id);
+        const a2 = this.railAttestations.get(t2.id);
+        const n1 = a1?.next_attempt_at?.getTime() ?? null;
+        const n2 = a2?.next_attempt_at?.getTime() ?? null;
+        if (n1 === null && n2 !== null) return -1;
+        if (n1 !== null && n2 === null) return 1;
+        if (n1 !== null && n2 !== null && n1 !== n2) return n1 - n2;
+        const l1 = a1?.last_checked_at?.getTime() ?? null;
+        const l2 = a2?.last_checked_at?.getTime() ?? null;
+        if (l1 === null && l2 !== null) return -1;
+        if (l1 !== null && l2 === null) return 1;
+        if (l1 !== null && l2 !== null && l1 !== l2) return l1 - l2;
+        return t1.id < t2.id ? -1 : t1.id > t2.id ? 1 : 0;
+      });
+
+      const page = candidates.slice(0, limit);
+      const rows = page.map((t) => {
+        const a = this.railAttestations.get(t.id);
+        return {
+          id: t.id.toString(),
+          route: t.route,
+          origin_chain: t.origin_chain,
+          destination_chain: t.destination_chain,
+          nonce: t.nonce.toString(),
+          origin_tx: t.origin_tx,
+          status: a?.status ?? null,
+          check_failures: a?.check_failures ?? 0,
+          retry_attempts: a?.retry_attempts ?? 0,
+          delivered: false,
+        };
+      });
+      return Promise.resolve({ rows, rowCount: rows.length });
+    }
+    if (
+      text.includes("FROM rail_attestation") ||
+      (text.includes("rail_attestation") && text.includes("outbound_transfer"))
+    ) {
+      if (params.length > 0) {
+        const tid = BigInt(asText(params[0]));
+        let a = this.railAttestations.get(tid);
+        if (!a) {
+          const t = this.outboundTransfers.find((item) => item.nonce === tid || item.id === tid);
+          if (t) a = this.railAttestations.get(t.id);
+        }
+        if (a) {
+          return Promise.resolve({
+            rows: [
+              {
+                transfer_id: a.transfer_id.toString(),
+                route: a.route,
+                status: a.status,
+                rail_status: a.rail_status,
+                rail_reference: a.rail_reference,
+                attested_at: a.attested_at,
+                last_checked_at: a.last_checked_at,
+                check_failures: a.check_failures,
+                last_error: a.last_error,
+                next_attempt_at: a.next_attempt_at,
+                retry_class: a.retry_class,
+                retry_attempts: a.retry_attempts,
+              },
+            ],
+            rowCount: 1,
+          });
+        }
+      }
+      return Promise.resolve({ rows: [], rowCount: 0 });
+    }
     // Zero rows affected, which is what makes `recordClaimSettled` report an unmatched settlement.
     return Promise.resolve({ rows: [], rowCount: 0 });
   }
@@ -439,14 +796,30 @@ export class RecordingDb implements Transactional {
     const identities = new Map(this.identities);
     const conflicts = new Map(this.conflicts);
     const journals = [...this.journals];
+    const cursorRow = this.cursorRow === null ? null : { ...this.cursorRow };
+    const sourceEvents = this.sourceEvents;
+    let committed = false;
     try {
       const value = await work(this);
+      if (this.crashAt === "before-commit") {
+        this.crashAt = null;
+        throw new Error("injected crash before commit");
+      }
       this.commits.push(id);
+      committed = true;
+      if (this.crashAt === "after-commit") {
+        this.crashAt = null;
+        throw new Error("injected crash after commit");
+      }
       return value;
     } catch (error) {
+      // A crash after COMMIT cannot undo database state even if the process never receives it.
+      if (committed) throw error;
       this.identities = identities;
       this.conflicts = conflicts;
       this.journals = journals;
+      this.cursorRow = cursorRow;
+      this.sourceEvents = sourceEvents;
       this.rollbacks.push(id);
       throw error;
     } finally {
@@ -457,6 +830,10 @@ export class RecordingDb implements Transactional {
   /** Statements matching a fragment, which is how a test names the one it cares about. */
   matching(fragment: string): readonly RecordedQuery[] {
     return this.queries.filter((entry) => entry.text.includes(fragment));
+  }
+
+  ping(): Promise<void> {
+    return Promise.resolve();
   }
 }
 

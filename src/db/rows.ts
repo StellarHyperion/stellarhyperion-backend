@@ -20,6 +20,34 @@ export class RowError extends Error {
 
 export type Row = Record<string, unknown>;
 
+export interface MaintenanceLeaseRow {
+  readonly jobName: string;
+  readonly ownerId: string | null;
+  readonly fenceToken: bigint;
+  readonly leaseExpiresAt: Date | null;
+  readonly resumeCursor: bigint;
+  readonly batchesCompleted: bigint;
+  readonly rowsPruned: bigint;
+  readonly lastBatchAt: Date | null;
+  readonly lastCompletedAt: Date | null;
+  readonly updatedAt: Date;
+}
+
+export function readMaintenanceLeaseRow(row: Row): MaintenanceLeaseRow {
+  return {
+    jobName: text(row, "job_name"),
+    ownerId: textOrNull(row, "owner_id"),
+    fenceToken: bigintOf(row, "fence_token"),
+    leaseExpiresAt: timestampOrNull(row, "lease_expires_at"),
+    resumeCursor: bigintOf(row, "resume_cursor"),
+    batchesCompleted: bigintOf(row, "batches_completed"),
+    rowsPruned: bigintOf(row, "rows_pruned"),
+    lastBatchAt: timestampOrNull(row, "last_batch_at"),
+    lastCompletedAt: timestampOrNull(row, "last_completed_at"),
+    updatedAt: timestamp(row, "updated_at"),
+  };
+}
+
 export function text(row: Row, column: string): string {
   const value = row[column];
   if (typeof value !== "string")
@@ -77,6 +105,32 @@ export function boolean(row: Row, column: string): boolean {
   if (typeof value !== "boolean")
     throw new RowError(column, `is not a boolean, it is ${typeOf(value)}`);
   return value;
+}
+
+export function booleanOrNull(row: Row, column: string): boolean | null {
+  const value = row[column];
+  if (value === null || value === undefined) return null;
+  return boolean(row, column);
+}
+
+/**
+ * A `NUMERIC(n,0)` as an exact integer string, preserving full-width precision.
+ */
+export function numericString(row: Row, column: string): string {
+  const value = row[column];
+  if (typeof value === "bigint") return value.toString();
+  if (typeof value === "number" && Number.isSafeInteger(value)) return String(value);
+  if (typeof value === "string") {
+    if (!/^-?\d+$/.test(value)) throw new RowError(column, `is not a whole number: ${value}`);
+    return value;
+  }
+  throw new RowError(column, `is not a numeric, it is ${typeOf(value)}`);
+}
+
+export function numericStringOrNull(row: Row, column: string): string | null {
+  const value = row[column];
+  if (value === null || value === undefined) return null;
+  return numericString(row, column);
 }
 
 export function timestamp(row: Row, column: string): Date {

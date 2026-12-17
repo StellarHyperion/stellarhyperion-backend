@@ -1,3 +1,5 @@
+import { readHistoricalCoverage, type CoverageSource } from "../historical-coverage.js";
+import { evaluateFreshnessSlo } from "../../runtime/freshness.js";
 /**
  * Metrics REST API endpoint.
  *
@@ -7,7 +9,22 @@ import type { FastifyInstance, FastifyReply } from "fastify";
 
 import type { Database } from "../../db/pool.js";
 import { integer, text, textOrNull } from "../../db/rows.js";
+import {
+  evaluateHeartbeatFreshness,
+  readWorkerHeartbeats,
+  type WorkerHeartbeatRecord,
+} from "../../runtime/readiness.js";
 import type { ServerDeps } from "../server.js";
+import { readProofRejectionMetrics } from "../proof-rejection-metrics.js";
+import { readKeeperSubmissionMetrics } from "../../keeper/outcomes.js";
+import { keeperJobTelemetry } from "../../keeper/telemetry.js";
+import { readWorkerRuns } from "../../runtime/worker-runs.js";
+import { readCommittedReorgRecovery, reorgRecoveryState } from "../reorg-recovery.js";
+import {
+  emptyCctpOutcomeLatency,
+  readCctpOutcomeLatency,
+  type CctpOutcomeLatencySnapshot,
+} from "../../rails/cctp/outcome-latency.js";
 
 export function registerMetricsRoutes(app: FastifyInstance, deps: ServerDeps): void {
   const db: Database = deps.db;
@@ -56,17 +73,134 @@ export function registerMetricsRoutes(app: FastifyInstance, deps: ServerDeps): v
       updatedAt: new Date(row.updated_at as string | number | Date).toISOString(),
     }));
 
-    // 6. Durable Stellar history-gap reconciliation status (#29)
-    const gapResult = await db.query(
-      "SELECT status, count(*)::int AS count FROM stellar_history_gap GROUP BY status",
-    );
-    const historyGaps = { open: 0, reconciling: 0, reconciled: 0 };
-    for (const row of gapResult.rows) {
-      const status = text(row, "status");
-      const count = integer(row, "count");
-      if (status === "open" || status === "reconciling" || status === "reconciled") {
-        historyGaps[status] = count;
+    const configuredSources: CoverageSource[] = [];
+    const stellar = deps.config.indexer.stellar;
+    if (stellar !== null)
+      configuredSources.push({
+        chain: stellar.chain,
+        family: "stellar",
+        contract: stellar.routerContractId,
+      });
+    for (const evm of deps.config.indexer.evm)
+      configuredSources.push({ chain: evm.chain, family: "evm", contract: evm.routerAddress });
+    const { historyGaps, historicalCoverage } = await readHistoricalCoverage(db, configuredSources);
+
+    const proofRejections = await readProofRejectionMetrics(db);
+
+    // 7. Persistent worker heartbeats & freshness (#107)
+    let heartbeatRecords: WorkerHeartbeatRecord[] = [];
+    try {
+      heartbeatRecords = await readWorkerHeartbeats(db);
+    } catch (error) {
+      if (
+        typeof error !== "object" ||
+        error === null ||
+        !("code" in error) ||
+        (error as { code?: unknown }).code !== "42P01"
+      ) {
+        throw error;
       }
+    }
+
+    const now = new Date();
+    let staleWorkers = 0;
+    let degradedWorkers = 0;
+    let downWorkers = 0;
+    const recoveryJournal = await readCommittedReorgRecovery(db);
+    const recoveryByChain = new Map(recoveryJournal.map((entry) => [entry.chain, entry]));
+    const workers = heartbeatRecords.map((hb) => {
+      const freshness = evaluateHeartbeatFreshness(hb, now);
+      if (freshness.stale) staleWorkers += 1;
+      if (freshness.report.state === "degraded") degradedWorkers += 1;
+      if (freshness.report.state === "down") downWorkers += 1;
+      const completedTicks =
+        typeof hb.metadata.ticks === "number" && Number.isSafeInteger(hb.metadata.ticks)
+          ? hb.metadata.ticks
+          : 0;
+      const reorgs = hb.chainKey === null ? 0 : (recoveryByChain.get(hb.chainKey)?.reorgs ?? 0);
+      const rewindDepth =
+        typeof hb.metadata.rewindDepth === "number" && Number.isSafeInteger(hb.metadata.rewindDepth)
+          ? hb.metadata.rewindDepth
+          : null;
+      const recoveryPending = hb.metadata.reorgRecoveryPending === true;
+      return {
+        name: hb.workerName,
+        kind: hb.workerKind,
+        chain: hb.chainKey,
+        state: freshness.report.state,
+        detail: freshness.report.detail,
+        lastHeartbeatAt: hb.lastHeartbeatAt.toISOString(),
+        lastCompletedAt: hb.lastCompletedAt ? hb.lastCompletedAt.toISOString() : null,
+        lastCursorBlock: hb.lastCursorBlock,
+        consecutiveFailures: hb.consecutiveFailures,
+        lastError: hb.lastError,
+        stale: freshness.stale,
+        ageSeconds: freshness.ageSeconds,
+        runId: hb.runId ?? null,
+        completedTicks,
+        reorgs,
+        reorgDepth: null,
+        rewindDepth,
+        recoveryPending,
+        recoveryState: reorgRecoveryState({
+          committedRecoveries: reorgs,
+          pending: recoveryPending,
+          stale: freshness.stale,
+          failures: hb.consecutiveFailures,
+          state: freshness.report.state,
+        }),
+      };
+    });
+    const freshnessSlo = await evaluateFreshnessSlo(db, deps.config);
+    const reorgWorkers = workers.filter((worker) => worker.reorgs > 0 || worker.recoveryPending);
+    const reorgRecovery = {
+      detected: recoveryJournal.reduce((total, entry) => total + entry.reorgs, 0),
+      journal: recoveryJournal,
+      pendingRecoveryWorkers: reorgWorkers.filter((worker) => worker.recoveryPending).length,
+      automaticWorkers: reorgWorkers.filter((worker) => worker.recoveryState === "automatic")
+        .length,
+      operatorInterventionWorkers: reorgWorkers.filter(
+        (worker) => worker.recoveryState === "operator_intervention",
+      ).length,
+      workers: reorgWorkers.map((worker) => ({
+        name: worker.name,
+        chain: worker.chain,
+        reorgs: worker.reorgs,
+        reorgDepth: worker.reorgDepth,
+        rewindDepth: worker.rewindDepth,
+        recoveryPending: worker.recoveryPending,
+        state: worker.state,
+        recoveryState: worker.recoveryState,
+      })),
+      reconciliation: freshnessSlo,
+      canonicalProofCounts: proofRejections.coverage,
+    };
+    const database = typeof db.telemetrySnapshot === "function" ? db.telemetrySnapshot() : null;
+    // Source finality to attestation and attestation to destination verification are separate
+    // measurements. Neither the route nor the metric carries a transfer or message identifier.
+    let cctpOutcomeLatency: CctpOutcomeLatencySnapshot = emptyCctpOutcomeLatency();
+    try {
+      cctpOutcomeLatency = await readCctpOutcomeLatency(db);
+    } catch (error) {
+      if (!isMissingSchema(error)) throw error;
+    }
+    let keeperSubmissions = {
+      simulated: 0,
+      submitted: 0,
+      pending: 0,
+      confirmed: 0,
+      failed: 0,
+    };
+    try {
+      keeperSubmissions = await readKeeperSubmissionMetrics(db);
+    } catch (error) {
+      if (!(
+        typeof error === "object" &&
+        error !== null &&
+        "code" in error &&
+        error.code === "42P01"
+      ))
+        throw error;
     }
 
     return reply.send({
@@ -81,6 +215,36 @@ export function registerMetricsRoutes(app: FastifyInstance, deps: ServerDeps): v
       railAttestations: railStatusCounts,
       cursors,
       historyGaps,
+      historicalCoverage,
+      proofRejections: proofRejections.total,
+      proofRejectionsByRail: proofRejections.byRail,
+      proofRejectionIngestion: proofRejections.ingestion,
+      proofRejectionCoverage: proofRejections.coverage,
+      cctpOutcomeLatency,
+      freshnessSlo,
+      database,
+      deploymentMode: deps.config.deploymentMode,
+      workers,
+      reorgRecovery,
+      workerRuns: await readWorkerRuns(db),
+      freshness: {
+        totalWorkers: workers.length,
+        staleWorkers,
+        degradedWorkers,
+        downWorkers,
+      },
+      keeperSubmissions,
+      keeperJobLatency: keeperJobTelemetry.snapshot(),
     });
   });
+}
+
+/** An older schema has no latency observations yet; that is a coverage gap, not a server error. */
+function isMissingSchema(error: unknown): boolean {
+  return (
+    typeof error === "object" &&
+    error !== null &&
+    "code" in error &&
+    (error.code === "42P01" || error.code === "42703")
+  );
 }

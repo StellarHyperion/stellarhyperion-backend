@@ -50,6 +50,18 @@ class AuditTests(unittest.TestCase):
         result = evaluate(report(), lambda ghsa: record(ghsa, severity="critical"))
         self.assertEqual(result["severity"], 4)
 
+    def test_canonical_medium_severity_is_equivalent_to_moderate(self):
+        data = {"vulnerabilities": {
+            "picomatch": {"severity": "moderate", "via": [advisory(severity="moderate")]},
+        }}
+        result = evaluate(data, lambda ghsa: record(ghsa, severity="medium"))
+        self.assertEqual(result["severity"], 2)
+        self.assertEqual(set(result["active"]), {ID})
+
+    def test_unknown_canonical_severity_still_fails_closed(self):
+        with self.assertRaises(AuditError):
+            evaluate(report(), lambda ghsa: record(ghsa, severity="important"))
+
     def test_api_failure_never_exempts_a_finding(self):
         def fail(_ghsa):
             raise AuditError("API unavailable")

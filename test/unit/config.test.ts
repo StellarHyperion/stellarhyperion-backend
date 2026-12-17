@@ -2,6 +2,7 @@ import { readFileSync } from "node:fs";
 
 import { describe, expect, it } from "vitest";
 
+import { CHAINS } from "@hyperion/protocol";
 import { loadConfig } from "../../src/config/config.js";
 import { ConfigError } from "../../src/config/env.js";
 import { completeEnv, TESTNET_DEPLOYMENTS } from "../helpers.js";
@@ -17,6 +18,15 @@ function faultNames(run: () => unknown): string[] {
 }
 
 describe("loadConfig", () => {
+  it("loads an explicit bounded EVM activation revision", () => {
+    const config = loadConfig({ env: completeEnv({ EVM_DEPLOYMENT_REVISION_SEPOLIA: "2" }) });
+    expect(config.indexer.evm.find((watch) => watch.chain === "sepolia")?.deploymentRevision).toBe(
+      2,
+    );
+    expect(() =>
+      loadConfig({ env: completeEnv({ EVM_DEPLOYMENT_REVISION_SEPOLIA: "0" }) }),
+    ).toThrow("EVM_DEPLOYMENT_REVISION_SEPOLIA");
+  });
   it("does not require Redis for a disabled keeper", () => {
     const env = completeEnv({ KEEPER_ENABLED: "false" });
     delete env.REDIS_URL;
@@ -31,6 +41,75 @@ describe("loadConfig", () => {
     expect(config.network).toBe("testnet");
     expect(config.http.port).toBe(8080);
     expect(config.indexer.enabled).toBe(true);
+    expect(config.rails.providerConcurrency).toBe(4);
+    expect(config.rails.destinationRpcConcurrency).toBe(2);
+  });
+
+  it("accepts explicit rail provider and destination RPC concurrency budgets", () => {
+    const config = loadConfig({
+      env: completeEnv({
+        RAIL_PROVIDER_CONCURRENCY: "3",
+        RAIL_DESTINATION_RPC_CONCURRENCY: "1",
+      }),
+    });
+
+    expect(config.rails.providerConcurrency).toBe(3);
+    expect(config.rails.destinationRpcConcurrency).toBe(1);
+    expect(() => loadConfig({ env: completeEnv({ RAIL_PROVIDER_CONCURRENCY: "0" }) })).toThrow(
+      "RAIL_PROVIDER_CONCURRENCY",
+    );
+    expect(() =>
+      loadConfig({ env: completeEnv({ RAIL_DESTINATION_RPC_CONCURRENCY: "0" }) }),
+    ).toThrow("RAIL_DESTINATION_RPC_CONCURRENCY");
+  });
+
+  it("requires a preview database identity and read-only API role", () => {
+    const config = loadConfig({
+      env: completeEnv({
+        VERCEL_ENV: "preview",
+        HYPERION_DATABASE_ENV: "preview",
+        INDEXER_ENABLED: "false",
+        RAILS_ENABLED: "false",
+        KEEPER_ENABLED: "false",
+      }),
+    });
+
+    expect(config.deploymentEnvironment).toBe("preview");
+    expect(config.databaseEnvironment).toBe("preview");
+    expect(config.databaseRole).toBe("read-only");
+  });
+
+  it("rejects a preview that points at a production database", () => {
+    expect(() =>
+      loadConfig({
+        env: completeEnv({ VERCEL_ENV: "preview", HYPERION_DATABASE_ENV: "production" }),
+      }),
+    ).toThrow(/HYPERION_DATABASE_ENV/);
+  });
+
+  it("rejects a deployment mode that disagrees with enabled components", () => {
+    expect(() =>
+      loadConfig({
+        env: completeEnv({
+          INDEXER_ENABLED: "false",
+          RAILS_ENABLED: "false",
+          KEEPER_ENABLED: "false",
+          DEPLOYMENT_MODE: "all-in-one",
+        }),
+      }),
+    ).toThrow(/DEPLOYMENT_MODE/);
+  });
+
+  it("rejects write-capable components with a read-only database role", () => {
+    expect(() =>
+      loadConfig({
+        env: completeEnv({
+          VERCEL_ENV: "production",
+          HYPERION_DATABASE_ENV: "production",
+          HYPERION_DATABASE_ROLE: "read-only",
+        }),
+      }),
+    ).toThrow(/HYPERION_DATABASE_ROLE/);
   });
 
   it("names every missing variable at once rather than the first one", () => {
@@ -174,6 +253,73 @@ describe("watch plan", () => {
     ]);
   });
 
+  it("uses registry defaults for delivery verification without watcher RPC overrides", () => {
+    const config = loadConfig({ env: completeEnv({ INDEXER_ENABLED: "false" }) });
+
+    expect(config.destinationVerification.evmRpcUrls.sepolia).toEqual([
+      CHAINS.sepolia.defaultRpcUrl,
+    ]);
+    expect(config.destinationVerification.evmRpcUrls["base-sepolia"]).toEqual([
+      CHAINS["base-sepolia"].defaultRpcUrl,
+    ]);
+    expect(config.destinationVerification.evmRpcUrls["arc-testnet"]).toEqual([
+      CHAINS["arc-testnet"].defaultRpcUrl,
+    ]);
+  });
+
+  it("accepts ordered destination-only endpoints independently for each supported chain", () => {
+    const config = loadConfig({
+      env: completeEnv({
+        INDEXER_ENABLED: "false",
+        EVM_DELIVERY_RPC_URLS_SEPOLIA:
+          "https://private.example/rpc?key=one,https://backup.example/rpc?key=two",
+        EVM_DELIVERY_RPC_URLS_BASE_SEPOLIA: "https://base.example/rpc",
+        EVM_DELIVERY_RPC_URLS_ARC_TESTNET: "https://arc.example/rpc",
+      }),
+    });
+
+    expect(config.destinationVerification.evmRpcUrls.sepolia).toEqual([
+      "https://private.example/rpc?key=one",
+      "https://backup.example/rpc?key=two",
+    ]);
+    expect(config.destinationVerification.evmRpcUrls["base-sepolia"]).toEqual([
+      "https://base.example/rpc",
+    ]);
+    expect(config.destinationVerification.evmRpcUrls["arc-testnet"]).toEqual([
+      "https://arc.example/rpc",
+    ]);
+    expect(config.indexer.evm.find((entry) => entry.chain === "sepolia")?.rpcUrls).not.toContain(
+      "https://private.example/rpc?key=one",
+    );
+  });
+
+  it.each([
+    ["", "empty"],
+    ["https://first.example/rpc,,https://last.example/rpc", "empty endpoint"],
+    ["not a url", "malformed"],
+    [
+      "https://one.example/rpc,https://two.example/rpc,https://three.example/rpc,https://four.example/rpc",
+      "unbounded list",
+    ],
+  ])("rejects %s destination RPC overrides (%s)", (value) => {
+    expect(
+      faultNames(() => loadConfig({ env: completeEnv({ EVM_DELIVERY_RPC_URLS_SEPOLIA: value }) })),
+    ).toContain("EVM_DELIVERY_RPC_URLS_SEPOLIA");
+  });
+
+  it("rejects destination overrides for chains unsupported by the selected network", () => {
+    expect(
+      faultNames(() =>
+        loadConfig({
+          env: completeEnv({
+            HYPERION_NETWORK: "mainnet",
+            EVM_DELIVERY_RPC_URLS_SEPOLIA: "https://sepolia.example/rpc",
+          }),
+        }),
+      ),
+    ).toContain("EVM_DELIVERY_RPC_URLS_SEPOLIA");
+  });
+
   it("refuses an override that is not a URL instead of falling back to the public endpoint", () => {
     expect(
       faultNames(() =>
@@ -249,5 +395,15 @@ describe("watch plan", () => {
       return;
     }
     throw new Error("expected a ConfigError");
+  });
+
+  it("refuses a record whose Stellar passphrase disagrees with the registry", () => {
+    const env = completeEnv();
+    const record = readFileSync(TESTNET_DEPLOYMENTS, "utf8").replace(
+      "Test SDF Network ; September 2015",
+      "Mainnet passphrase",
+    );
+
+    expect(() => loadConfig({ env, readFile: () => record })).toThrow(/HYPERION_DEPLOYMENTS_FILE/);
   });
 });

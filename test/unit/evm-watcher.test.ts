@@ -10,7 +10,10 @@
 import { describe, expect, it } from "vitest";
 
 import { EvmWatcher } from "../../src/chains/evm/watcher.js";
-import { viemClient, type EvmClient } from "../../src/chains/evm/client.js";
+import { MAX_OPEN_INGESTION_REJECTIONS } from "../../src/chains/writers.js";
+import { viemClient, type EvmClient, type RawEvmLog } from "../../src/chains/evm/client.js";
+import { fetchEvmLogsAdaptive } from "../../src/chains/evm/logs.js";
+import type { EvmLogRangeLimitError } from "../../src/chains/evm/logs.js";
 import {
   ANVIL_HISTORY,
   ANVIL_CHAIN_ID,
@@ -37,9 +40,13 @@ function harness(
     readonly reorgDepth?: number;
     readonly logRange?: number;
     readonly client?: FakeEvmClient;
+    readonly finalityMode?: "confirmations" | "finalized";
+    readonly allowFinalityFallback?: boolean;
+    readonly deploymentRevision?: number;
+    readonly db?: RecordingDb;
   } = {},
 ): Harness {
-  const db = new RecordingDb();
+  const db = options.db ?? new RecordingDb();
   const client =
     options.client ?? new FakeEvmClient(options.head === undefined ? {} : { head: options.head });
   const { logger, lines } = capturingLogger();
@@ -49,8 +56,13 @@ function harness(
     chainId: ANVIL_CHAIN_ID,
     startBlock: ANVIL_START_BLOCK,
     confirmations: options.confirmations ?? 3,
+    finalityMode: options.finalityMode ?? "confirmations",
+    allowFinalityFallback: options.allowFinalityFallback ?? false,
     reorgDepth: options.reorgDepth ?? 5,
     logRange: options.logRange ?? 2_000,
+    ...(options.deploymentRevision === undefined
+      ? {}
+      : { deploymentRevision: options.deploymentRevision }),
     client,
     db,
     logger,
@@ -73,16 +85,142 @@ function cursorRow(
 }
 
 /** Cursor writes, read back from the parameters rather than from the watcher's own cache. */
+function rawCursorWrites(db: RecordingDb) {
+  return db.queries.filter(
+    (entry) =>
+      entry.text.includes("INSERT INTO indexer_cursor") ||
+      entry.text.includes("UPDATE indexer_cursor"),
+  );
+}
+
 function cursorWrites(db: RecordingDb): { block: bigint; family: string; hash: string | null }[] {
   // writeCursor takes (chain_key, family, contract, last_processed, last_processed_at, hash).
-  return db.matching("INSERT INTO indexer_cursor").map((entry) => ({
-    block: BigInt(String(entry.params[3])),
-    family: String(entry.params[1]),
-    hash: typeof entry.params[5] === "string" ? entry.params[5] : null,
-  }));
+  return db.queries
+    .filter(
+      (entry) =>
+        entry.text.includes("INSERT INTO indexer_cursor") ||
+        entry.text.includes("UPDATE indexer_cursor"),
+    )
+    .map((entry) => ({
+      block: BigInt(String(entry.params[3])),
+      family: String(entry.params[1]),
+      hash: typeof entry.params[5] === "string" ? entry.params[5] : null,
+    }));
 }
 
 describe("the line it will not read past", () => {
+  it("splits provider-limited ranges, returns deterministic unique logs, and reports minimum failures", async () => {
+    const sample = ANVIL_HISTORY[0];
+    if (!sample) throw new Error("Expected captured EVM log fixture.");
+    const queries: { fromBlock: bigint; toBlock: bigint }[] = [];
+    const client = {
+      logs: (query: { fromBlock: bigint; toBlock: bigint }): Promise<readonly RawEvmLog[]> => {
+        queries.push(query);
+        if (query.toBlock - query.fromBlock + 1n > 1n)
+          return Promise.reject(
+            new Error("query returned more than the allowed number of results"),
+          );
+        const log = { ...sample, blockNumber: query.fromBlock, logIndex: 1 };
+        return Promise.resolve([log, log]);
+      },
+    };
+
+    const logs = await fetchEvmLogsAdaptive(client, {
+      address: ANVIL_ROUTER,
+      fromBlock: 10n,
+      toBlock: 13n,
+    });
+
+    expect(logs.map((log) => log.blockNumber)).toEqual([10n, 11n, 12n, 13n]);
+    expect(logs).toHaveLength(4);
+    expect(queries.filter((query) => query.fromBlock !== query.toBlock)).toHaveLength(3);
+
+    await expect(
+      fetchEvmLogsAdaptive(
+        { logs: () => Promise.reject(new Error("block range too wide")) },
+        { address: ANVIL_ROUTER, fromBlock: 7n, toBlock: 7n },
+      ),
+    ).rejects.toMatchObject({
+      name: "EvmLogRangeLimitError",
+      fromBlock: 7n,
+      toBlock: 7n,
+      message: "EVM provider rejected the minimum log range 7-7.",
+    } satisfies Partial<EvmLogRangeLimitError>);
+  });
+
+  it("records finalized-block evidence and stops at its boundary", async () => {
+    class FinalizedClient extends FakeEvmClient {
+      finalizedBlock() {
+        return Promise.resolve({ number: 20n, hash: this.stampFor(20n).hash });
+      }
+    }
+    const { watcher, db, client } = harness({
+      client: new FinalizedClient({ head: 100n }),
+      finalityMode: "finalized",
+    });
+    await watcher.tick(AbortSignal.timeout(5_000));
+    expect(client.logQueries[0]?.toBlock).toBe(20n);
+    const record = db.matching("INSERT INTO evm_scan_provenance")[0];
+    expect(record?.params.slice(13)).toEqual([
+      "finalized",
+      false,
+      "finalized",
+      "20",
+      client.stampFor(20n).hash,
+    ]);
+  });
+
+  it("requires explicit fallback when finalized tags are unsupported", async () => {
+    const strict = harness({ head: 100n, finalityMode: "finalized" });
+    await expect(strict.watcher.tick(AbortSignal.timeout(5_000))).rejects.toThrow(
+      "fallback is disabled",
+    );
+    expect(cursorWrites(strict.db)).toEqual([]);
+    const fallback = harness({
+      head: 100n,
+      finalityMode: "finalized",
+      allowFinalityFallback: true,
+    });
+    await fallback.watcher.tick(AbortSignal.timeout(5_000));
+    expect(fallback.client.logQueries[0]?.toBlock).toBe(97n);
+    expect(fallback.db.matching("INSERT INTO evm_scan_provenance")[0]?.params.slice(13)).toEqual([
+      "finalized",
+      true,
+      "confirmations",
+      null,
+      null,
+    ]);
+  });
+
+  it("rejects impossible finalized evidence even if unsupported-tag fallback is enabled", async () => {
+    class InvalidClient extends FakeEvmClient {
+      finalizedBlock() {
+        return Promise.resolve({ number: 101n, hash: this.stampFor(101n).hash });
+      }
+    }
+    const { watcher, db } = harness({
+      client: new InvalidClient({ head: 100n }),
+      finalityMode: "finalized",
+      allowFinalityFallback: true,
+    });
+    await expect(watcher.tick(AbortSignal.timeout(5_000))).rejects.toThrow(
+      "invalid finalized block evidence",
+    );
+    expect(cursorWrites(db)).toEqual([]);
+  });
+
+  it("aborts the cursor transaction if ownership is lost during provider reads", async () => {
+    const { watcher, db, client } = harness({ head: 100n });
+    const original = client.logs.bind(client);
+    client.logs = (query) => {
+      db.leaseRow = { owner_id: "replacement-worker", lease_until: new Date(Date.now() + 60_000) };
+      return original(query);
+    };
+    await expect(watcher.tick(AbortSignal.timeout(5_000))).rejects.toThrow("watcher lease lost");
+    expect(cursorWrites(db)).toEqual([]);
+    expect(db.rollbacks).toEqual([1]);
+  });
+
   it("stops at the head minus this chain's confirmations", async () => {
     // One block on Arc and twelve on Ethereum are the same kind of fact, which is why the number
     // comes from the registry per chain rather than from one constant here.
@@ -152,6 +290,52 @@ describe("when the chain changes its mind", () => {
 
     expect(client.logQueries[0]?.fromBlock).toBe(36n);
     expect(lines.some((line) => line.message.includes("is gone from this node"))).toBe(true);
+  });
+
+  it("keeps a failed reorg pending until the replacement range commits", async () => {
+    const { watcher, db } = harness({ head: 60n });
+    db.cursorRow = cursorRow(40n, "0xdeadbeef");
+    db.failInTransaction = new Error("replacement write failed");
+    await expect(watcher.tick(AbortSignal.timeout(5_000))).rejects.toThrow(
+      "replacement write failed",
+    );
+    expect(watcher.recoveryPending).toBe(true);
+    expect(watcher.readiness()).toMatchObject({ state: "degraded" });
+    expect(db.commits).toHaveLength(0);
+    expect(db.cursorRow.last_processed).toBe("40");
+    db.failInTransaction = null;
+    await watcher.tick(AbortSignal.timeout(5_000));
+    expect(watcher.recoveryPending).toBe(false);
+    expect(watcher.progress?.reorgs).toBe(1);
+    expect(watcher.readiness()).toMatchObject({ state: "ready" });
+  });
+
+  it("permits explicit newer router activation and refuses stale workers switching back", async () => {
+    const { watcher, db } = harness({ head: 60n, deploymentRevision: 2 });
+    const retired = "0x0000000000000000000000000000000000000001";
+    db.cursorRow = { ...cursorRow(40n, "0xabc", retired), deployment_revision: 1 };
+    await watcher.tick(AbortSignal.timeout(5_000));
+    expect(db.cursorRow.contract).toBe(ANVIL_ROUTER);
+    expect(db.cursorRow.deployment_revision).toBe(2);
+    const { logger } = capturingLogger();
+    const stale = new EvmWatcher({
+      chainKey: CHAIN,
+      router: retired,
+      chainId: ANVIL_CHAIN_ID,
+      startBlock: ANVIL_START_BLOCK,
+      deploymentRevision: 1,
+      confirmations: 3,
+      reorgDepth: 5,
+      logRange: 2000,
+      client: new FakeEvmClient({ head: 60n }),
+      db,
+      logger,
+    });
+    if (db.leaseRow !== null) db.leaseRow.lease_until = new Date(0);
+    await expect(stale.tick(AbortSignal.timeout(5_000))).rejects.toThrow(
+      "explicit newer deployment revision",
+    );
+    expect(db.cursorRow.deployment_revision).toBe(2);
   });
 
   it("carries on quietly when the hash still matches", async () => {
@@ -231,7 +415,9 @@ describe("the range and the cursor as one commit", () => {
 
     await watcher.tick(AbortSignal.timeout(5_000));
 
-    const inserts = db.queries.filter((entry) => entry.text.includes("INSERT INTO"));
+    const inserts = db.queries.filter(
+      (entry) => entry.text.includes("INSERT INTO") && !entry.text.includes("indexer_lease"),
+    );
     expect(inserts.length).toBeGreaterThan(1);
     expect(new Set(inserts.map((entry) => entry.transaction)).size).toBe(1);
     expect(db.commits).toEqual([1]);
@@ -329,6 +515,34 @@ describe("what the watcher says about itself", () => {
   });
 });
 
+describe("unknown router logs", () => {
+  it("quarantines the raw payload instead of materializing a transfer", async () => {
+    const unknown: RawEvmLog = {
+      address: ANVIL_ROUTER,
+      blockNumber: 20n,
+      transactionHash: `0x${"12".repeat(32)}`,
+      logIndex: 0,
+      data: "0xdeadbeef",
+      topics: [`0x${"34".repeat(32)}`],
+      removed: false,
+    };
+    const { watcher, db } = harness({
+      client: new FakeEvmClient({ logs: [unknown], head: 60n }),
+      confirmations: 3,
+    });
+
+    await watcher.tick(AbortSignal.timeout(5_000));
+
+    expect(db.matching("INSERT INTO evm_log_quarantine")).toHaveLength(1);
+    expect(db.matching("INSERT INTO outbound_transfer")).toHaveLength(0);
+    expect(db.matching("INSERT INTO inbound_delivery")).toHaveLength(0);
+    expect(db.matching("DELETE FROM evm_log_quarantine")).toHaveLength(1);
+    expect(db.matching("INSERT INTO evm_log_quarantine")[0]?.params).toEqual(
+      expect.arrayContaining(["unsupported_signature_or_payload", unknown.data]),
+    );
+  });
+});
+
 describe("an arrival, which the capture has none of", () => {
   const RECIPIENT = "0x70997970c51812dc3a010c7d01b50e0d17dc79c8";
   const TOKEN = "0x5fbdb2315678afecb367f032d93f642f64180aa3";
@@ -392,7 +606,40 @@ describe("an arrival, which the capture has none of", () => {
     expect(db.matching("INSERT INTO inbound_delivery")).toHaveLength(0);
     expect(db.matching("INSERT INTO pending_claim")).toHaveLength(0);
     expect(db.matching("INSERT INTO evm_log_quarantine")).toHaveLength(100);
+    // The raw diagnostic is capped, but every excluded log keeps a durable rejection in the
+    // transaction that advances the cursor, so none is passed silently.
+    const rejections = db.matching("INSERT INTO ingestion_rejection");
+    expect(rejections).toHaveLength(120);
+    const cursorTx = rawCursorWrites(db)[0]?.transaction;
+    expect(cursorTx).not.toBeNull();
+    expect(rejections.every((entry) => entry.transaction === cursorTx)).toBe(true);
+    expect(rejections[0]?.params).toEqual(
+      expect.arrayContaining(["evm", "ordering_conflict", false]),
+    );
     expect(cursorWrites(db)).toHaveLength(1);
+  });
+
+  it("advances no cursor past a rejection when the open rejection bound is reached", async () => {
+    const [parked, inbound] = parkedDelivery(60n);
+    if (!parked || !inbound) throw new Error("missing pair");
+    const { watcher, db } = harness({
+      client: new FakeEvmClient({
+        head: 100n,
+        logs: [
+          { ...inbound, logIndex: 0 },
+          { ...parked, logIndex: 1 },
+        ],
+      }),
+      confirmations: 0,
+    });
+    db.openRejections = MAX_OPEN_INGESTION_REJECTIONS;
+    await watcher.tick(AbortSignal.timeout(5_000)).catch(() => undefined);
+    expect(db.matching("INSERT INTO ingestion_rejection")).toHaveLength(0);
+    expect(
+      rawCursorWrites(db).filter(
+        (entry) => entry.transaction !== null && db.commits.includes(entry.transaction),
+      ),
+    ).toHaveLength(0);
   });
 
   it("normalizes provider enumeration order before pairing a valid arrival", async () => {
@@ -517,7 +764,9 @@ describe("an arrival, which the capture has none of", () => {
 describe("RPC endpoint failover", () => {
   it("routes requests to secondary RPC when primary returns 500 error", async () => {
     const { logger, lines } = capturingLogger();
-    const failoverEvents: { failedUrl: string; fallbackUrl: string }[] = [];
+    const failoverEvents: { failedEndpoint: string; fallbackEndpoint: string }[] = [];
+    const primaryUrl = "https://primary.invalid/rpc?token=do-not-log";
+    const secondaryUrl = "https://secondary.invalid/rpc?token=also-secret";
 
     const mockFetch: typeof globalThis.fetch = (input) => {
       const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
@@ -532,18 +781,23 @@ describe("RPC endpoint failover", () => {
       );
     };
 
-    const client = viemClient(["https://primary.invalid/rpc", "https://secondary.invalid/rpc"], {
+    const client = viemClient([primaryUrl, secondaryUrl], {
       fetchFn: mockFetch,
       logger,
       onFailover: (e) =>
-        failoverEvents.push({ failedUrl: e.failedUrl, fallbackUrl: e.fallbackUrl }),
+        failoverEvents.push({
+          failedEndpoint: e.failedEndpoint,
+          fallbackEndpoint: e.fallbackEndpoint,
+        }),
     });
 
     const chainId = await client.chainId();
     expect(chainId).toBe(11_155_111);
     expect(failoverEvents).toEqual([
-      { failedUrl: "https://primary.invalid/rpc", fallbackUrl: "https://secondary.invalid/rpc" },
+      { failedEndpoint: "https://primary.invalid", fallbackEndpoint: "https://secondary.invalid" },
     ]);
+    expect(JSON.stringify(lines)).not.toContain("do-not-log");
+    expect(JSON.stringify(lines)).not.toContain("also-secret");
     expect(
       lines.some(
         (l) =>
@@ -554,7 +808,7 @@ describe("RPC endpoint failover", () => {
 
   it("routes requests to secondary RPC when primary encounters network timeout", async () => {
     const { logger, lines } = capturingLogger();
-    const failoverEvents: { failedUrl: string; fallbackUrl: string }[] = [];
+    const failoverEvents: { failedEndpoint: string; fallbackEndpoint: string }[] = [];
 
     const mockFetch: typeof globalThis.fetch = (input) => {
       const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
@@ -575,13 +829,16 @@ describe("RPC endpoint failover", () => {
       fetchFn: mockFetch,
       logger,
       onFailover: (e) =>
-        failoverEvents.push({ failedUrl: e.failedUrl, fallbackUrl: e.fallbackUrl }),
+        failoverEvents.push({
+          failedEndpoint: e.failedEndpoint,
+          fallbackEndpoint: e.fallbackEndpoint,
+        }),
     });
 
     const blockNumber = await client.blockNumber();
     expect(blockNumber).toBe(100n);
     expect(failoverEvents).toEqual([
-      { failedUrl: "https://primary.invalid/rpc", fallbackUrl: "https://secondary.invalid/rpc" },
+      { failedEndpoint: "https://primary.invalid", fallbackEndpoint: "https://secondary.invalid" },
     ]);
     expect(lines.some((l) => l.level === "40")).toBe(true);
   });
@@ -631,5 +888,72 @@ describe("RPC endpoint failover", () => {
 
     // Cursor now advances properly from cursorRow(20n)
     expect(cursorWrites(db)).toEqual([{ block: 57n, family: "evm", hash: expect.any(String) }]);
+  });
+
+  it("commits the canonical hash for an empty range", async () => {
+    const head = ANVIL_START_BLOCK + 5n;
+    const { watcher, db, client } = harness({
+      head,
+      confirmations: 0,
+      client: new FakeEvmClient({ logs: [], head }),
+    });
+
+    await watcher.tick(AbortSignal.timeout(5_000));
+
+    // Empty ranges still need a durable checkpoint: a later reorg can replace blocks that emitted
+    // no router logs, so relying on the last event would leave the watcher blind to that history.
+    expect(cursorWrites(db)).toEqual([
+      { block: head, family: "evm", hash: client.stampFor(head).hash },
+    ]);
+    const checkpoint = db.matching("INSERT INTO evm_block_checkpoint")[0];
+    expect(checkpoint?.params).toEqual([
+      CHAIN,
+      ANVIL_ROUTER.toLowerCase(),
+      1,
+      head.toString(),
+      client.stampFor(head).hash,
+    ]);
+    expect(checkpoint?.transaction).not.toBeNull();
+    expect(checkpoint?.transaction).toBe(rawCursorWrites(db)[0]?.transaction);
+    expect(db.commits).toContain(checkpoint?.transaction);
+  });
+
+  it("detects an empty-block reorg after restarting and replaces orphaned checkpoints", async () => {
+    const head = ANVIL_START_BLOCK + 5n;
+    const client = new FakeEvmClient({ logs: [], head });
+    const first = harness({ client, confirmations: 0 });
+    await first.watcher.tick(AbortSignal.timeout(5_000));
+    await first.watcher.release();
+    const original = client.stampFor(head).hash;
+    client.reorg(head - 2n, []);
+    client.advanceHeadTo(head + 1n);
+    const restarted = harness({ client, db: first.db, confirmations: 0 });
+    await restarted.watcher.tick(AbortSignal.timeout(5_000));
+    expect(client.stampFor(head).hash).not.toBe(original);
+    expect(client.logQueries[1]?.fromBlock).toBe(head - 4n);
+    expect(restarted.watcher.progress?.reorgs).toBe(1);
+    expect(restarted.db.matching("block_number >= $4")[0]?.params).toEqual([
+      CHAIN,
+      ANVIL_ROUTER.toLowerCase(),
+      1,
+      (head - 4n).toString(),
+    ]);
+    expect(cursorWrites(restarted.db).at(-1)).toEqual({
+      block: head + 1n,
+      family: "evm",
+      hash: client.stampFor(head + 1n).hash,
+    });
+  });
+
+  it("does not commit an empty range whose canonical end block disappeared", async () => {
+    const head = ANVIL_START_BLOCK + 5n;
+    const { watcher, db } = harness({
+      confirmations: 0,
+      client: new FakeEvmClient({ logs: [], head, missing: [head] }),
+    });
+    await watcher.tick(AbortSignal.timeout(5_000));
+    expect(cursorWrites(db)).toEqual([]);
+    expect(db.matching("INSERT INTO evm_block_checkpoint")).toEqual([]);
+    expect(db.commits).toEqual([]);
   });
 });

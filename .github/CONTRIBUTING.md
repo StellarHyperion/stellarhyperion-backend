@@ -3,6 +3,50 @@
 Hyperion backend indexes cross-chain transfers between Stellar and EVM chains, polls rail
 attestation APIs, runs on-chain keeper upkeep jobs, and exposes transfer queries via REST.
 
+## Development waves and pull request target
+
+`dev` is the default branch. Create feature branches from the latest `origin/dev`
+and open contributor pull requests against `dev`:
+
+```bash
+git fetch origin
+git switch -c feature/my-change origin/dev
+# Make and commit the change, then push the feature branch.
+git push -u origin feature/my-change
+gh pr create --base dev
+```
+
+Keep your branch updated with `origin/dev` before automatic merging. Issue assignment,
+PR descriptions and contribution security remain required. `dev ci` checks formatting,
+lint and types; the contracts repository also checks Rust and Solidity formatting.
+It omits production builds, integration suites, CodeQL and deployment rehearsals.
+Every dev run still audits locked dependencies, checks workflows, and scans contributed
+history for secrets. Policy regression tests rerun when `.github` changes or the
+previous snapshot cannot be verified. The description check runs on pull requests,
+not branch pushes. Issue assignment, trusted PR safety and auto-merge are unchanged.
+Passing these fast checks permits integration into the contributor wave, not release.
+The required `dev gate` check is distinct from main's full `gate`, so a fast
+development result cannot satisfy main promotion protection.
+The bot verifies `dev-ci.yml`; historical or optional `ci.yml` results belong to main
+promotion. Failed dev checks and other workflows or external checks still block it.
+
+When a wave is complete, maintainers open a promotion PR from `dev` to `main`:
+
+```bash
+gh pr create --base main --head dev
+```
+
+`ci.yml` runs the existing full correctness, build, test and security pipeline for
+that promotion. Maintainers review correctness, security, migrations and deployment
+behavior, then merge manually with a merge commit. The auto-merge bot handles only
+`dev`. After promotion, merge the updated `main` back into `dev` so future feature
+branches include the release history. Automatic issue completion on `dev` records
+integration of an assigned issue; it does not assert that the wave has been released.
+
+The default-branch scheduler dispatches `indexer.yml` on `main`. The indexer still
+requires successful full main CI and uses the existing main-only environment; dev
+code never receives its runtime credentials.
+
 ## Issue assignment requirement
 
 Request assignment from a maintainer before opening a pull request. Reference the issue in
@@ -83,7 +127,7 @@ DATABASE_URL=postgres://hyperion:hyperion-local-only@127.0.0.1:5433/hyperion_tes
 
 ## Running checks and test suites
 
-All checks must pass before opening a pull request:
+Run the fast checks before opening a pull request; run the full suite before main promotion:
 
 ```bash
 # Code style and formatting
@@ -163,10 +207,10 @@ bot, organization-role, or code-owner exemption. Issue-assignment events and the
 five-minute scheduled sweep remain recovery paths. GitHub event delivery and runner
 availability can still delay execution; conflicted PRs may have no runnable CI.
 
-The approval job uses a `pull_request_target` event restricted to `main`. It never
+The approval job uses a `pull_request_target` event restricted to `dev`. It never
 checks out a branch, downloads contributed artifacts, or executes PR code. It loads
 only default-branch authorization modules through the GitHub API. Only the current
-fork head's ordinary `ci.yml` run can be approved. The job waits briefly for a newly
+fork head's ordinary `dev-ci.yml` run can be approved. The job waits briefly for a newly
 submitted or edited PR's CI run to register, rechecks all issue assignments, and
 checks the PR head and description again immediately before approval. It cannot
 approve a code review or merge a PR. PR build jobs retain read-only permissions and
@@ -190,16 +234,16 @@ Description edits rerun CI. This validates the description's structure and
 attestations; reviewers still assess whether its claims match the change.
 
 Authenticated `dependabot[bot]` and `renovate[bot]` accounts are exempt only from
-description formatting. Their full build and security checks remain required.
+description formatting. Their branch-specific checks remain required; full builds and source security run on main promotion.
 
 ## Source and dependency security
 
-The required gate includes CodeQL's `security-extended` analysis for
+The main promotion gate includes CodeQL's `security-extended` analysis for
 JavaScript/TypeScript and Python, without executing a project build. High and
 critical source findings block; all findings are retained as SARIF artifacts for
 14 days. The analysis uses read-only permissions and does not require a paid plan
 for these public repositories. Existing dependency, secret, workflow and
-contract-specific checks remain required. These tools do not prove that arbitrary
+contract-specific main checks remain required. These tools do not prove that arbitrary
 code is free of malware.
 
 For dependency behavior and suspected malware detection, the
@@ -218,3 +262,48 @@ Run its regression tests locally:
 ```bash
 python3 -B .github/scripts/test_approve_pr_ci.py
 ```
+
+## Test-based automatic merging
+
+`Automatic PR merge` runs after `dev ci` completes, on issue assignment/description changes,
+and every 15 minutes as recovery. It has no model, review credits, or daily merge quota.
+It merge-commits open, non-draft PRs targeting `dev` only after the current head's newest
+CI attempt and every CI job (including `gate`) succeed, every external check/status succeeds,
+the head includes current `dev`, and GitHub reports no conflicts. Existing assignment
+exemptions and automatic closure of unauthorized contributors are preserved. A PR must still
+reference at least one real StellarHyperion issue, and its current description must satisfy
+the established template. Dependency bots retain their description-formatting exemption.
+
+Tests and description attestations provide evidence of correctness; this bot does not
+independently establish that every referenced issue is semantically resolved. Add acceptance
+and regression tests covering the issue's requirements. No model or mandatory approving human
+review is used. Existing change requests and unresolved review conversations still block.
+
+When merging is blocked, one bot-owned PR comment explains current blockers and is updated
+when they change. Fix failing checks, complete the description, request issue assignment,
+resolve conflicts, or update your branch as instructed. CI links identify the failed run;
+read its job logs for exact failures. API errors preserve PRs and are retried. Closed PRs
+receive no new comments. Scheduled workflows can be delayed by GitHub.
+
+The privileged workflow never checks out or executes PR code, downloads PR artifacts, or
+uses caches. It loads policy modules from its immutable default-branch workflow revision.
+It verifies PR text/head/base, issue content/assignments, and the latest CI attempt twice,
+then checks the head/default branch again and supplies the expected head to GitHub's merge
+API. GitHub enforces branch rules at the merge boundary. Changes to `.github/`, CODEOWNERS,
+agent instructions or secret-scan suppression files require a maintainer merge so a PR cannot
+replace the checks that authorize it. Its privileged trigger has a separately byte-pinned
+Zizmor exception; all other security findings still block.
+
+Run `python3 -B .github/scripts/test_auto_merge_prs.py` for regression tests. Dispatch the
+workflow with its default `dry_run: true` to inspect eligibility without merges or comments;
+set `dry_run: false` to perform the same automatic behavior as event/scheduled runs.
+
+After a verified merge, automatic issue completion requires successful current-head PR CI
+and all PR head checks. Each explicitly declared closing reference or development-linked issue must still be assigned
+to the original PR author; maintainer roles do not bypass this condition. Only its state and
+state reason are updated to `closed` / `completed`. Issue assignees and contributor authorship
+are preserved. Already completed issues are left alone. The checkout-free closed-PR trigger
+also covers maintainer merges; the seven-day updated-PR sweep retries missed or partial issue
+updates. A default-branch ancestry check refuses closed/unmerged PRs or merges into other
+branches. Dry runs never merge, comment, or update issues. Cross-repository updates require
+issue-write permission in that target repository; failures are reported and retried.
