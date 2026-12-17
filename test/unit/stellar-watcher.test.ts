@@ -1159,6 +1159,91 @@ describe("event-source completeness checks", () => {
     await expect(watcher.tick(AbortSignal.timeout(5_000))).rejects.toThrow(/past latestLedger/);
     expect(cursorWrites(db)).toEqual([]);
   });
+
+  it("#421 advances across a valid empty range followed by a populated range only through explicitly covered ledgers", async () => {
+    const emptyEnd = FIRST_EVENT_LEDGER + 999;
+    const populatedEnd = emptyEnd + 500;
+    const head1 = FIRST_EVENT_LEDGER + 5_000;
+    const head2 = FIRST_EVENT_LEDGER + 6_000;
+
+    const firstEvent = syntheticEvent({
+      ledger: emptyEnd + 50,
+      id: `${toid(emptyEnd + 50, 0, 0)
+        .toString()
+        .padStart(19, "0")}-0000000000`,
+      txHash: "tx-populated-1",
+    });
+    const secondEvent = syntheticEvent({
+      ledger: emptyEnd + 200,
+      id: `${toid(emptyEnd + 200, 0, 0)
+        .toString()
+        .padStart(19, "0")}-0000000000`,
+      txHash: "tx-populated-2",
+    });
+
+    const requests: EventsQuery[] = [];
+    const pages: EventsPage[] = [
+      {
+        events: [],
+        cursor: endOfLedgerCursor(emptyEnd),
+        oldestLedger: FIRST_EVENT_LEDGER,
+        latestLedger: head1,
+      },
+      {
+        events: [firstEvent, secondEvent],
+        cursor: endOfLedgerCursor(populatedEnd),
+        oldestLedger: FIRST_EVENT_LEDGER,
+        latestLedger: head2,
+      },
+    ];
+
+    const db = new RecordingDb();
+    const { logger } = capturingLogger();
+    const rpc: EventSource = {
+      events: (query: EventsQuery) => {
+        requests.push(query);
+        const next = pages.shift();
+        if (next === undefined) throw new Error("unexpected extra RPC request");
+        return Promise.resolve(next);
+      },
+    };
+    const watcher = new StellarWatcher({
+      chainKey: CHAIN,
+      router: LIVE_ROUTER,
+      startLedger: FIRST_EVENT_LEDGER,
+      pageSize: 50,
+      rpc,
+      db,
+      logger,
+    });
+
+    const progressed1 = await watcher.tick(AbortSignal.timeout(5_000));
+    expect(progressed1).toBe(true);
+    expect(requests[0]?.startLedger).toBe(FIRST_EVENT_LEDGER);
+    expect(cursorWrites(db)).toEqual([{ ledger: emptyEnd, contract: LIVE_ROUTER }]);
+    expect(watcher.progress).toMatchObject({
+      ledger: emptyEnd,
+      decoded: 0,
+      skipped: 0,
+      behind: head1 - emptyEnd,
+    });
+
+    db.cursorRow = cursorRow(emptyEnd, LIVE_ROUTER);
+    const progressed2 = await watcher.tick(AbortSignal.timeout(5_000));
+    expect(progressed2).toBe(true);
+    expect(requests[1]?.startLedger).toBeUndefined();
+    expect(requests[1]?.cursor).toBe(endOfLedgerCursor(emptyEnd));
+    expect(cursorWrites(db)).toEqual([
+      { ledger: emptyEnd, contract: LIVE_ROUTER },
+      { ledger: populatedEnd, contract: LIVE_ROUTER },
+    ]);
+    expect(watcher.progress).toMatchObject({
+      ledger: populatedEnd,
+      decoded: 0,
+      skipped: 2,
+      behind: head2 - populatedEnd,
+    });
+  });
 });
 
 describe("adaptive scan-window sizing", () => {
