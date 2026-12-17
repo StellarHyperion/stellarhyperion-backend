@@ -146,6 +146,36 @@ npm run build
 TEST_DATABASE_URL=postgres://hyperion:hyperion-local-only@127.0.0.1:5433/hyperion_test npm test
 ```
 
+## Subsystem quick-start map
+
+Start with the focused test closest to your change. These unit suites use fakes and need no
+local services:
+
+| Subsystem | First test | Command | Local dependencies |
+| --- | --- | --- | --- |
+| HTTP API | `test/unit/api.test.ts` | `npm run test -- test/unit/api.test.ts` | None |
+| Watchers | `test/unit/stellar-watcher.test.ts` and `test/unit/evm-watcher.test.ts` | `npm run test -- test/unit/stellar-watcher.test.ts test/unit/evm-watcher.test.ts` | None |
+| Rail providers | `test/unit/rails-clients.test.ts` | `npm run test -- test/unit/rails-clients.test.ts` | None; provider responses are faked |
+| Database policy | `test/unit/database-policy.test.ts` | `npm run test -- test/unit/database-policy.test.ts` | None |
+| Keeper | `test/unit/keeper.test.ts` | `npm run test -- test/unit/keeper.test.ts` | None |
+
+For database-backed behavior, including the rail poller, database policy and keeper persistence
+tests, use the local PostgreSQL 16 container. The compose file also starts Redis 7, but these
+integration test suites do not require Redis; Redis is needed when running the Redis-backed keeper
+worker locally.
+
+```bash
+docker compose up -d postgres
+DATABASE_URL=postgres://hyperion:hyperion-local-only@127.0.0.1:5433/hyperion_test npm run migrate:up
+TEST_DATABASE_URL=postgres://hyperion:hyperion-local-only@127.0.0.1:5433/hyperion_test npm run test -- test/integration/rails-indexer.test.ts
+TEST_DATABASE_URL=postgres://hyperion:hyperion-local-only@127.0.0.1:5433/hyperion_test npm run test -- test/integration/database-policy.test.ts
+TEST_DATABASE_URL=postgres://hyperion:hyperion-local-only@127.0.0.1:5433/hyperion_test npm run test -- test/integration/keeper-leases.test.ts
+```
+
+Integration suites skip when `TEST_DATABASE_URL` is unset. Run the migration command before
+database-backed tests; do not point integration tests at a database containing data you need,
+because suites manage their own fixtures.
+
 ## Architectural conventions
 
 These conventions are settled and strictly followed across the backend:
