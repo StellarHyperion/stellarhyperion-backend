@@ -160,6 +160,30 @@ export interface FormattedTransfer {
   } | null;
 }
 
+export interface TransferSummary {
+  readonly id: string;
+  readonly amount: string;
+  readonly status: TransferLifecycleStage;
+  readonly timestamps: {
+    readonly observedAt: string;
+    readonly attestedAt: string | null;
+    readonly deliveredAt: string | null;
+  };
+}
+
+function summarizeTransfer(transfer: FormattedTransfer): TransferSummary {
+  return {
+    id: transfer.id,
+    amount: transfer.origin.netAmount,
+    status: transfer.stage,
+    timestamps: {
+      observedAt: transfer.origin.observedAt,
+      attestedAt: transfer.rail?.attestedAt ?? null,
+      deliveredAt: transfer.destination.deliveredAt,
+    },
+  };
+}
+
 function deriveStage(
   delivered: boolean,
   hasClaim: boolean,
@@ -1045,6 +1069,7 @@ export function registerTransferRoutes(app: FastifyInstance, deps: ServerDeps): 
           sender?: string;
           recipient?: string;
           search?: string;
+          projection?: string;
           limit?: string;
           offset?: string;
           cursor?: string;

@@ -4,6 +4,7 @@
  * Verifies endpoint routing, JSON response formatting, 404 handlers,
  * and lifecycle stage derivation without requiring a live Postgres instance.
  */
+import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 
 import { loadConfig } from "../../src/config/config.js";
@@ -11,6 +12,23 @@ import type { Database } from "../../src/db/pool.js";
 import { buildServer } from "../../src/http/server.js";
 import { completeEnv } from "../helpers.js";
 import { capturingLogger } from "../stellar-fakes.js";
+
+const transferListContract = JSON.parse(
+  readFileSync(new URL("../fixtures/transfer-list-contract.json", import.meta.url), "utf8"),
+) as {
+  full: {
+    transfers: unknown[];
+    limit: number;
+    offset: number;
+    count: number;
+  };
+  summary: {
+    transfers: unknown[];
+    limit: number;
+    offset: number;
+    count: number;
+  };
+};
 
 /** Mock database for HTTP unit testing. */
 class MockDb {
@@ -361,11 +379,14 @@ describe("REST API endpoints", () => {
     });
 
     expect(res.statusCode).toBe(200);
-    const body = res.json();
-    expect(body.transfers).toHaveLength(1);
-    expect(body.limit).toBe(10);
-    expect(body.offset).toBe(0);
-    expect(body.count).toBe(1);
+    expect(res.json()).toEqual(transferListContract.full);
+
+    const summary = await app.inject({
+      method: "GET",
+      url: "/v1/transfers?limit=10&offset=0&projection=summary",
+    });
+    expect(summary.statusCode).toBe(200);
+    expect(summary.json()).toEqual(transferListContract.summary);
   });
 
   it("serves parked claims list and by id", async () => {
