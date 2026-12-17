@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
 import type { Logger } from "pino";
+import type { Hex } from "viem";
 import type { Transactional } from "../../db/pool.js";
 import { bigintOf, text, textOrNull } from "../../db/rows.js";
 import type { EvmWatchConfig } from "../../config/config.js";
@@ -495,6 +496,69 @@ export class EvmBackfillManager {
   async get(id: string): Promise<BackfillProgress | null> {
     const { rows } = await this.db.query("SELECT * FROM evm_backfill_job WHERE id = $1", [id]);
     return rows[0] ? progress(rows[0]) : null;
+  }
+
+  /**
+   * Build a read-only backfill plan from a transaction receipt neighborhood intersected with the
+   * configured deployment activation and confirmed head. Never executes a scan or writes to DB.
+   */
+  async previewFromTransaction(
+    chain: string,
+    txHash: Hex,
+    options: PreviewNeighborhoodOptions = {},
+  ): Promise<BackfillPreviewPlan> {
+    if (!/^0x[0-9a-fA-F]{64}$/.test(txHash)) {
+      throw new Error("transaction hash must be a 32-byte 0x-prefixed hex string");
+    }
+    const config = this.configs.find((entry) => entry.chain === chain);
+    if (!config) {
+      throw new Error("backfill preview requires a configured deployment");
+    }
+    const radius = options.radius ?? DEFAULT_NEIGHBORHOOD_RADIUS;
+    if (radius < 0n || radius * 2n + 1n > MAX_BACKFILL_BLOCKS) {
+      throw new Error("backfill preview radius must produce a bounded window");
+    }
+    const client = this.clientFactory(config);
+    if (typeof client.transactionReceipt !== "function") {
+      throw new Error("EVM client does not support transaction receipt lookups");
+    }
+    const receipt = await client.transactionReceipt(txHash, options.signal);
+    if (receipt === null) {
+      throw new Error("transaction receipt not found");
+    }
+
+    const rawFrom = receipt.blockNumber > radius ? receipt.blockNumber - radius : 0n;
+    const rawTo = receipt.blockNumber + radius;
+    if (rawTo < config.startBlock) {
+      throw new Error("transaction neighborhood precedes deployment activation");
+    }
+
+    const head = await client.blockNumber(options.signal);
+    const confirmations = BigInt(config.confirmations);
+    const confirmedHead = head >= confirmations ? head - confirmations : 0n;
+    const from = rawFrom < config.startBlock ? config.startBlock : rawFrom;
+    const to = rawTo < confirmedHead ? rawTo : confirmedHead;
+    if (to < from) {
+      throw new Error("transaction neighborhood has no confirmed blocks within deployment activation");
+    }
+    const blockCount = to - from + 1n;
+    if (blockCount > MAX_BACKFILL_BLOCKS || to > (1n << 64n) - 2n) {
+      throw new Error("backfill preview exceeds bounded historical range");
+    }
+
+    return {
+      mode: "read_only_preview",
+      chain: config.chain,
+      routerAddress: config.routerAddress,
+      txHash: receipt.transactionHash,
+      receiptBlock: receipt.blockNumber.toString(),
+      deploymentStartBlock: config.startBlock.toString(),
+      radius: radius.toString(),
+      from: from.toString(),
+      to: to.toString(),
+      blockCount: blockCount.toString(),
+      executed: false,
+    };
   }
   async cancel(id: string, owner: string): Promise<BackfillProgress> {
     const { rows } = await this.db.query(
