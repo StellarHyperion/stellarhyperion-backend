@@ -1,4 +1,10 @@
-import type { EventSource, EventsPage, EventsQuery } from "../../src/chains/stellar/rpc.js";
+import {
+  StellarRpc,
+  StellarRpcError,
+  type EventSource,
+  type EventsPage,
+  type EventsQuery,
+} from "../../src/chains/stellar/rpc.js";
 import { EventCompletenessError, SCAN_WINDOW_LEDGERS } from "../../src/chains/stellar/cursor.js";
 /**
  * The watcher's pass, driven by a fake RPC that reproduces the real one's window behaviour.
@@ -1212,5 +1218,247 @@ describe("adaptive scan-window sizing", () => {
     expect(rpc.requests[2]?.endLedger).toBe(secondWrite!.ledger + 1 + 2_500);
     expect(cursorWrites(db)[2]?.ledger).toBe(secondWrite!.ledger + 2_500);
     expect(watcher.windowLedgers).toBe(5_000);
+  });
+
+  it("records bounded window adjustment reasons without event IDs or provider URLs (#422)", async () => {
+    const denseLedger = FIRST_EVENT_LEDGER + 1;
+    const denseEvents = [0, 1].map((idx) =>
+      syntheticEvent({
+        ledger: denseLedger,
+        id: `${toid(denseLedger).toString().padStart(19, "0")}-${String(idx).padStart(10, "0")}`,
+      }),
+    );
+    const providerUrl = "https://rpc-secret-host.example/soroban?token=secret-123";
+    const fakeRpc = new FakeRpc({
+      events: denseEvents,
+      latestLedger: FIRST_EVENT_LEDGER + 30_000,
+    });
+    let failWithTimeout = false;
+    const rpc: EventSource = {
+      events: async (query) => {
+        if (failWithTimeout) {
+          throw new StellarRpcError("getEvents", `request timeout against ${providerUrl}`, true);
+        }
+        return fakeRpc.events(query);
+      },
+    };
+    const db = new RecordingDb();
+    const { logger, lines } = capturingLogger();
+    const watcher = new StellarWatcher({
+      chainKey: CHAIN,
+      router: LIVE_ROUTER,
+      startLedger: FIRST_EVENT_LEDGER,
+      pageSize: 2,
+      rpc,
+      db,
+      logger,
+      adaptiveWindow: {
+        minLedgers: 1_000,
+        maxLedgers: SCAN_WINDOW_LEDGERS,
+        targetDurationMs: 2_000,
+        fastDurationMs: 500,
+      },
+    });
+
+    // 1. Saturated page -> shrink due to density_pressure.
+    await watcher.tick(AbortSignal.timeout(5_000));
+    expect(watcher.windowMetrics.adjustments.shrink.density_pressure).toBe(1);
+    expect(watcher.windowMetrics.adjustments.shrink.provider_timeout).toBe(0);
+    expect(watcher.windowMetrics.lastAdjustment).toEqual({
+      direction: "shrink",
+      reason: "density_pressure",
+      fromLedgers: SCAN_WINDOW_LEDGERS,
+      toLedgers: 5_000,
+    });
+
+    // 2. Provider timeout -> shrink due to provider_timeout.
+    failWithTimeout = true;
+    await expect(watcher.tick(AbortSignal.timeout(5_000))).rejects.toThrow(StellarRpcError);
+    expect(watcher.windowMetrics.adjustments.shrink.provider_timeout).toBe(1);
+    expect(watcher.windowMetrics.lastAdjustment).toEqual({
+      direction: "shrink",
+      reason: "provider_timeout",
+      fromLedgers: 5_000,
+      toLedgers: 2_500,
+    });
+
+    // 3. Fast sparse page -> grow due to sparse_fast.
+    failWithTimeout = false;
+    db.cursorRow = cursorRow(denseLedger, LIVE_ROUTER);
+    await watcher.tick(AbortSignal.timeout(5_000));
+    expect(watcher.windowMetrics.adjustments.grow.sparse_fast).toBe(1);
+
+    const serializedMetrics = JSON.stringify(watcher.windowMetrics);
+    expect(serializedMetrics).not.toContain(providerUrl);
+    expect(serializedMetrics).not.toContain("rpc-secret-host.example");
+    for (const ev of denseEvents) {
+      expect(serializedMetrics).not.toContain(ev.id);
+    }
+    const adjustmentLogs = lines.filter(
+      (line) => line.message === "adjusted stellar catch-up scan window",
+    );
+    expect(adjustmentLogs.length).toBe(3);
+  });
+});
+
+describe("provider continuity separate from watcher readiness (#426)", () => {
+  it("distinguishes unavailable historical ledgers from a head read timeout while preserving readiness policy", async () => {
+    const db = new RecordingDb();
+    const { logger } = capturingLogger();
+    let mode: "timeout" | "range_refused" | "healthy" = "timeout";
+    const fakeRpc = new FakeRpc({ latestLedger: FIRST_EVENT_LEDGER + 5 });
+    const rpc: EventSource = {
+      events: async (query) => {
+        if (mode === "timeout") {
+          throw new StellarRpcError("getEvents", "request timed out", true);
+        }
+        if (mode === "range_refused") {
+          throw new StellarRpcError(
+            "getEvents",
+            `startLedger must be within ledger range ${String(FIRST_EVENT_LEDGER + 100)} - ${String(FIRST_EVENT_LEDGER + 500)}`,
+            false,
+          );
+        }
+        return fakeRpc.events(query);
+      },
+    };
+    const watcher = new StellarWatcher({
+      chainKey: CHAIN,
+      router: LIVE_ROUTER,
+      startLedger: FIRST_EVENT_LEDGER,
+      pageSize: 200,
+      rpc,
+      db,
+      logger,
+    });
+
+    expect(watcher.providerContinuity().state).toBe("unknown");
+    expect(watcher.readiness().state).toBe("degraded");
+
+    // 1. Timeout reading current head.
+    await expect(watcher.tick(AbortSignal.timeout(5_000))).rejects.toThrow(StellarRpcError);
+    expect(watcher.providerContinuity()).toMatchObject({
+      state: "head_read_timeout",
+      headReadTimedOut: true,
+      historicalLedgersUnavailable: false,
+    });
+    // Readiness policy preserved: still degraded because no pass has completed yet.
+    expect(watcher.readiness()).toMatchObject({
+      state: "degraded",
+      detail: "has not completed a pass yet, so nothing it could be asked about is indexed",
+    });
+
+    // 2. Unavailable historical ledgers (range refused).
+    mode = "range_refused";
+    await expect(watcher.tick(AbortSignal.timeout(5_000))).rejects.toThrow(StellarRpcError);
+    expect(watcher.providerContinuity()).toMatchObject({
+      state: "historical_ledgers_unavailable",
+      historicalLedgersUnavailable: true,
+    });
+
+    // 3. Healthy pass clears head timeout, while open gaps keep historical_ledgers_unavailable until reconciled.
+    mode = "healthy";
+    db.gaps.splice(0, db.gaps.length);
+    await watcher.tick(AbortSignal.timeout(5_000));
+    expect(watcher.providerContinuity()).toMatchObject({
+      state: "continuous",
+      headReadTimedOut: false,
+      historicalLedgersUnavailable: false,
+    });
+    expect(watcher.readiness().state).toBe("ready");
+  });
+});
+
+describe("ledger record normalization at the JavaScript integer boundary (#424)", () => {
+  it("rejects oversized and fractional sequence fields from StellarRpc without rounding", async () => {
+    const originalFetch = globalThis.fetch;
+    try {
+      const badPayloads: unknown[] = [
+        { sequence: Number.MAX_SAFE_INTEGER + 1 }, // 9007199254740992
+        { sequence: "9007199254740993" }, // string that Number() would round to 9007199254740992
+        { sequence: 4_966_659.5 }, // fractional
+        { sequence: "4966659.5" }, // fractional string
+      ];
+      for (const result of badPayloads) {
+        globalThis.fetch = () =>
+          Promise.resolve(
+            new Response(JSON.stringify({ jsonrpc: "2.0", id: 1, result }), {
+              status: 200,
+              headers: { "content-type": "application/json" },
+            }),
+          );
+        const client = new StellarRpc("https://provider.invalid");
+        await expect(client.latestLedger()).rejects.toThrow(StellarRpcError);
+      }
+
+      const badEventsPayloads: unknown[] = [
+        { events: [], cursor: null, latestLedger: Number.MAX_SAFE_INTEGER + 1, oldestLedger: 1 },
+        { events: [], cursor: null, latestLedger: "9007199254740993", oldestLedger: 1 },
+        { events: [], cursor: null, latestLedger: 4_966_659.5, oldestLedger: 1 },
+        { events: [], cursor: null, latestLedger: 4_966_659, oldestLedger: 1.25 },
+      ];
+      for (const result of badEventsPayloads) {
+        globalThis.fetch = () =>
+          Promise.resolve(
+            new Response(JSON.stringify({ jsonrpc: "2.0", id: 1, result }), {
+              status: 200,
+              headers: { "content-type": "application/json" },
+            }),
+          );
+        const client = new StellarRpc("https://provider.invalid");
+        await expect(
+          client.events({ contractIds: [LIVE_ROUTER], startLedger: 1, limit: 10 }),
+        ).rejects.toThrow(StellarRpcError);
+      }
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+
+  it("rejects oversized and fractional event ledger fields without advancing the cursor", async () => {
+    const baseEvent = syntheticEvent({ ledger: FIRST_EVENT_LEDGER });
+    const badPages: EventsPage[] = [
+      {
+        events: [{ ...baseEvent, ledger: Number.MAX_SAFE_INTEGER + 1 }],
+        cursor: endOfLedgerCursor(FIRST_EVENT_LEDGER),
+        latestLedger: FIRST_EVENT_LEDGER + 10,
+        oldestLedger: FIRST_EVENT_LEDGER,
+      },
+      {
+        events: [{ ...baseEvent, ledger: FIRST_EVENT_LEDGER + 0.5 }],
+        cursor: endOfLedgerCursor(FIRST_EVENT_LEDGER),
+        latestLedger: FIRST_EVENT_LEDGER + 10,
+        oldestLedger: FIRST_EVENT_LEDGER,
+      },
+      {
+        events: [{ ...baseEvent, ledger: "9007199254740993" as unknown as number }],
+        cursor: endOfLedgerCursor(FIRST_EVENT_LEDGER),
+        latestLedger: FIRST_EVENT_LEDGER + 10,
+        oldestLedger: FIRST_EVENT_LEDGER,
+      },
+    ];
+
+    for (const page of badPages) {
+      const db = new RecordingDb();
+      const { logger } = capturingLogger();
+      const rpc: EventSource = {
+        events: () => Promise.resolve(page),
+      };
+      const watcher = new StellarWatcher({
+        chainKey: CHAIN,
+        router: LIVE_ROUTER,
+        startLedger: FIRST_EVENT_LEDGER,
+        pageSize: 200,
+        rpc,
+        db,
+        logger,
+      });
+
+      await expect(watcher.tick(AbortSignal.timeout(5_000))).rejects.toThrow(
+        EventCompletenessError,
+      );
+      expect(cursorWrites(db)).toEqual([]);
+      expect(watcher.progress).toBeNull();
+    }
   });
 });

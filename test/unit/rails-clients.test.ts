@@ -539,6 +539,54 @@ describe("Circle's Iris", () => {
     });
   });
 
+  it.each([
+    [
+      "older first",
+      [
+        {
+          status: "complete",
+          eventNonce: "1",
+          attestation: "0xaa",
+          attestationTimestamp: "2024-05-01T12:00:00.000Z",
+        },
+        {
+          status: "complete",
+          eventNonce: "2",
+          attestation: "0xbb",
+          attestationTimestamp: "2024-05-01T13:00:00.000Z",
+        },
+      ],
+    ],
+    [
+      "newer first",
+      [
+        {
+          status: "complete",
+          eventNonce: "2",
+          attestation: "0xbb",
+          attestationTimestamp: "2024-05-01T13:00:00.000Z",
+        },
+        {
+          status: "complete",
+          eventNonce: "1",
+          attestation: "0xaa",
+          attestationTimestamp: "2024-05-01T12:00:00.000Z",
+        },
+      ],
+    ],
+  ])(
+    "selects the same newest eligible candidate when responses arrive %s",
+    async (_order, candidates) => {
+      const { fetch } = answering(200, { messages: candidates });
+      const lookup = await new IrisClient("testnet", { fetch }).look(TRANSFER);
+      expect(lookup.kind).toBe("found");
+      if (lookup.kind !== "found") return;
+      expect(lookup.report.reference).toBe("2");
+      expect(lookup.report.attestation).toBe("0xbb");
+      expect(lookup.report.attestationTimestamp).toEqual(new Date("2024-05-01T13:00:00.000Z"));
+    },
+  );
+
   it("maps various status strings across v1 and v2 formats", () => {
     for (const status of [
       "complete",

@@ -50,7 +50,7 @@ export function registerRouteHealthRoutes(app: FastifyInstance, deps: ServerDeps
               flow_available,
               sampled_at AS observed_at
          FROM route_health
-        ORDER BY origin_chain, destination_chain, route, token, id DESC`,
+        ORDER BY origin_chain, destination_chain, route, token, sampled_at DESC, id DESC`,
     );
 
     const routes: FormattedRouteHealth[] = rows.map((row) => {
