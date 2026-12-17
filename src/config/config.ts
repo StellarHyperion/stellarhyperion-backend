@@ -882,6 +882,85 @@ function destinationRpcUrlsOverrideSpec(chain: DestinationVerificationChain): Va
   };
 }
 
+const STATIC_CONFIG_ENV_SPECS: readonly VarSpec[] = [
+  NODE_ENV,
+  VERCEL_ENV,
+  DATABASE_ENVIRONMENT,
+  DATABASE_ROLE,
+  LOG_LEVEL,
+  HTTP_HOST,
+  HTTP_PORT,
+  DATABASE_URL,
+  API_DATABASE_URL,
+  REDIS_URL,
+  HYPERION_NETWORK,
+  DEPLOYMENTS_FILE,
+  DEPLOYMENT_REVISION,
+  INDEXER_ENABLED,
+  RAILS_ENABLED,
+  IRIS_API_URL,
+  AXELAR_API_URL,
+  RAIL_POLL_INTERVAL_MS,
+  RAIL_BATCH_SIZE,
+  RAIL_PROVIDER_CONCURRENCY,
+  RAIL_DESTINATION_RPC_CONCURRENCY,
+  RAIL_RECHECK_AFTER_MS,
+  RAIL_MAX_CHECK_FAILURES,
+  CCTP_PROOF_RETENTION_DAYS,
+  KEEPER_ENABLED,
+  KEEPER_POLL_INTERVAL_MS,
+  KEEPER_CONCURRENCY,
+  KEEPER_PAUSED,
+  KEEPER_DAILY_CAP_STROOPS,
+  KEEPER_LEDGER_CAP_STROOPS,
+  KEEPER_LEDGER_WINDOW_LEDGERS,
+  KEEPER_SPENDING_OVERRIDE_STROOPS,
+  KEEPER_SPENDING_OVERRIDE_REASON,
+  KEEPER_STELLAR_SECRET,
+  KEEPER_STELLAR_SECRETS,
+  KEEPER_STELLAR_ACTIVE_SIGNER,
+  SHUTDOWN_TIMEOUT_MS,
+  SCHEMA_VERSION,
+  CATCH_UP_BUDGET_MS,
+  CATCH_UP_ENABLED,
+  INDEXER_LEASE_TTL_MS,
+  INDEXER_LEASE_OWNER_ID,
+  DEPLOYMENT_MODE,
+  READINESS_DB_POLICY,
+  READINESS_INDEXER_POLICY,
+  READINESS_RAILS_POLICY,
+  READINESS_KEEPER_POLICY,
+  FRESHNESS_MAX_SCAN_LAG_MS,
+  FRESHNESS_MAX_PROOF_BACKLOG_COUNT,
+  FRESHNESS_MAX_PROOF_BACKLOG_AGE_MS,
+  FRESHNESS_LANE_TARGETS,
+  STELLAR_RPC_URL,
+  STELLAR_HISTORICAL_RPC_URL,
+  STELLAR_START_LEDGER,
+  STELLAR_EVENT_PAGE_SIZE,
+  STELLAR_POLL_INTERVAL_MS,
+  EVM_POLL_INTERVAL_MS,
+  EVM_FINALITY_MODE,
+  EVM_FINALITY_ALLOW_FALLBACK,
+  EVM_LOG_RANGE,
+  EVM_REORG_DEPTH,
+];
+
+/** Every environment variable name `loadConfig` parses, including per-chain overrides. */
+export function configEnvNames(): ReadonlySet<string> {
+  const names = new Set(STATIC_CONFIG_ENV_SPECS.map((spec) => spec.name));
+  for (const key of Object.keys(CHAINS) as ChainKey[]) {
+    if (!isEvmChain(CHAINS[key])) continue;
+    names.add(evmDeploymentRevisionSpec(key).name);
+    names.add(rpcOverrideSpec(key).name);
+    names.add(rpcUrlsOverrideSpec(key).name);
+  }
+  for (const chain of DESTINATION_VERIFICATION_CHAINS) {
+    names.add(destinationRpcUrlsOverrideSpec(chain).name);
+  }
+  return names;
+}
+
 /**
  * Read the environment and the deployment record, or explain why not.
  *

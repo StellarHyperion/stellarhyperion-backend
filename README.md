@@ -1,5 +1,8 @@
 # Hyperion backend
 
+<!-- documented-env: API_READ_TABLES, HYPERION_DATABASE_BENCHMARK, HYPERION_DATABASE_URL, HYPERION_REHEARSAL_ALLOW_PROTECTED, HYPERION_REHEARSAL_DATABASE_URL, MIGRATION_DATABASE_URL, NEXT_PUBLIC_HYPERION_API_URL, TEST_DATABASE_URL -->
+<!-- host-provided: GITHUB_SHA, HYPERION_REVISION -->
+
 [App](https://stellarhyperion.vercel.app/) | [Public API health](https://stellarhyperion-backend.vercel.app/health) | [Contracts and deployment evidence](https://github.com/StellarHyperion/stellarhyperion-contracts)
 
 Indexes Hyperion contract events, serves public transfer/claim history, polls rail status and optionally submits Stellar maintenance transactions. The checked-in deployment is the Stellar Testnet router. Active routes deliver Stellar USDC through Axelar ITS to Ethereum Sepolia, or through Circle CCTP to native USDC on Ethereum Sepolia, Base Sepolia and Arc Testnet. The frontend can first convert other liquid classic Stellar assets into USDC. The wallet-owned deployment is active; signed deployment and successful transfer evidence are described in the contracts repository's `docs/TESTNET_ACTIVATION.md`.

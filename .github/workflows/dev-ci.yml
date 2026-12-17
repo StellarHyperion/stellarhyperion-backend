@@ -133,8 +133,8 @@ jobs:
       - name: Install locked dependencies without package scripts
         run: npm ci --ignore-scripts
 
-      - name: Check formatting, lint and types
-        run: npm run fmt:check && npm run lint && npm run typecheck
+      - name: Check formatting, lint, types and documented environment names
+        run: npm run fmt:check && npm run lint && npm run typecheck && npm run env:docs
 
   gate:
     name: dev gate

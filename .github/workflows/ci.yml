@@ -88,6 +88,9 @@ jobs:
       - name: Typecheck
         run: npm run typecheck
 
+      - name: Check documented environment names
+        run: npm run env:docs
+
       - name: Build distribution
         run: npm run build
 

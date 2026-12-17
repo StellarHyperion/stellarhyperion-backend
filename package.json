@@ -29,6 +29,7 @@
     "rail:requeue": "node --env-file-if-exists=.env dist/rails/requeue-cli.js",
     "keeper:requeue": "node --env-file-if-exists=.env dist/keeper/requeue-cli.js",
     "typecheck": "tsc -p tsconfig.json --noEmit",
+    "env:docs": "node .github/scripts/check_documented_env.mjs",
     "test": "vitest run",
     "test:watch": "vitest",
     "test:unit": "vitest run test/unit",
@@ -38,7 +39,7 @@
     "lint:fix": "eslint . --fix",
     "fmt": "prettier --write \"**/*.{ts,mts,mjs,cjs,json,md,yml,yaml}\"",
     "fmt:check": "prettier --check \"**/*.{ts,mts,mjs,cjs,json,md,yml,yaml}\"",
-    "check": "npm run fmt:check && npm run lint && npm run typecheck && npm run test",
+    "check": "npm run fmt:check && npm run lint && npm run typecheck && npm run env:docs && npm run test",
     "evm:backfill": "node --env-file-if-exists=.env dist/chains/evm/backfill-cli.js",
     "evm:quarantine": "node --env-file-if-exists=.env dist/chains/evm/quarantine-cli.js"
   },

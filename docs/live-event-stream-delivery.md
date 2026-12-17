@@ -1,5 +1,7 @@
 # Live event-stream delivery
 
+<!-- documented-symbol: DEFAULT_STREAM_RATE_LIMIT_MAX, STREAM_CURSOR_TTL_MS, STREAM_REPLAY_LIMIT -->
+
 Hyperion exposes a public, read-only Server-Sent Events (SSE) stream for tracking a single indexed
 transfer's lifecycle:
 

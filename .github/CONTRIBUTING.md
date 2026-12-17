@@ -1,5 +1,8 @@
 # Contributing to Hyperion Backend
 
+<!-- documented-env: PR_ASSIGNMENT_HELPER_BOTS, TEST_DATABASE_URL -->
+<!-- host-provided: GITHUB_TOKEN -->
+
 Hyperion backend indexes cross-chain transfers between Stellar and EVM chains, polls rail
 attestation APIs, runs on-chain keeper upkeep jobs, and exposes transfer queries via REST.
 
