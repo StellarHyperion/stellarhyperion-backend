@@ -812,7 +812,41 @@ export function registerTransferRoutes(app: FastifyInstance, deps: ServerDeps): 
     },
   );
 
-  // 3. SSE live stream endpoint
+  // 3. Reverse lookup by a verified destination transaction proof
+  app.get(
+    "/v1/transfers/by-destination-tx/:destinationChain/:txHash",
+    async (
+      request: FastifyRequest<{
+        Params: { destinationChain: string; txHash: string };
+      }>,
+      reply: FastifyReply,
+    ) => {
+      const { destinationChain, txHash } = request.params;
+      const { rows } = await db.query(
+        `SELECT DISTINCT transfer_rows.*
+           FROM (${TRANSFER_QUERY}) AS transfer_rows
+          WHERE transfer_rows.destination_chain = $1
+            AND transfer_rows.destination_tx = $2
+          ORDER BY transfer_rows.id DESC
+          LIMIT $3`,
+        [destinationChain, txHash, DESTINATION_TX_LOOKUP_LIMIT + 1],
+      );
+      const truncated = rows.length > DESTINATION_TX_LOOKUP_LIMIT;
+      const transfers = rows
+        .slice(0, DESTINATION_TX_LOOKUP_LIMIT)
+        .map((row) => formatRow(row, deps.config));
+
+      reply.header("Cache-Control", LIST_CACHE_CONTROL);
+      return reply.send({
+        transfers,
+        limit: DESTINATION_TX_LOOKUP_LIMIT,
+        count: transfers.length,
+        truncated,
+      });
+    },
+  );
+
+  // 4. SSE live stream endpoint
   const handleStream = async (
     request: FastifyRequest<{
       Params: { id: string };
@@ -1028,7 +1062,7 @@ export function registerTransferRoutes(app: FastifyInstance, deps: ServerDeps): 
   app.get("/v1/transfers/:id/stream", streamRouteConfig, handleStream);
   app.get("/api/v1/transfers/:id/stream", streamRouteConfig, handleStream);
 
-  // 4. Look up by ID
+  // 5. Look up by ID
   const getTransferById = async (
     request: FastifyRequest<{ Params: { id: string } }>,
     reply: FastifyReply,
@@ -1057,7 +1091,7 @@ export function registerTransferRoutes(app: FastifyInstance, deps: ServerDeps): 
   app.get("/v1/transfers/:id", getTransferById);
   app.get("/api/v1/transfers/:id", getTransferById);
 
-  // 3. List transfers with filtering
+  // 6. List transfers with filtering
   app.get(
     "/v1/transfers",
     async (
@@ -1220,94 +1254,6 @@ export function registerTransferRoutes(app: FastifyInstance, deps: ServerDeps): 
             ...(cursor === undefined ? { offset: parsedOffset } : {}),
             count: rows.length,
             nextCursor,
-          },
-          version,
-        ),
-      );
-    },
-  );
-
-  // 5. Read-only CCTP attestation timeline summary
-  app.get<{ Params: { id: string } }>(
-    "/v1/transfers/:id/cctp-timeline",
-    async (request, reply) => {
-      const version = negotiateSchemaVersion(request, reply);
-      if (version === null) return;
-      const transferId = request.params.id;
-      if (!/^[1-9][0-9]{0,18}$/.test(transferId) || BigInt(transferId) > 9223372036854775807n) {
-        return reply.code(400).send({
-          error: "invalid_transfer_id",
-          message: "transfer id must be a positive database identifier",
-        });
-      }
-      const { rows: transfers } = await requestQuery(
-        request,
-        db,
-        `SELECT id, route FROM outbound_transfer WHERE id = $1 LIMIT 1`,
-        [transferId],
-      );
-      const transfer = transfers[0];
-      if (transfer === undefined) {
-        return reply.code(404).send({
-          error: "not_found",
-          message: `no transfer found with id ${transferId}`,
-        });
-      }
-      if (integer(transfer, "route") !== RouteKind.Cctp) {
-        return reply.send(
-          withSchemaMetadata(
-            {
-              transferId: text(transfer, "id"),
-              applicable: false,
-              timeline: null,
-            },
-            version,
-          ),
-        );
-      }
-
-      const [{ rows: attestationRows }, { rows: evidenceRows }] = await Promise.all([
-        requestQuery(
-          request,
-          db,
-          `SELECT cctp_message_versions FROM rail_attestation WHERE transfer_id = $1 LIMIT 1`,
-          [transferId],
-        ),
-        requestQuery(
-          request,
-          db,
-          `SELECT message_nonce, message_digest, verified_at, status
-             FROM cctp_delivery_evidence
-            WHERE transfer_id = $1 AND status = 'canonical'
-            ORDER BY verified_at DESC, id DESC
-            LIMIT 1`,
-          [transferId],
-        ),
-      ]);
-
-      const rawVersions = attestationRows[0]?.cctp_message_versions;
-      const observations: readonly CctpAttestationTimelineObservationInput[] = Array.isArray(
-        rawVersions,
-      )
-        ? (rawVersions as readonly CctpAttestationTimelineObservationInput[])
-        : [];
-      const evidence = evidenceRows[0];
-      const verifiedEvidence =
-        evidence === undefined
-          ? null
-          : {
-              messageNonce: text(evidence, "message_nonce"),
-              messageDigest: text(evidence, "message_digest"),
-              verifiedAt: timestampOrNull(evidence, "verified_at"),
-              status: text(evidence, "status"),
-            };
-
-      return reply.send(
-        withSchemaMetadata(
-          {
-            transferId: text(transfer, "id"),
-            applicable: true,
-            timeline: summarizeCctpAttestationTimeline(observations, verifiedEvidence),
           },
           version,
         ),
