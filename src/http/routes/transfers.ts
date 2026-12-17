@@ -367,6 +367,8 @@ const TRANSFER_QUERY = `
       )))
 `;
 
+const DESTINATION_TX_LOOKUP_LIMIT = 100;
+
 function cctpFailureValue(value: string | null): CctpVerificationFailure | null {
   return CCTP_VERIFICATION_FAILURES.find((failure) => failure === value) ?? null;
 }
@@ -467,7 +469,41 @@ export function registerTransferRoutes(app: FastifyInstance, deps: ServerDeps): 
     },
   );
 
-  // 3. SSE live stream endpoint
+  // 3. Reverse lookup by a verified destination transaction proof
+  app.get(
+    "/v1/transfers/by-destination-tx/:destinationChain/:txHash",
+    async (
+      request: FastifyRequest<{
+        Params: { destinationChain: string; txHash: string };
+      }>,
+      reply: FastifyReply,
+    ) => {
+      const { destinationChain, txHash } = request.params;
+      const { rows } = await db.query(
+        `SELECT DISTINCT transfer_rows.*
+           FROM (${TRANSFER_QUERY}) AS transfer_rows
+          WHERE transfer_rows.destination_chain = $1
+            AND transfer_rows.destination_tx = $2
+          ORDER BY transfer_rows.id DESC
+          LIMIT $3`,
+        [destinationChain, txHash, DESTINATION_TX_LOOKUP_LIMIT + 1],
+      );
+      const truncated = rows.length > DESTINATION_TX_LOOKUP_LIMIT;
+      const transfers = rows
+        .slice(0, DESTINATION_TX_LOOKUP_LIMIT)
+        .map((row) => formatRow(row, deps.config));
+
+      reply.header("Cache-Control", LIST_CACHE_CONTROL);
+      return reply.send({
+        transfers,
+        limit: DESTINATION_TX_LOOKUP_LIMIT,
+        count: transfers.length,
+        truncated,
+      });
+    },
+  );
+
+  // 4. SSE live stream endpoint
   const handleStream = async (
     request: FastifyRequest<{
       Params: { id: string };
@@ -576,7 +612,7 @@ export function registerTransferRoutes(app: FastifyInstance, deps: ServerDeps): 
   app.get("/v1/transfers/:id/stream", handleStream);
   app.get("/api/v1/transfers/:id/stream", handleStream);
 
-  // 4. Look up by ID
+  // 5. Look up by ID
   const getTransferById = async (
     request: FastifyRequest<{ Params: { id: string } }>,
     reply: FastifyReply,
@@ -595,7 +631,7 @@ export function registerTransferRoutes(app: FastifyInstance, deps: ServerDeps): 
   app.get("/v1/transfers/:id", getTransferById);
   app.get("/api/v1/transfers/:id", getTransferById);
 
-  // 3. List transfers with filtering
+  // 6. List transfers with filtering
   app.get(
     "/v1/transfers",
     async (

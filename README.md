@@ -90,6 +90,7 @@ One process serializes its Stellar submissions to avoid sequence conflicts. Run 
 - `GET /health`, `GET /ready`
 - `GET /v1/transfers`, with sender/recipient/chain/route/search/limit/offset filters; add `projection=summary` for an ID, net amount, lifecycle status and timestamps only
 - `GET /v1/transfers/by-tx/:txHash`, `GET /v1/transfers/:originChain/:nonce`
+- `GET /v1/transfers/by-destination-tx/:destinationChain/:txHash` returns up to 100 distinct transfers backed by verified destination proof records; `truncated` indicates additional matches
 - `GET /v1/claims`, `GET /v1/claims/:chain/:claimId`
 - `GET /v1/routes/health`, `GET /v1/metrics`
 
