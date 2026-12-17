@@ -26,6 +26,7 @@ import {
   worstOf,
 } from "../../runtime/readiness.js";
 import { sanitizeDiagnosticText } from "../../logging/logger.js";
+import { sanitizeBuildRevision } from "../../config/build-revision.js";
 
 const LIVENESS_MEANING =
   "This process is running and answering. It says nothing about Postgres or the chains. Use /ready for that.";
@@ -47,6 +48,7 @@ export function registerHealthRoutes(app: FastifyInstance, deps: ServerDeps): vo
     deploymentEnvironment: deps.config.deploymentEnvironment,
     databaseEnvironment: deps.config.databaseEnvironment,
     databaseRole: deps.config.databaseRole,
+    buildRevision: sanitizeBuildRevision(deps.config.buildRevision),
     uptimeSeconds: Math.floor((Date.now() - startedAt.getTime()) / 1000),
     configDigest: deps.config.configDigest,
     configProvenance: deps.config.configProvenance,
