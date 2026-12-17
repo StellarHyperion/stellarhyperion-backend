@@ -19,7 +19,13 @@ import { join } from "node:path";
 import { encodeEventTopics, encodeAbiParameters, type AbiEvent, type Hex } from "viem";
 import { hyperionRouterAbi } from "@hyperion/protocol/abi";
 
-import type { BlockStamp, EvmClient, LogQuery, RawEvmLog } from "../src/chains/evm/client.js";
+import type {
+  BlockStamp,
+  EvmClient,
+  EvmTransactionReceipt,
+  LogQuery,
+  RawEvmLog,
+} from "../src/chains/evm/client.js";
 import { FIXTURES_DIR } from "./helpers.js";
 
 interface CapturedFixture {
@@ -77,6 +83,8 @@ export interface FakeEvmClientOptions {
   readonly chainId?: number;
   /** Blocks the node no longer has, which is how a vanished block is expressed. */
   readonly missing?: readonly bigint[];
+  /** Explicit receipts by transaction hash, supplementing logs in ANVIL_HISTORY. */
+  readonly receipts?: Readonly<Record<string, bigint>>;
 }
 
 export class FakeEvmClient implements EvmClient {
@@ -92,6 +100,7 @@ export class FakeEvmClient implements EvmClient {
   private reorgFrom: bigint | null = null;
   private epoch = 0;
   private readonly chain: number;
+  private readonly receipts = new Map<string, EvmTransactionReceipt>();
 
   constructor(options: FakeEvmClientOptions = {}) {
     this.chain = options.chainId ?? captured.chainId;
@@ -100,6 +109,12 @@ export class FakeEvmClient implements EvmClient {
       options.head ??
       this.log.reduce((max, entry) => (entry.blockNumber > max ? entry.blockNumber : max), 0n) + 1n;
     for (const block of options.missing ?? []) this.missing.add(block);
+    for (const [hash, blockNumber] of Object.entries(options.receipts ?? {})) {
+      this.receipts.set(hash.toLowerCase(), {
+        transactionHash: hash as Hex,
+        blockNumber,
+      });
+    }
   }
 
   get latest(): bigint {
@@ -133,6 +148,19 @@ export class FakeEvmClient implements EvmClient {
   chainId(): Promise<number> {
     this.chainIdCalls += 1;
     return Promise.resolve(this.chain);
+  }
+
+  transactionReceipt(hash: Hex): Promise<EvmTransactionReceipt | null> {
+    const explicit = this.receipts.get(hash.toLowerCase());
+    if (explicit !== undefined) return Promise.resolve(explicit);
+    const match = this.log.find(
+      (entry) => entry.transactionHash.toLowerCase() === hash.toLowerCase(),
+    );
+    return Promise.resolve(
+      match === undefined
+        ? null
+        : { transactionHash: match.transactionHash, blockNumber: match.blockNumber },
+    );
   }
 
   blockNumber(): Promise<bigint> {
