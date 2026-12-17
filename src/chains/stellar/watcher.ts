@@ -44,7 +44,9 @@ import {
   SCAN_WINDOW_LEDGERS,
   type AdaptiveWindowConfig,
   DEFAULT_ADAPTIVE_WINDOW_CONFIG,
-  nextScanWindowLedgers,
+  evaluateScanWindowAdjustment,
+  type ScanWindowAdjustmentDirection,
+  type ScanWindowAdjustmentReason,
   validateScanPage,
 } from "./cursor.js";
 import { decodeStellarEvent, type RawStellarEvent, type StellarEvent } from "./events.js";
@@ -166,9 +168,50 @@ export interface WatcherProgress {
   readonly at: Date;
 }
 
+export interface ScanWindowMetrics {
+  readonly currentLedgers: number;
+  readonly adjustments: {
+    readonly grow: {
+      readonly sparse_fast: number;
+    };
+    readonly shrink: {
+      readonly density_pressure: number;
+      readonly provider_timeout: number;
+    };
+  };
+  readonly lastAdjustment: {
+    readonly direction: ScanWindowAdjustmentDirection;
+    readonly reason: ScanWindowAdjustmentReason;
+    readonly fromLedgers: number;
+    readonly toLedgers: number;
+  } | null;
+}
+
+export type ProviderContinuityState =
+  | "unknown"
+  | "continuous"
+  | "historical_ledgers_unavailable"
+  | "head_read_timeout";
+
+export interface ProviderContinuityReport {
+  readonly chainKey: string;
+  readonly state: ProviderContinuityState;
+  readonly historicalLedgersUnavailable: boolean;
+  readonly headReadTimedOut: boolean;
+  readonly openGapCount: number;
+  readonly retainedHistory: RetainedHistoryWindow | null;
+  readonly detail: string;
+  readonly observedAt: Date | null;
+}
+
 export class StellarWatcher {
   private lastProgress: WatcherProgress | null = null;
   private scanWindowLedgers: number;
+  private readonly windowAdjustmentCounts = {
+    grow: { sparse_fast: 0 },
+    shrink: { density_pressure: 0, provider_timeout: 0 },
+  };
+  private lastWindowAdjustment: ScanWindowMetrics["lastAdjustment"] = null;
   private readonly reportedReplacements = new Set<string>();
   private readonly progressJournals: ScanProgressJournal[] = [];
   private readonly recordedConflicts: EventIdentityConflict[] = [];
@@ -176,6 +219,14 @@ export class StellarWatcher {
   private draining = false;
   private inFlightTick: Promise<boolean> | null = null;
   private lastRetainedHistory: RetainedHistoryWindow | null = null;
+  private headReadTimedOut = false;
+  private retentionRangeRefused = false;
+  private lastContinuityObservedAt: Date | null = null;
+  private lastContinuityKind:
+    | "continuous"
+    | "historical_ledgers_unavailable"
+    | "head_read_timeout"
+    | null = null;
 
   private openGapCount = 0;
   private readonly ownerId: string;
@@ -210,6 +261,17 @@ export class StellarWatcher {
 
   get windowLedgers(): number {
     return this.scanWindowLedgers;
+  }
+
+  get windowMetrics(): ScanWindowMetrics {
+    return {
+      currentLedgers: this.scanWindowLedgers,
+      adjustments: {
+        grow: { ...this.windowAdjustmentCounts.grow },
+        shrink: { ...this.windowAdjustmentCounts.shrink },
+      },
+      lastAdjustment: this.lastWindowAdjustment,
+    };
   }
 
   get name(): string {
@@ -294,6 +356,26 @@ export class StellarWatcher {
     }
   }
 
+  private recordWindowAdjustment(
+    fromLedgers: number,
+    toLedgers: number,
+    direction: ScanWindowAdjustmentDirection,
+    reason: ScanWindowAdjustmentReason,
+  ): void {
+    if (direction === "grow") {
+      this.windowAdjustmentCounts.grow.sparse_fast += 1;
+    } else if (reason === "density_pressure") {
+      this.windowAdjustmentCounts.shrink.density_pressure += 1;
+    } else {
+      this.windowAdjustmentCounts.shrink.provider_timeout += 1;
+    }
+    this.lastWindowAdjustment = { direction, reason, fromLedgers, toLedgers };
+    this.options.logger.debug(
+      { chain: this.options.chainKey, direction, reason, fromLedgers, toLedgers },
+      "adjusted stellar catch-up scan window",
+    );
+  }
+
   async release(): Promise<boolean> {
     return releaseLease(this.options.db, {
       chainKey: this.options.chainKey,
@@ -343,6 +425,47 @@ export class StellarWatcher {
       name: this.name,
       state: "ready",
       detail: `current at ledger ${String(progress.ledger)}`,
+    };
+  }
+
+  /**
+   * Report live RPC provider continuity separately from watcher readiness.
+   *
+   * Distinguishes unavailable historical ledgers (retention window moved past the cursor) from
+   * transient timeouts reading the current head, without altering `readiness()` policy.
+   */
+  providerContinuity(): ProviderContinuityReport {
+    const historicalLedgersUnavailable = this.retentionRangeRefused || this.openGapCount > 0;
+    const headReadTimedOut = this.headReadTimedOut;
+    let state: ProviderContinuityState;
+    let detail: string;
+
+    if (this.lastContinuityKind === null && !historicalLedgersUnavailable) {
+      state = "unknown";
+      detail = "has not queried the live RPC yet";
+    } else if (this.lastContinuityKind === "head_read_timeout" || (headReadTimedOut && !historicalLedgersUnavailable)) {
+      state = "head_read_timeout";
+      detail = "timed out reading the current head from the live RPC";
+    } else if (historicalLedgersUnavailable) {
+      state = "historical_ledgers_unavailable";
+      detail =
+        this.openGapCount > 0
+          ? `${String(this.openGapCount)} historical ledger gap(s) are unavailable from the live RPC retention window`
+          : "historical ledgers are unavailable from the live RPC retention window";
+    } else {
+      state = "continuous";
+      detail = "retained history covers the active cursor";
+    }
+
+    return {
+      chainKey: this.options.chainKey,
+      state,
+      historicalLedgersUnavailable,
+      headReadTimedOut,
+      openGapCount: this.openGapCount,
+      retainedHistory: this.lastRetainedHistory,
+      detail,
+      observedAt: this.lastContinuityObservedAt,
     };
   }
 
@@ -430,15 +553,20 @@ export class StellarWatcher {
       fetched = scan.events.length;
       requestedTo = computeScanWindowEnd(requestedFrom, fresh, scan.latestLedger);
       this.lastRetainedHistory = retentionWindowOf(scan);
+      this.headReadTimedOut = false;
+      this.lastContinuityObservedAt = new Date();
 
       const hasRetentionGap = scan.oldestLedger > base + 1;
       if (hasRetentionGap) {
+        this.retentionRangeRefused = true;
         // The retention window moved past where we stopped. Anything between the two is gone from
         // this node, and carrying on from the window edge would leave a hole nothing ever reports.
         logger.error(
           { chain: chainKey, from: base + 1, oldestLedger: scan.oldestLedger },
           "fell behind the rpc retention window; ledgers between the cursor and the oldest retained ledger were never read",
         );
+      } else {
+        this.retentionRangeRefused = false;
       }
 
       if (scan.through <= base && scan.events.length === 0) {
@@ -452,6 +580,10 @@ export class StellarWatcher {
           });
         }
         this.openGapCount = await countUnreconciledGaps(db, chainKey, router);
+        this.lastContinuityKind =
+          this.retentionRangeRefused || this.openGapCount > 0
+            ? "historical_ledgers_unavailable"
+            : "continuous";
         // No window crossed and nothing read. Report where we still are so readiness keeps telling
         // the truth about the lag rather than going quiet.
         this.lastProgress = {
@@ -548,6 +680,10 @@ export class StellarWatcher {
         ...durableConflicts.map((row) => row.evidence as EventIdentityConflict),
       );
       this.openGapCount = await countUnreconciledGaps(db, chainKey, router);
+      this.lastContinuityKind =
+        this.retentionRangeRefused || this.openGapCount > 0
+          ? "historical_ledgers_unavailable"
+          : "continuous";
       const behind = Math.max(scan.latestLedger - scan.through, 0);
       this.lastProgress = {
         ledger: scan.through,
@@ -833,6 +969,12 @@ export class StellarWatcher {
       });
 
       this.openGapCount = await countUnreconciledGaps(db, chainKey, router);
+      if (this.openGapCount === 0) {
+        this.retentionRangeRefused = false;
+        if (this.lastContinuityKind === "historical_ledgers_unavailable") {
+          this.lastContinuityKind = this.headReadTimedOut ? "head_read_timeout" : "continuous";
+        }
+      }
       return this.openGapCount > 0 || !reconciled;
     } finally {
       if (this.options.releaseLeaseOnTick) {
@@ -886,7 +1028,19 @@ export class StellarWatcher {
         limit: pageSize,
       };
       const startedAt = performance.now();
-      const page = await this.fetch(query, base, signal);
+      let page;
+      try {
+        page = await this.fetch(query, base, signal);
+      } catch (error) {
+        if (!signal.aborted && !this.draining && isProviderTimeoutError(error)) {
+          const shrunk = Math.max(windowConfig.minLedgers, Math.floor(requestedWindow / 2));
+          this.scanWindowLedgers = shrunk;
+          if (shrunk < requestedWindow) {
+            this.recordWindowAdjustment(requestedWindow, shrunk, "shrink", "provider_timeout");
+          }
+        }
+        throw error;
+      }
       const validated = validateScanPage({
         events: page.events,
         cursor: page.cursor,
@@ -896,7 +1050,7 @@ export class StellarWatcher {
         requestStartLedger: pagination.startLedger,
         requestEndLedger: endLedger,
       });
-      this.scanWindowLedgers = nextScanWindowLedgers(
+      const adjustment = evaluateScanWindowAdjustment(
         {
           currentLedgers: requestedWindow,
           eventCount: page.events.length,
@@ -905,6 +1059,15 @@ export class StellarWatcher {
         },
         windowConfig,
       );
+      this.scanWindowLedgers = adjustment.ledgers;
+      if (adjustment.direction !== null && adjustment.reason !== null) {
+        this.recordWindowAdjustment(
+          requestedWindow,
+          adjustment.ledgers,
+          adjustment.direction,
+          adjustment.reason,
+        );
+      }
       pages += 1;
       events.push(...(page.events as readonly RawStellarEvent[]));
       latestLedger = page.latestLedger;
@@ -1154,6 +1317,9 @@ export class StellarWatcher {
       return await this.options.rpc.events(query, signal);
     } catch (error) {
       if (error instanceof StellarRpcError && !error.retryable) {
+        this.retentionRangeRefused = true;
+        this.lastContinuityObservedAt = new Date();
+        this.lastContinuityKind = "historical_ledgers_unavailable";
         const range = parseLedgerRangeError(error.message);
         if (range !== null && range.oldestLedger > base + 1) {
           await recordHistoryGap(this.options.db, {
@@ -1174,6 +1340,14 @@ export class StellarWatcher {
         this.options.logger.error(
           { chain: this.options.chainKey, retryable: error.retryable },
           "the rpc refused this range permanently; the watcher cannot close this gap from here",
+        );
+      } else if (!signal.aborted && !this.draining && isProviderTimeoutError(error)) {
+        this.headReadTimedOut = true;
+        this.lastContinuityObservedAt = new Date();
+        this.lastContinuityKind = "head_read_timeout";
+        this.options.logger.warn(
+          { chain: this.options.chainKey },
+          "timed out reading the current head from the live stellar rpc",
         );
       }
       throw error;
@@ -1258,4 +1432,12 @@ export class StellarWatcher {
 /** A compile time exhaustiveness check. The runtime throw is a formality. */
 function assertNever(value: never): never {
   throw new Error(`unhandled event kind: ${JSON.stringify(value)}`);
+}
+
+function isProviderTimeoutError(error: unknown): boolean {
+  if (error instanceof Error && error.name === "TimeoutError") return true;
+  if (error instanceof StellarRpcError && error.retryable) {
+    return /timeout|timed out|aborted/i.test(error.message);
+  }
+  return false;
 }

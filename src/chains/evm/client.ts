@@ -238,6 +238,11 @@ export interface BlockStamp {
   readonly timestamp: bigint;
 }
 
+export interface EvmTransactionReceipt {
+  readonly transactionHash: Hex;
+  readonly blockNumber: bigint;
+}
+
 export interface LogQuery {
   readonly address: Hex;
   readonly fromBlock: bigint;
@@ -268,6 +273,8 @@ export interface EvmClient {
   logs(query: LogQuery, signal?: AbortSignal): Promise<readonly RawEvmLog[]>;
   /** Hash and timestamp for each block asked for. A block missing from the map is gone. */
   blocks(numbers: readonly bigint[], signal?: AbortSignal): Promise<Map<bigint, BlockStamp>>;
+  /** Optional transaction receipt lookup for read-only neighborhood backfill previews. */
+  transactionReceipt?(hash: Hex, signal?: AbortSignal): Promise<EvmTransactionReceipt | null>;
 }
 
 export interface ViemClientOptions {
