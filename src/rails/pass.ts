@@ -764,9 +764,7 @@ export class RailPass {
         if (this.circuits.allow(verificationKey)) {
           try {
             const its =
-              report.execution ||
-              report.forwardTxHash ||
-              transfer.route === RouteKind.AxelarIts
+              report.execution || report.forwardTxHash || transfer.route === RouteKind.AxelarIts
                 ? await abortable(
                     verifyItsDelivery(
                       this.options.config,
