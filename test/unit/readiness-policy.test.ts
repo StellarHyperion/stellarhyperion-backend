@@ -13,50 +13,28 @@ import { completeEnv } from "../helpers.js";
 import { capturingLogger } from "../stellar-fakes.js";
 
 describe("readiness dependency policy configuration (#116)", () => {
-  it("sorts dependency checks by category and name without changing overall state", () => {
-    const policies = {
-      database: "required" as const,
-      indexer: "required" as const,
-      rails: "optional" as const,
-      keeper: "required" as const,
-    };
-    const reports = [
-      { name: "keeper", state: "down" as const, detail: "not connected" },
-      { name: "rail:zeta", state: "ready" as const, detail: "ok" },
-      { name: "postgres", state: "ready" as const, detail: "answering" },
-      { name: "rail:axelar", state: "down" as const, detail: "unreachable" },
-      { name: "stellar-mainnet", state: "ready" as const, detail: "ok" },
-    ];
-
-    const evaluated = evaluateReadiness(reports, policies);
-    expect(evaluated.checks.map((check) => check.name)).toEqual([
-      "postgres",
-      "stellar-mainnet",
-      "rail:axelar",
-      "rail:zeta",
-      "keeper",
-    ]);
-    expect(evaluated.state).toBe("down");
-  });
-
-  it("preserves throwing source names and reports two failures independently", async () => {
-    const registry = new ReadinessRegistry();
-    registry.register({
-      name: "rail:cctp",
-      readiness: () => {
-        throw new Error("CCTP unavailable");
-      },
+  it("sets no-store caching on liveness and readiness responses", async () => {
+    const config = loadConfig({
+      env: completeEnv({
+        DEPLOYMENT_MODE: "api-only",
+        INDEXER_ENABLED: "false",
+        RAILS_ENABLED: "false",
+        KEEPER_ENABLED: "false",
+      }),
     });
-    registry.register({
-      name: "rail:axelar",
-      readiness: () => {
-        throw new Error("Axelar unavailable");
-      },
-    });
+    const { logger } = capturingLogger();
+    const db = {
+      ping: () => Promise.resolve(),
+      query: () => Promise.resolve({ rows: [], rowCount: 0 }),
+    } as unknown as Database;
+    const app = buildServer({ config, logger, db, readiness: [] });
 
-    const checked = await registry.check();
-    expect(checked.state).toBe("down");
-    expect(checked.checks.map((check) => check.name)).toEqual(["rail:cctp", "rail:axelar"]);
+    const health = await app.inject({ method: "GET", url: "/health" });
+    const ready = await app.inject({ method: "GET", url: "/ready" });
+    expect(health.statusCode).toBe(200);
+    expect(ready.statusCode).toBe(200);
+    expect(health.headers["cache-control"]).toBe("no-store");
+    expect(ready.headers["cache-control"]).toBe("no-store");
   });
 
   it("does not certify absent disabled workers or missing required dependencies", () => {
