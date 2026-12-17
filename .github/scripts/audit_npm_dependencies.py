@@ -17,6 +17,7 @@ from pathlib import Path
 
 
 SEVERITIES = {"info": 0, "low": 1, "moderate": 2, "high": 3, "critical": 4}
+GITHUB_SEVERITIES = {**SEVERITIES, "medium": SEVERITIES["moderate"]}
 ADVISORY_URL = re.compile(r"https://github\.com/advisories/(GHSA-[a-z0-9]{4}-[a-z0-9]{4}-[a-z0-9]{4})")
 
 
@@ -81,7 +82,7 @@ def evaluate(report, fetch=github_advisory):
                 record = fetch(ghsa)
                 if not isinstance(record, dict) or record.get("ghsa_id") != ghsa:
                     raise AuditError("Canonical advisory identity mismatch: " + ghsa)
-                if "withdrawn_at" not in record or record.get("severity") not in SEVERITIES:
+                if "withdrawn_at" not in record or record.get("severity") not in GITHUB_SEVERITIES:
                     raise AuditError("Incomplete canonical advisory: " + ghsa)
                 date = record["withdrawn_at"]
                 if date is not None:
@@ -94,7 +95,7 @@ def evaluate(report, fetch=github_advisory):
                     withdrawn.add(ghsa)
                 canonical[ghsa] = record
             if ghsa not in withdrawn:
-                severity = max(SEVERITIES[advisory["severity"]], SEVERITIES[canonical[ghsa]["severity"]])
+                severity = max(SEVERITIES[advisory["severity"]], GITHUB_SEVERITIES[canonical[ghsa]["severity"]])
                 active[ghsa] = max(active.get(ghsa, 0), severity)
 
     if vulnerabilities and not canonical:
