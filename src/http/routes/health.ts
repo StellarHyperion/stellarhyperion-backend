@@ -16,6 +16,7 @@
 import type { FastifyInstance } from "fastify";
 
 import type { ServerDeps } from "../server.js";
+import { API_READ_TABLES } from "../../db/policy.js";
 import type { ReadinessReport, WorkerHeartbeatRecord } from "../../runtime/readiness.js";
 import { readWorkerRuns } from "../../runtime/worker-runs.js";
 import {
@@ -170,7 +171,35 @@ function checkDatabaseOnce(deps: ServerDeps): Promise<ReadinessReport> {
 
 async function checkDatabase(deps: ServerDeps): Promise<ReadinessReport> {
   try {
-    await deps.db.ping();
+    if (deps.config.databaseRole === "read-only") {
+      const { rows } = await deps.db.query(
+        `SELECT name
+           FROM unnest($1::text[]) AS required(name)
+          WHERE to_regclass('public.' || name) IS NULL
+             OR NOT coalesce(
+               has_table_privilege(
+                 current_user,
+                 to_regclass('public.' || name),
+                 'SELECT'
+               ),
+               false
+             )
+          ORDER BY name
+          LIMIT 1`,
+        [API_READ_TABLES],
+        { workload: "health" },
+      );
+      const missing = rows[0]?.name;
+      if (typeof missing === "string") {
+        return {
+          name: "postgres",
+          state: "down",
+          detail: `required read capability unavailable for public.${missing}`,
+        };
+      }
+    } else {
+      await deps.db.ping();
+    }
     return { name: "postgres", state: "ready", detail: "answering" };
   } catch (error) {
     // The message is from pg and can name a host and a database but never a password, because
