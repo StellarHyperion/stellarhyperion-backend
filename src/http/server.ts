@@ -98,7 +98,7 @@ export interface ServerDeps {
   readonly bullmqWorkers?: readonly BullMQWorkerState[];
   /** Everything with an opinion about whether this process can do its job. */
   readonly readiness: readonly ReadinessSource[];
-  /** Set at boot so `/health` can report how long the process has been up. */
+  /** Wall-clock boot time for metrics; `/health` uses monotonic process uptime. */
   readonly startedAt?: Date;
   /** Explicit proxy trust policy; defaults to `false` so unvalidated forwarded headers are ignored. */
   readonly trustProxy?: boolean | string | string[];

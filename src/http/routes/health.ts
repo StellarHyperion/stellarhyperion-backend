@@ -37,8 +37,6 @@ const READINESS_MEANING =
   "This process can do its job: Postgres and Redis answer and every watcher is current. A 503 here means take this replica out of rotation, not restart it.";
 
 export function registerHealthRoutes(app: FastifyInstance, deps: ServerDeps): void {
-  const startedAt = deps.startedAt ?? new Date();
-
   app.get("/health", (_request, reply) =>
     reply.header("Cache-Control", "no-store").send({
       status: "ok",
@@ -48,7 +46,7 @@ export function registerHealthRoutes(app: FastifyInstance, deps: ServerDeps): vo
       deploymentEnvironment: deps.config.deploymentEnvironment,
       databaseEnvironment: deps.config.databaseEnvironment,
       databaseRole: deps.config.databaseRole,
-      uptimeSeconds: Math.floor((Date.now() - startedAt.getTime()) / 1000),
+      uptimeSeconds: Math.floor(process.uptime()),
       configDigest: deps.config.configDigest,
       configProvenance: deps.config.configProvenance,
     }),
