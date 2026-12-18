@@ -84,6 +84,16 @@ function cursorRow(
   };
 }
 
+function retainCheckpoint(db: RecordingDb, client: FakeEvmClient, block: bigint): void {
+  db.evmBlockCheckpoints.push({
+    chain_key: CHAIN,
+    contract: ANVIL_ROUTER.toLowerCase(),
+    deployment_revision: 1,
+    block_number: block.toString(),
+    block_hash: client.stampFor(block).hash,
+  });
+}
+
 /** Cursor writes, read back from the parameters rather than from the watcher's own cache. */
 function rawCursorWrites(db: RecordingDb) {
   return db.queries.filter(
@@ -260,21 +270,50 @@ describe("the line it will not read past", () => {
 });
 
 describe("when the chain changes its mind", () => {
-  it("notices the cursor block has a different hash and winds back by the reorg depth", async () => {
+  it("rewinds to the latest retained checkpoint that remains canonical", async () => {
     const client = new FakeEvmClient({ head: 60n });
     const { watcher, db, lines } = harness({ client, confirmations: 3, reorgDepth: 5 });
     // A cursor written for a hash the chain no longer agrees with.
     db.cursorRow = cursorRow(40n, "0xdeadbeef");
+    retainCheckpoint(db, client, 35n);
 
     await watcher.tick(AbortSignal.timeout(5_000));
 
-    // 40 - 5 + 1, so the five blocks around the fork are read again.
+    // The verified block 35 survives; the watcher replays from the next block.
     expect(client.logQueries[0]?.fromBlock).toBe(36n);
     expect(
       lines.some(
-        (line) => line.level === "50" && line.message.includes("reorg past the confirmation depth"),
+        (line) => line.level === "50" && line.message.includes("bounded range"),
       ),
     ).toBe(true);
+  });
+
+  it("recovers past the configured reorg depth using a deeper canonical checkpoint", async () => {
+    const client = new FakeEvmClient({ head: 60n });
+    const { watcher, db } = harness({ client, confirmations: 3, reorgDepth: 5 });
+    db.cursorRow = cursorRow(40n, "0xdeadbeef");
+    retainCheckpoint(db, client, 10n);
+    client.reorg(20n, []);
+
+    await watcher.tick(AbortSignal.timeout(5_000));
+
+    expect(client.logQueries[0]?.fromBlock).toBe(11n);
+    expect(db.matching("block_number >= $4")[0]?.params[3]).toBe("11");
+    expect(watcher.readiness().state).toBe("ready");
+  });
+
+  it("keeps readiness down when the reorg range exceeds the automatic recovery limit", async () => {
+    const position = ANVIL_START_BLOCK + 10_001n;
+    const { watcher, db } = harness({ head: position + 3n });
+    db.cursorRow = cursorRow(position, "0xdeadbeef");
+
+    await expect(watcher.tick(AbortSignal.timeout(5_000))).rejects.toThrow(
+      "operator recovery required",
+    );
+
+    expect(watcher.recoveryPending).toBe(true);
+    expect(watcher.readiness()).toMatchObject({ state: "down" });
+    expect(cursorWrites(db)).toEqual([]);
   });
 
   it("treats a block the node has forgotten as a reorg rather than as an error", async () => {
@@ -285,6 +324,7 @@ describe("when the chain changes its mind", () => {
     client.forget(40n);
     const { watcher, db, lines } = harness({ client, confirmations: 3, reorgDepth: 5 });
     db.cursorRow = cursorRow(40n, "0x1234");
+    retainCheckpoint(db, client, 35n);
 
     await watcher.tick(AbortSignal.timeout(5_000));
 
@@ -300,7 +340,7 @@ describe("when the chain changes its mind", () => {
       "replacement write failed",
     );
     expect(watcher.recoveryPending).toBe(true);
-    expect(watcher.readiness()).toMatchObject({ state: "degraded" });
+    expect(watcher.readiness()).toMatchObject({ state: "down" });
     expect(db.commits).toHaveLength(0);
     expect(db.cursorRow.last_processed).toBe("40");
     db.failInTransaction = null;
@@ -508,7 +548,7 @@ describe("what the watcher says about itself", () => {
     expect(report.detail).toMatch(/\d+ blocks behind/);
   });
 
-  it("never reports down, so one unreachable chain does not take the replica out of rotation", async () => {
+  it("does not report down merely because a provider is unreachable", async () => {
     const { watcher } = harness({ head: 60n, confirmations: 3 });
     await watcher.tick(AbortSignal.timeout(5_000)).catch(() => undefined);
     expect(watcher.readiness().state).not.toBe("down");
@@ -930,18 +970,18 @@ describe("RPC endpoint failover", () => {
     const restarted = harness({ client, db: first.db, confirmations: 0 });
     await restarted.watcher.tick(AbortSignal.timeout(5_000));
     expect(client.stampFor(head).hash).not.toBe(original);
-    expect(client.logQueries[1]?.fromBlock).toBe(head - 4n);
+    expect(client.logQueries[1]?.fromBlock).toBe(ANVIL_START_BLOCK);
     expect(restarted.watcher.progress?.reorgs).toBe(1);
     expect(restarted.db.matching("block_number >= $4")[0]?.params).toEqual([
       CHAIN,
       ANVIL_ROUTER.toLowerCase(),
       1,
-      (head - 4n).toString(),
+      ANVIL_START_BLOCK.toString(),
     ]);
     expect(cursorWrites(restarted.db).at(-1)).toEqual({
-      block: head + 1n,
+      block: head,
       family: "evm",
-      hash: client.stampFor(head + 1n).hash,
+      hash: client.stampFor(head).hash,
     });
   });
 
