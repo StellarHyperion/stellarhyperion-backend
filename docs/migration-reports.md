@@ -14,6 +14,14 @@ order and SQL relation references found in those files. Relations not created by
 checked-in migrations are reported as `unresolvedRelations` (not inferred from a
 live database/catalog).
 
+`migrations-manifest.json` records the sha256 digest of every packaged SQL file in
+`migrations/`, in deterministic file-name order, plus a digest of those entries.
+After building, `npm run migration:manifest` regenerates it and
+`npm run migration:manifest:check` verifies it without a database connection. CI runs
+the check: a changed historical migration fails with the file name and both digests,
+and the manifest diff shows the changed digest for that file. Schema admission also
+refuses to start when the packaged SQL files do not match the manifest.
+
 Record an operator-verified backup in `migration_backup_boundary` before maintenance.
 `HYPERION_MIGRATION_BACKUP_ID` selects a specific recorded boundary. Destructive
 rollback SQL, unknown statements, and migrations without executable rollback SQL

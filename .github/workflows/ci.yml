@@ -94,6 +94,9 @@ jobs:
       - name: Build distribution
         run: npm run build
 
+      - name: Verify migration checksum manifest
+        run: npm run migration:manifest:check
+
       - name: Run database migrations against test database
         env:
           DATABASE_URL: postgres://hyperion:hyperion-local-only@localhost:5432/hyperion_test
