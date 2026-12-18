@@ -6,6 +6,7 @@ import { createHash } from "node:crypto";
 import type { Transactional } from "../db/pool.js";
 import { bigintOf, integer, text, textOrNull, timestamp, timestampOrNull } from "../db/rows.js";
 import { CCTP_VERIFICATION_FAILURES } from "./types.js";
+import { parseVerificationDiagnostics } from "./axelar/events.js";
 import type {
   AttestationStatus,
   BacklogCandidate,
@@ -101,6 +102,7 @@ const CLASSIFIED = `
            a.rail_reference,
            a.attested_at,
            a.last_checked_at,
+           a.diagnostics,
            a.updated_at AS attestation_updated_at,
            COALESCE(a.check_failures, 0) AS check_failures,
            COALESCE(a.retry_attempts, 0) AS retry_attempts,
@@ -355,7 +357,7 @@ export async function inspectRailBacklog(
        SELECT id::text AS id_text, route, origin_chain, destination_chain, nonce_text,
               gross_amount_text, fee_text, net_amount_text, origin_block_text, origin_tx,
               observed_at, observed_at_cursor, attestation_status, rail_status, verification_failure, rail_reference,
-              attested_at, last_checked_at, attestation_updated_at, check_failures, retry_attempts, retry_class,
+              attested_at, last_checked_at, diagnostics, attestation_updated_at, check_failures, retry_attempts, retry_class,
               next_attempt_at, retry_state, last_error, missing_proof_stage, overdue
          FROM filtered
          ${cursorClause}
@@ -454,6 +456,7 @@ function mapCandidate(
     railReference: sanitizeRailDiagnostic(textOrNull(row, "rail_reference")),
     attestedAt: attestedAt?.toISOString() ?? null,
     lastCheckedAt: lastCheckedAt?.toISOString() ?? null,
+    verificationDiagnostics: parseVerificationDiagnostics(row.diagnostics),
     checkFailures: integer(row, "check_failures"),
     retryAttempts: integer(row, "retry_attempts"),
     retryClass: retryClassValue(textOrNull(row, "retry_class")),
@@ -595,7 +598,7 @@ export function formatBacklogReportText(report: BacklogInspectionReport): string
         .join(", ") || "none"
     }`,
     "",
-    "ID | Route | Destination | Nonce | Net amount | Proof stage | Retry class/state | Age ms | Discovery ms | Receipt ms",
+    "ID | Route | Destination | Nonce | Net amount | Proof stage | Retry class/state | Age ms | Discovery ms | Receipt ms | Last checked | Verification",
   ];
   for (const candidate of report.candidates) {
     lines.push(
@@ -610,6 +613,12 @@ export function formatBacklogReportText(report: BacklogInspectionReport): string
         String(candidate.delays.totalAgeMs),
         candidate.delays.providerDiscoveryDelayMs?.toString() ?? "-",
         candidate.delays.receiptVerificationDelayMs?.toString() ?? "-",
+        candidate.lastCheckedAt ?? "-",
+        candidate.verificationDiagnostics
+          .map(({ category, observed }) =>
+            `${category}: ${observed ?? "unknown"}`.replace(/\|/g, "/"),
+          )
+          .join("; ") || "-",
       ].join(" | "),
     );
   }

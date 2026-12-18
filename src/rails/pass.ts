@@ -757,6 +757,7 @@ export class RailPass {
         signal,
         logger: this.options.logger,
         candidateReceiptCache,
+        observedAt: at,
       };
       const verificationKey = this.verificationCircuitKey(transfer.destinationChain);
       const releaseDestination = await this.acquireDestinationBudget(transfer, signal);
