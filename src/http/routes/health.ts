@@ -36,6 +36,8 @@ const API_READINESS_MEANING =
 const READINESS_MEANING =
   "This process can do its job: Postgres and Redis answer and every watcher is current. A 503 here means take this replica out of rotation, not restart it.";
 
+const inFlightDatabaseChecks = new WeakMap<object, Promise<ReadinessReport>>();
+
 export function registerHealthRoutes(app: FastifyInstance, deps: ServerDeps): void {
   app.get("/health", (_request, reply) =>
     reply.header("Cache-Control", "no-store").send({
@@ -54,7 +56,7 @@ export function registerHealthRoutes(app: FastifyInstance, deps: ServerDeps): vo
 
   app.get("/ready", async (_request, reply) => {
     const apiOnly = deps.config.deploymentMode === "api-only";
-    const dbCheck = await checkDatabase(deps);
+    const dbCheck = await checkDatabaseOnce(deps);
     const checks: ReadinessReport[] = [dbCheck, await checkRedis(deps)];
 
     for (const source of apiOnly ? [] : deps.readiness) {
@@ -147,6 +149,23 @@ export function registerHealthRoutes(app: FastifyInstance, deps: ServerDeps): vo
             }),
       });
   });
+}
+
+function checkDatabaseOnce(deps: ServerDeps): Promise<ReadinessReport> {
+  const existing = inFlightDatabaseChecks.get(deps.db);
+  if (existing !== undefined) {
+    return existing;
+  }
+
+  const check = checkDatabase(deps);
+  inFlightDatabaseChecks.set(deps.db, check);
+  const clear = () => {
+    if (inFlightDatabaseChecks.get(deps.db) === check) {
+      inFlightDatabaseChecks.delete(deps.db);
+    }
+  };
+  void check.then(clear, clear);
+  return check;
 }
 
 async function checkDatabase(deps: ServerDeps): Promise<ReadinessReport> {
