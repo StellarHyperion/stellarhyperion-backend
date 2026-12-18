@@ -31,6 +31,11 @@ import {
   latestStreamTransition,
   StreamCursorError,
 } from "../stream-cursor.js";
+import {
+  isStreamShuttingDown,
+  recordStreamDisconnect,
+  registerActiveStream,
+} from "../stream-disconnect-metrics.js";
 import { integer, integerOrNull, text, textOrNull, timestampOrNull } from "../../db/rows.js";
 import {
   LIST_CACHE_CONTROL,
@@ -788,6 +793,8 @@ export function registerTransferRoutes(app: FastifyInstance, deps: ServerDeps): 
         replay = await readStreamTransitions(reads, id, afterId);
       } catch (error) {
         if (!(error instanceof StreamCursorError)) throw error;
+        // Count invalid/rejected replay cursors only; never label by cursor value.
+        recordStreamDisconnect("invalid_cursor");
         return reply.code(409).send({ error: error.code, message: error.message, resync: true });
       }
     }
@@ -802,31 +809,59 @@ export function registerTransferRoutes(app: FastifyInstance, deps: ServerDeps): 
     });
     let closed = false;
     let polling = false;
+    let disconnectReason: "ordinary_close" | "planned_shutdown" | "backpressure_timeout" | null =
+      null;
     let pollTimer: ReturnType<typeof setInterval> | null = null;
     let heartbeatTimer: ReturnType<typeof setInterval> | null = null;
+    let unregisterActive: (() => void) | null = null;
+    const noteDisconnect = (
+      reason: "ordinary_close" | "planned_shutdown" | "backpressure_timeout",
+    ) => {
+      // Keep the first real reason so cleanup/end doesn't overwrite it.
+      disconnectReason ??= reason;
+    };
     const cleanup = () => {
       if (closed) return;
       closed = true;
       if (pollTimer !== null) clearInterval(pollTimer);
       if (heartbeatTimer !== null) clearInterval(heartbeatTimer);
-      reply.raw.off("close", cleanup);
-      reply.raw.off("error", cleanup);
+      unregisterActive?.();
+      unregisterActive = null;
+      recordStreamDisconnect(
+        disconnectReason ?? (isStreamShuttingDown() ? "planned_shutdown" : "ordinary_close"),
+      );
+      reply.raw.off("close", onClose);
+      reply.raw.off("error", onError);
     };
-    const end = () => {
+    const end = (reason: "ordinary_close" | "planned_shutdown" | "backpressure_timeout") => {
+      noteDisconnect(reason);
       cleanup();
       if (!reply.raw.destroyed && !reply.raw.writableEnded) reply.raw.end();
     };
-    reply.raw.once("close", cleanup);
-    reply.raw.once("error", cleanup);
+    const onClose = () => {
+      noteDisconnect(isStreamShuttingDown() ? "planned_shutdown" : "ordinary_close");
+      cleanup();
+    };
+    const onError = () => {
+      noteDisconnect(isStreamShuttingDown() ? "planned_shutdown" : "ordinary_close");
+      cleanup();
+    };
+    unregisterActive = registerActiveStream({
+      note: noteDisconnect,
+      end: () => end("planned_shutdown"),
+    });
+    reply.raw.once("close", onClose);
+    reply.raw.once("error", onError);
     const write = async (chunk: string) => {
       if (closed || reply.raw.destroyed || reply.raw.writableEnded)
         throw new Error("Stream closed.");
       if (reply.raw.write(chunk)) return;
       await new Promise<void>((resolve, reject) => {
-        const done = (error?: Error) => {
+        const done = (error?: Error, reason?: "backpressure_timeout") => {
           clearTimeout(timer);
           reply.raw.off("drain", drained);
           reply.raw.off("close", disconnected);
+          if (reason) noteDisconnect(reason);
           if (error) reject(error);
           else resolve();
         };
@@ -837,7 +872,7 @@ export function registerTransferRoutes(app: FastifyInstance, deps: ServerDeps): 
           done(new Error("Stream closed."));
         };
         const timer = setTimeout(() => {
-          done(new Error("Stream backpressure exceeded its budget."));
+          done(new Error("Stream backpressure exceeded its budget."), "backpressure_timeout");
         }, PUBLIC_READ_BUDGET_MS);
         reply.raw.once("drain", drained);
         reply.raw.once("close", disconnected);
@@ -868,11 +903,12 @@ export function registerTransferRoutes(app: FastifyInstance, deps: ServerDeps): 
       await event("transfer_update", withSchemaMetadata(initial, version));
       if (isDeliveryFinalized(initial)) {
         await event("complete", withSchemaMetadata(initial, version));
-        end();
+        end("ordinary_close");
         return;
       }
     } catch {
-      end();
+      // write() already classified backpressure_timeout; others default to ordinary/close.
+      end(disconnectReason ?? "ordinary_close");
       return;
     }
     const intervals = transferStreamIntervals(request.query);
@@ -884,7 +920,7 @@ export function registerTransferRoutes(app: FastifyInstance, deps: ServerDeps): 
           await emitTransitions(await readStreamTransitions(reads, id, afterId));
           const current = await queryTransferById(request, id);
           if (current === null) {
-            end();
+            end("ordinary_close");
             return;
           }
           const payload = withSchemaMetadata(current, version);
@@ -895,7 +931,7 @@ export function registerTransferRoutes(app: FastifyInstance, deps: ServerDeps): 
           }
           if (isDeliveryFinalized(current)) {
             await event("complete", payload);
-            end();
+            end("ordinary_close");
           }
         } catch (error) {
           if (error instanceof StreamCursorError) {
@@ -905,7 +941,7 @@ export function registerTransferRoutes(app: FastifyInstance, deps: ServerDeps): 
               /* Connection already closed. */
             }
           }
-          end();
+          end(disconnectReason ?? "ordinary_close");
         } finally {
           polling = false;
         }
@@ -916,7 +952,7 @@ export function registerTransferRoutes(app: FastifyInstance, deps: ServerDeps): 
       polling = true;
       void write(": ping\n\n")
         .catch(() => {
-          end();
+          end(disconnectReason ?? "ordinary_close");
         })
         .finally(() => {
           polling = false;
