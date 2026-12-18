@@ -48,6 +48,15 @@ def state(pr):
             base["sha"], base["ref"], target.get("id"), target.get("full_name"))
 
 
+def completion_state(pr):
+    """Completion identity; the base SHA legitimately advances when a PR merges."""
+    head, base, user = pr["head"], pr["base"], pr["user"]
+    fork, target = head.get("repo") or {}, base.get("repo") or {}
+    return (pr.get("state"), pr.get("merged"), pr.get("merged_at"), pr.get("title"), pr.get("body"),
+            user["login"], user["type"], head["sha"], head["ref"],
+            fork.get("id"), fork.get("full_name"), base["ref"], target.get("id"), target.get("full_name"))
+
+
 def run_matches(pr, run, repository):
     head = pr["head"]
     fork, run_fork = head.get("repo") or {}, run.get("head_repository") or {}
@@ -396,6 +405,7 @@ class IssueCompletion:
     Every real referenced issue must still be assigned to the original PR author,
     even when that author has a maintainer role. Successful current-head PR CI and all
     head checks are required for reconciliation as well as immediate completion.
+    Completed issues carry a comment attributing them to the original PR author.
     Assignees, PR authors and commit history are never modified.
     """
 
@@ -414,6 +424,23 @@ class IssueCompletion:
             if ("pull_request" not in issue
                     and author not in {user["login"].lower() for user in issue["assignees"]}):
                 return False
+        return True
+
+    def attribution(self, repo, issue_number, number, pr):
+        pr_repo = self.github.repository
+        marker = f"<!-- issue-completion:v1:{pr_repo.lower()}#{number}:{repo}#{issue_number} -->"
+        login = str(pr["user"]["login"])
+        mention = ("@" + login if re.fullmatch(r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})(?:\[bot\])?", login)
+                   else safe_text(login))
+        body = (f"Completed by [{pr_repo}#{number}](https://github.com/{pr_repo}/pull/{number}), "
+                f"authored by {mention}.\n\n{marker}")
+        return marker, body
+
+    def attribute(self, repo, issue_number, marker, body):
+        for comment in self.github.pages(f"repos/{repo}/issues/{issue_number}/comments"):
+            if marker in (comment.get("body") or ""):
+                return False
+        self.writer.request(f"repos/{repo}/issues/{issue_number}/comments", "POST", {"body": body})
         return True
 
     def process(self, number, dry_run=False):
@@ -460,7 +487,7 @@ class IssueCompletion:
                 # A late assignment revocation anywhere blocks every remaining write.
                 # Re-read PR references too: descriptions can change after merging.
                 latest = self.github.request(self.prefix + f"pulls/{number}")
-                if state(latest) != state(pr) or self.references(latest) != refs:
+                if completion_state(latest) != completion_state(pr) or self.references(latest) != refs:
                     return "WAIT: PR references changed; issues preserved"
                 if not self.all_assigned(refs, author):
                     return "WAIT: author is not assigned to every referenced issue; issues preserved"
@@ -476,6 +503,8 @@ class IssueCompletion:
                 if dry_run:
                     completed += 1
                     continue
+                marker, body = self.attribution(repo, issue_number, number, pr)
+                self.attribute(repo, issue_number, marker, body)
                 updated = self.writer.request(endpoint, "PATCH", {
                     "state": "closed", "state_reason": "completed"})
                 if updated.get("state") != "closed" or updated.get("state_reason") != "completed":
@@ -498,6 +527,13 @@ class IssueCompletion:
             if pr.get("merged_at"):
                 yield pr
 
+    def all(self):
+        for pr in self.github.pages(self.prefix + "pulls?state=closed&sort=updated&direction=desc"):
+            base = pr.get("base") or {}
+            if (pr.get("merged_at") and base.get("ref") == self.default_branch
+                    and base.get("repo", {}).get("full_name", "").lower() == self.github.repository.lower()):
+                yield pr
+
 
 def main():
     github = GitHub(os.environ["GITHUB_TOKEN"], os.environ["GITHUB_REPOSITORY"], os.environ["POLICY_SHA"])
@@ -506,13 +542,15 @@ def main():
     event = json.loads(Path(os.environ["GITHUB_EVENT_PATH"]).read_text())
     dry_run = os.environ.get("DRY_RUN", "false").lower() == "true"
     event_name = os.environ["GITHUB_EVENT_NAME"]
+    full_reconcile = os.environ.get("FULL_RECONCILE", "false").lower() == "true"
     completion = IssueCompletion(github, bot.default_branch)
     if event_name == "pull_request_target":
         prs = []
         merged = [event["pull_request"]]
     else:
         prs = list(github.pages(bot.prefix + "pulls?state=open"))
-        merged = list(completion.recent()) if event_name in {"schedule", "workflow_dispatch"} else []
+        merged = (list(completion.all() if full_reconcile else completion.recent())
+                  if event_name in {"schedule", "workflow_dispatch"} else [])
     if event_name == "workflow_run":
         trigger = event["workflow_run"]
         if trigger.get("event") != "pull_request" or trigger.get("path") != CI_PATH:

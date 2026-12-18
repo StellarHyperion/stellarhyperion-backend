@@ -5,7 +5,7 @@ import copy
 from pathlib import Path
 import unittest
 import re
-from unittest.mock import Mock, patch
+from unittest.mock import Mock, call, patch
 import urllib.error
 
 import auto_merge_prs as merger
@@ -56,6 +56,11 @@ class FakeGitHub:
             if path.endswith("/merge"):
                 self.pr.update(state="closed", merged=True, merged_at="2026-11-24T01:00:00Z", merge_commit_sha=BASE)
                 return {"merged": True}
+            if path.endswith("/comments") and method == "POST" and "/issues/" in path:
+                comment = {"id": len(self.comments) + 1, "body": data["body"],
+                           "user": {"login": "github-actions[bot]", "type": "Bot"}}
+                self.comments.append(comment)
+                return copy.deepcopy(comment)
             if "/issues/" in path and method == "PATCH" and "state_reason" in data:
                 key = path.rsplit("/", 1)[1]
                 issue = self.issues.get(key, self.issue)
@@ -111,6 +116,16 @@ class IssueCompletionTests(unittest.TestCase):
         self.api.pr.update(state="closed", merged=True, merged_at="2026-11-24T01:00:00Z", merge_commit_sha=BASE)
         self.bot = merger.IssueCompletion(self.api, "dev")
 
+    def patches(self):
+        return [(path, data) for path, method, data in self.api.writes if method == "PATCH"]
+
+    def comments(self):
+        return [(path, data) for path, method, data in self.api.writes
+                if method == "POST" and path.endswith("/comments")]
+
+    def issue_path(self, number, suffix=""):
+        return f"repos/{REPO.lower()}/issues/{number}{suffix}"
+
     def test_one_unassigned_reference_blocks_all_issue_completion(self):
         self.api.pr["body"] = "Closes #42. Related #43, #44, #45. outside/other#46"
         self.api.refs = {(REPO.lower(), 47)}
@@ -124,16 +139,16 @@ class IssueCompletionTests(unittest.TestCase):
         for number in ("43", "44"):
             self.api.issues[number]["assignees"] = [{"login": "alice"}]
         self.assertEqual(self.bot.process(1), "COMPLETED: 4 issue(s)")
-        self.assertEqual([path.rsplit("/", 1)[1] for path, _, _ in self.api.writes], ["42", "43", "44", "47"])
-        for _, method, data in self.api.writes:
-            self.assertEqual(method, "PATCH")
+        self.assertEqual([path.rsplit("/", 1)[1] for path, _ in self.patches()], ["42", "43", "44", "47"])
+        for _, data in self.patches():
             self.assertEqual(data, {"state": "closed", "state_reason": "completed"})
+        self.assertEqual(len(self.comments()), 4)
 
     def test_related_references_close_but_hidden_examples_do_not(self):
         self.api.pr["title"] = "Maintenance"
         self.api.pr["body"] = "Related #42.\n<!-- #43 -->\n```\n#44\n```"
         self.assertEqual(self.bot.process(1), "COMPLETED: 1 issue(s)")
-        self.assertEqual([path.rsplit("/", 1)[1] for path, _, _ in self.api.writes], ["42"])
+        self.assertEqual([path.rsplit("/", 1)[1] for path, _ in self.patches()], ["42"])
 
     def test_title_and_development_links_are_included_when_assigned(self):
         self.api.pr["title"] = "Fix #43"
@@ -141,7 +156,7 @@ class IssueCompletionTests(unittest.TestCase):
         self.api.refs = {(REPO.lower(), 44)}
         self.api.issues = {str(n): copy.deepcopy(self.api.issue) for n in (42, 43, 44)}
         self.assertEqual(self.bot.process(1), "COMPLETED: 3 issue(s)")
-        self.assertEqual([path.rsplit("/", 1)[1] for path, _, _ in self.api.writes], ["42", "43", "44"])
+        self.assertEqual([path.rsplit("/", 1)[1] for path, _ in self.patches()], ["42", "43", "44"])
 
     def test_assignment_revoked_after_merge_prevents_issue_completion(self):
         self.api.pr.update(state="open", merged=False, merged_at=None)
@@ -202,7 +217,48 @@ class IssueCompletionTests(unittest.TestCase):
         self.api.refs = {(REPO.lower(), 42)}
         self.assertEqual(self.bot.process(1), "COMPLETED: 1 issue(s)")
         self.assertEqual(self.bot.process(1), "COMPLETED: 0 issue(s)")
-        self.assertEqual(len(self.api.writes), 1)
+        self.assertEqual(len(self.patches()), 1)
+        self.assertEqual(len(self.comments()), 1)
+
+    def test_completion_credits_original_pr_author_with_idempotent_comment(self):
+        self.assertEqual(self.bot.process(1), "COMPLETED: 1 issue(s)")
+        comments = self.comments()
+        self.assertEqual(len(comments), 1)
+        path, data = comments[0]
+        self.assertEqual(path, self.issue_path(42, "/comments"))
+        self.assertIn("StellarHyperion/stellarhyperion-frontend#1", data["body"])
+        self.assertIn("https://github.com/StellarHyperion/stellarhyperion-frontend/pull/1", data["body"])
+        self.assertIn("@alice", data["body"])
+        self.assertIn("<!-- issue-completion:v1:stellarhyperion/stellarhyperion-frontend#1:stellarhyperion/stellarhyperion-frontend#42 -->", data["body"])
+        self.assertEqual(self.bot.process(1), "COMPLETED: 0 issue(s)")
+        self.assertEqual(len(self.comments()), 1)
+
+    def test_attribution_comment_is_not_duplicated_after_closure_failure(self):
+        request = self.api.request
+        fail = True
+        def flaky(path, method="GET", data=None):
+            nonlocal fail
+            if path.endswith("/issues/42") and method == "PATCH" and fail:
+                fail = False
+                raise urllib.error.HTTPError("https://api.github.com", 403, "denied", {}, None)
+            return request(path, method, data)
+        with patch.object(self.api, "request", side_effect=flaky):
+            with self.assertRaises(RuntimeError):
+                self.bot.process(1)
+            self.assertEqual(len(self.comments()), 1)
+            self.assertEqual(self.bot.process(1), "COMPLETED: 1 issue(s)")
+        self.assertEqual(len(self.comments()), 1)
+        self.assertEqual([path for path, _ in self.patches()], [self.issue_path(42)])
+
+    def test_base_sha_advance_during_checks_does_not_block_completion(self):
+        verifier = merger.AutoMerge.current_ci
+        def advance(bot, candidate):
+            result = verifier(bot, candidate)
+            self.api.pr["base"]["sha"] = "c" * 40
+            return result
+        with patch.object(merger.AutoMerge, "current_ci", advance):
+            self.assertEqual(self.bot.process(1), "COMPLETED: 1 issue(s)")
+        self.assertEqual(self.api.issue["state_reason"], "completed")
 
     def test_assignment_revoked_while_checks_are_read_is_preserved(self):
         verifier = merger.AutoMerge.current_ci
@@ -280,6 +336,16 @@ class IssueCompletionTests(unittest.TestCase):
                 {"number": 3, "updated_at": old, "merged_at": old}])):
                 self.assertEqual([x["number"] for x in self.bot.recent()], [1])
 
+    def test_full_reconciliation_filters_merged_default_branch_prs(self):
+        merged = "2026-11-24T01:00:00Z"
+        with patch.object(self.api, "pages", return_value=iter([
+                {"number": 1, "merged_at": merged, "base": {"ref": "dev", "repo": {"full_name": REPO}}},
+                {"number": 2, "merged_at": None, "base": {"ref": "dev", "repo": {"full_name": REPO}}},
+                {"number": 3, "merged_at": merged, "base": {"ref": "release", "repo": {"full_name": REPO}}},
+                {"number": 4, "merged_at": merged, "base": {"ref": "dev", "repo": {"full_name": "other/example"}}},
+                {"number": 5, "merged_at": merged, "base": {"ref": "dev", "repo": {"full_name": REPO}}}])):
+            self.assertEqual([x["number"] for x in self.bot.all()], [1, 5])
+
     def test_authenticated_cross_repository_writer_preserves_assignees(self):
         self.api.pr["title"] = "Maintenance"
         self.api.pr["body"] = "Related StellarHyperion/stellarhyperion-backend#43"
@@ -288,7 +354,14 @@ class IssueCompletionTests(unittest.TestCase):
         with patch.dict(merger.os.environ, {"ISSUE_COMPLETION_TOKEN": "test-only"}), patch.object(merger, "GitHub", return_value=writer):
             bot = merger.IssueCompletion(self.api, "dev")
             self.assertEqual(bot.process(1), "COMPLETED: 1 issue(s)")
-        writer.request.assert_called_once_with("repos/stellarhyperion/stellarhyperion-backend/issues/43", "PATCH", {"state": "closed", "state_reason": "completed"})
+        patch_calls = [item for item in writer.request.call_args_list if item.args[1] == "PATCH"]
+        comment_calls = [item for item in writer.request.call_args_list if item.args[1] == "POST"]
+        self.assertEqual(patch_calls, [call("repos/stellarhyperion/stellarhyperion-backend/issues/43", "PATCH",
+                                            {"state": "closed", "state_reason": "completed"})])
+        self.assertEqual(len(comment_calls), 1)
+        self.assertEqual(comment_calls[0].args[0], "repos/stellarhyperion/stellarhyperion-backend/issues/43/comments")
+        self.assertIn("StellarHyperion/stellarhyperion-frontend#1", comment_calls[0].args[2]["body"])
+        self.assertIn("@alice", comment_calls[0].args[2]["body"])
         self.assertEqual(self.api.issue["assignees"], [{"login": "alice"}])
 
     def test_other_organization_repositories_are_outside_completion_scope(self):

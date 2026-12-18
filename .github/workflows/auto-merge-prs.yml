@@ -17,6 +17,10 @@ on:
         description: Report decisions without changing pull requests
         type: boolean
         default: true
+      full_reconcile:
+        description: Reconcile all merged PRs, not just the last 7 days
+        type: boolean
+        default: false
 
 permissions:
   contents: write
@@ -52,6 +56,7 @@ jobs:
           DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
           PR_ASSIGNMENT_HELPER_BOTS: ${{ vars.PR_ASSIGNMENT_HELPER_BOTS }}
           DRY_RUN: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run && 'true' || 'false' }}
+          FULL_RECONCILE: ${{ github.event_name == 'workflow_dispatch' && inputs.full_reconcile && 'true' || 'false' }}
           POLICY_MODULES: enforce_pr_assignments,check_pr_description,auto_merge_prs
           POLICY_ENTRYPOINT: auto_merge_prs
         run: |
