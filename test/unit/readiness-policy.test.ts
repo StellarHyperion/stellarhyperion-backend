@@ -6,7 +6,6 @@ import { buildServer } from "../../src/http/server.js";
 import {
   evaluateReadiness,
   inferDeploymentMode,
-  ReadinessRegistry,
   resolveReadinessPolicy,
 } from "../../src/runtime/readiness.js";
 import { completeEnv } from "../helpers.js";

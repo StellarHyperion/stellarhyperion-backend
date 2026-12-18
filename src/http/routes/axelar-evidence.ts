@@ -1,11 +1,5 @@
 import { bounded, safeString } from "../../rails/axelar/gmp.js";
-import {
-  CHAINS,
-  RAIL_CONTRACTS,
-  RouteKind,
-  isChainKey,
-  isEvmChain,
-} from "@hyperion/protocol";
+import { CHAINS, RAIL_CONTRACTS, RouteKind, isChainKey, isEvmChain } from "@hyperion/protocol";
 import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
 
 import type { Database } from "../../db/pool.js";

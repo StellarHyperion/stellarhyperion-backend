@@ -3,7 +3,6 @@ import {
   CHAINS,
   type EvmTokenDeployment,
   type StellarTokenDeployment,
-  RouteKind,
   isRouteKind,
   adapterFor,
   RAIL_CONTRACTS,
@@ -51,10 +50,6 @@ import {
 } from "../server.js";
 import { transferStreamIntervals } from "../stream-intervals.js";
 import { sanitizeRailDiagnostic } from "../../rails/diagnostics.js";
-import {
-  summarizeCctpAttestationTimeline,
-  type CctpAttestationTimelineObservationInput,
-} from "../../rails/cctp/iris.js";
 import { CCTP_VERIFICATION_FAILURES, type CctpVerificationFailure } from "../../rails/types.js";
 import { negotiateSchemaVersion, withSchemaMetadata } from "../schema-version.js";
 import { CursorError, decodeCursor, encodeCursor, type CursorScope } from "../cursor.js";
@@ -168,19 +163,6 @@ export interface TransferSummary {
     readonly observedAt: string;
     readonly attestedAt: string | null;
     readonly deliveredAt: string | null;
-  };
-}
-
-function summarizeTransfer(transfer: FormattedTransfer): TransferSummary {
-  return {
-    id: transfer.id,
-    amount: transfer.origin.netAmount,
-    status: transfer.stage,
-    timestamps: {
-      observedAt: transfer.origin.observedAt,
-      attestedAt: transfer.rail?.attestedAt ?? null,
-      deliveredAt: transfer.destination.deliveredAt,
-    },
   };
 }
 
@@ -811,6 +793,8 @@ export function registerTransferRoutes(app: FastifyInstance, deps: ServerDeps): 
       );
     },
   );
+
+  const DESTINATION_TX_LOOKUP_LIMIT = 50;
 
   // 3. Reverse lookup by a verified destination transaction proof
   app.get(

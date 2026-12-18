@@ -30,8 +30,14 @@ export interface MigrationInventory {
 }
 
 const STATEMENT_PATTERNS: readonly { readonly statement: string; readonly pattern: RegExp }[] = [
-  { statement: "create_table", pattern: /\bCREATE\s+TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?([a-zA-Z_"][\w".]*)/gi },
-  { statement: "alter_table", pattern: /\bALTER\s+TABLE\s+(?:ONLY\s+)?(?:IF\s+EXISTS\s+)?([a-zA-Z_"][\w".]*)/gi },
+  {
+    statement: "create_table",
+    pattern: /\bCREATE\s+TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?([a-zA-Z_"][\w".]*)/gi,
+  },
+  {
+    statement: "alter_table",
+    pattern: /\bALTER\s+TABLE\s+(?:ONLY\s+)?(?:IF\s+EXISTS\s+)?([a-zA-Z_"][\w".]*)/gi,
+  },
   { statement: "drop_table", pattern: /\bDROP\s+TABLE\s+(?:IF\s+EXISTS\s+)?([a-zA-Z_"][\w".]*)/gi },
   { statement: "insert_into", pattern: /\bINSERT\s+INTO\s+([a-zA-Z_"][\w".]*)/gi },
   { statement: "update", pattern: /\bUPDATE\s+(?:ONLY\s+)?([a-zA-Z_"][\w".]*)/gi },
@@ -66,7 +72,7 @@ function normalizeRelation(token: string): string | null {
   if (parts.length === 0) return null;
   const normalized = parts.join(".").toLowerCase();
   if (IGNORED_RELATIONS.has(normalized)) return null;
-  if (/\(/.test(cleaned)) return null;
+  if (cleaned.includes("(")) return null;
   if (!/^[a-z_"][a-z0-9_".]*$/i.test(cleaned)) return null;
   return normalized;
 }
@@ -75,9 +81,9 @@ function stripSqlComments(source: string): string {
   return source.replace(/\/\*[\s\S]*?\*\//g, " ").replace(/--[^\n]*/g, " ");
 }
 
-function collectReferences(source: string): Array<Omit<MigrationSqlReference, "resolved">> {
+function collectReferences(source: string): Omit<MigrationSqlReference, "resolved">[] {
   const sql = stripSqlComments(source);
-  const refs: Array<Omit<MigrationSqlReference, "resolved">> = [];
+  const refs: Omit<MigrationSqlReference, "resolved">[] = [];
   const seen = new Set<string>();
   for (const { statement, pattern } of STATEMENT_PATTERNS) {
     pattern.lastIndex = 0;

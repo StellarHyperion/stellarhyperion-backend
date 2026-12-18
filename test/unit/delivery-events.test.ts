@@ -121,11 +121,14 @@ describe("Destination delivery evidence", () => {
   });
 
   it("ignores extra event types before and after a valid payout without accumulating nearby transfers", () => {
-    const approvalTopic: Hex =
-      "0x8c5be1e5ebec7d5bd14f71427d1e84f3dd0314c0f7b2291e5b200ac8c7c3b925";
+    const approvalTopic: Hex = "0x8c5be1e5ebec7d5bd14f71427d1e84f3dd0314c0f7b2291e5b200ac8c7c3b925";
     const approvalBefore: DeliveryLog = {
       address: token,
-      topics: [approvalTopic, `0x${"00".repeat(12)}${tokenManager.slice(2)}`, `0x${"00".repeat(12)}${recipient.slice(2)}`],
+      topics: [
+        approvalTopic,
+        `0x${"00".repeat(12)}${tokenManager.slice(2)}`,
+        `0x${"00".repeat(12)}${recipient.slice(2)}`,
+      ],
       data: encodeAbiParameters([{ type: "uint256" }], [5000000n]),
       logIndex: 0,
     };

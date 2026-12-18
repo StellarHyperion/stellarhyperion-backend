@@ -298,9 +298,16 @@ describe("REST API endpoints", () => {
         actualPayout: { amount: payout.toString(), unit: "USDC", decimals: 6 },
         plannedMinimum: { amount: (99700000n - budget).toString(), unit: "USDC", decimals: 6 },
       });
-      expect(Object.values(evidence).every((amount) => typeof amount.amount === "string")).toBe(
-        true,
-      );
+      expect(
+        Object.values(evidence).every((item) => {
+          return (
+            typeof item === "object" &&
+            item !== null &&
+            "amount" in item &&
+            typeof (item as Record<string, unknown>).amount === "string"
+          );
+        }),
+      ).toBe(true);
       await app.close();
     },
   );
