@@ -57,6 +57,21 @@ def completion_state(pr):
             fork.get("id"), fork.get("full_name"), base["ref"], target.get("id"), target.get("full_name"))
 
 
+def parse_time(value):
+    if not isinstance(value, str):
+        return None
+    try:
+        parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return parsed if parsed.tzinfo else parsed.replace(tzinfo=timezone.utc)
+
+
+def before_cutoff(value, cutoff):
+    parsed = parse_time(value)
+    return cutoff is None or parsed is None or parsed <= cutoff
+
+
 def run_matches(pr, run, repository):
     head = pr["head"]
     fork, run_fork = head.get("repo") or {}, run.get("head_repository") or {}
@@ -118,10 +133,11 @@ class AutoMerge:
             raise ValueError("Trusted policy content unavailable")
         return base64.b64decode(result["content"]).decode("utf-8")
 
-    def current_ci(self, pr):
+    def current_ci(self, pr, before=None):
         runs = [run for run in self.items(
             f"actions/workflows/ci.yml/runs?event=pull_request&head_sha={pr['head']['sha']}",
             "workflow_runs") if run_matches(pr, run, self.github.repository)]
+        runs = [run for run in runs if before_cutoff(run.get("created_at"), before)]
         if not runs:
             return None, ["CI has not registered for this revision. Wait for CI; authorized fork CI is started by Automatic PR CI."]
         if any(type(run.get("id")) is not int or run["id"] <= 0 for run in runs):
@@ -185,11 +201,13 @@ class AutoMerge:
             return ["Address the requested changes, then ask the reviewer to approve or dismiss their change request."]
         return []
 
-    def latest_checks(self, sha):
+    def latest_checks(self, sha, before=None):
         # "latest" is per suite. Select the latest workflow run and attempt explicitly,
         # retaining every job (including matrix jobs with identical display names).
         selected, unidentified, workflows, action_groups = {}, [], {}, {}
         for check in self.items(f"commits/{sha}/check-runs?filter=all", "check_runs"):
+            if not before_cutoff(check.get("started_at") or check.get("completed_at"), before):
+                continue
             app = check.get("app") or {}
             app_id, check_id, name = app.get("id"), check.get("id"), check.get("name")
             if (type(app_id) is not int or app_id <= 0 or type(check_id) is not int
@@ -213,6 +231,8 @@ class AutoMerge:
             if run_id not in workflows:
                 workflows[run_id] = self.github.request(self.prefix + f"actions/runs/{run_id}")
             run = workflows[run_id]
+            if not before_cutoff(run.get("created_at"), before):
+                continue
             workflow_id, attempt = run.get("workflow_id"), run.get("run_attempt")
             if (type(run.get("id")) is not int or run.get("id") != run_id or check.get("head_sha") != sha
                     or run.get("repository", {}).get("full_name", "").lower() != self.github.repository.lower()
@@ -246,7 +266,7 @@ class AutoMerge:
                            "status": run.get("status"), "conclusion": run.get("conclusion")})
         return result
 
-    def checks(self, pr, require_safety=True):
+    def checks(self, pr, require_safety=True, before=None):
         reasons = []
         revisions = {pr["head"]["sha"]}
         safety_verified = False
@@ -254,12 +274,14 @@ class AutoMerge:
         if isinstance(merge_sha, str) and SHA.fullmatch(merge_sha):
             revisions.add(merge_sha)
         for sha in sorted(revisions):
-            for check in self.latest_checks(sha):
+            for check in self.latest_checks(sha, before=before):
                 if check.get("status") != "completed" or check.get("conclusion") != "success":
                     reasons.append(f"Check {check.get('name', 'unknown')} is {check.get('conclusion') or check.get('status', 'pending')}. All checks must report success.")
             # Status API ordering is newest first; superseded statuses are ignored by context.
             seen = set()
             for status in self.github.pages(self.prefix + f"commits/{sha}/statuses"):
+                if not before_cutoff(status.get("created_at") or status.get("updated_at"), before):
+                    continue
                 context = status.get("context")
                 if context in seen:
                     continue
@@ -459,7 +481,10 @@ class IssueCompletion:
         comparison = self.github.request(self.prefix + f"compare/{merge_sha}...{branch}")
         if (comparison.get("merge_base_commit", {}).get("sha") != merge_sha
                 or comparison.get("status") not in {"ahead", "identical"}):
-            raise ValueError("Merged revision is not on the current default branch")
+            return "SKIP: merged revision is not on the current default branch"
+        merged_at = parse_time(pr.get("merged_at"))
+        if merged_at is None:
+            raise ValueError("Invalid merge timestamp")
         author = pr["user"]["login"].lower()
         refs = self.references(pr)
         candidates = []
@@ -475,10 +500,12 @@ class IssueCompletion:
         if not candidates:
             return "COMPLETED: 0 issue(s)"
         verifier = AutoMerge(self.github, None, self.default_branch)
-        _, reasons = verifier.current_ci(pr)
-        # Post-merge push checks are separate from the PR's checks. The original
-        # PR head must pass every gate; a newer failed/pending rerun blocks closure.
-        reasons.extend(verifier.checks({**pr, "merge_commit_sha": None}, require_safety=False))
+        _, reasons = verifier.current_ci(pr, before=merged_at)
+        # Post-merge push checks are separate from the PR's checks. Reruns started
+        # after the merge (for example after a description edit) are not merge
+        # gates; every check that existed at merge time must still have succeeded.
+        reasons.extend(verifier.checks(
+            {**pr, "merge_commit_sha": None}, require_safety=False, before=merged_at))
         if reasons:
             return "WAIT: PR checks have not all succeeded; issues preserved"
         completed, errors = 0, []

@@ -45,6 +45,7 @@ class FakeGitHub:
         self.resolved, self.branch = True, BASE
         self.writes, self.reads = [], []
         self.extra_runs, self.extra_jobs = {}, {}
+        self.ci_runs = None
 
     def linked_issues(self, number):
         return self.refs
@@ -79,7 +80,8 @@ class FakeGitHub:
         if path == PREFIX + "actions/runs/12":
             return copy.deepcopy(self.run)
         if "/actions/workflows/ci.yml/runs?" in path:
-            return {"workflow_runs": [copy.deepcopy(self.run)]}
+            runs = [self.run] if self.ci_runs is None else self.ci_runs
+            return {"workflow_runs": copy.deepcopy(runs)}
         if "/attempts/2/jobs?" in path:
             return {"jobs": copy.deepcopy(self.jobs)}
         if "/contents/" in path:
@@ -192,13 +194,52 @@ class IssueCompletionTests(unittest.TestCase):
                 self.assertEqual(self.api.writes, [])
                 self.api.pr = original
 
-    def test_missing_or_nonancestor_merge_revision_is_preserved(self):
+    def test_missing_merge_revision_is_rejected_and_nonancestor_is_skipped(self):
         self.api.pr["merge_commit_sha"] = None
         with self.assertRaises(ValueError):
             self.bot.process(1)
         self.api.pr["merge_commit_sha"] = HEAD
-        with self.assertRaises(ValueError):
-            self.bot.process(1)
+        self.assertTrue(self.bot.process(1).startswith("SKIP"))
+        self.assertEqual(self.api.writes, [])
+
+    def test_postmerge_reruns_do_not_block_issue_completion(self):
+        self.api.run["created_at"] = "2026-11-24T00:58:00Z"
+        self.api.ci_runs = [
+            {**run(), "id": 13, "conclusion": "action_required",
+             "created_at": "2026-11-24T01:00:05Z"},
+            self.api.run]
+        self.api.extra_runs[13] = {
+            "id": 13, "workflow_id": 9, "run_attempt": 1, "name": "Trusted PR safety",
+            "status": "completed", "conclusion": "failure",
+            "created_at": "2026-11-24T01:00:05Z",
+            "head_sha": HEAD, "repository": {"full_name": REPO}}
+        self.api.checks = [
+            {"id": 100, "name": "Scan PR contents from trusted base", "status": "completed",
+             "conclusion": "success", "started_at": "2026-11-24T00:59:00Z",
+             "app": {"id": 15368, "slug": "github-actions"},
+             "details_url": f"https://github.com/{REPO}/actions/runs/12/job/1", "head_sha": HEAD},
+            {"id": 101, "name": "Scan PR contents from trusted base", "status": "completed",
+             "conclusion": "failure", "started_at": "2026-11-24T01:00:06Z",
+             "app": {"id": 15368, "slug": "github-actions"},
+             "details_url": f"https://github.com/{REPO}/actions/runs/13/job/101", "head_sha": HEAD},
+            {"id": 102, "name": "postmerge-without-start", "status": "completed",
+             "conclusion": "failure", "app": {"id": 15368, "slug": "github-actions"},
+             "details_url": f"https://github.com/{REPO}/actions/runs/13/job/102", "head_sha": HEAD},
+            {"id": 200, "name": "external", "status": "completed", "conclusion": "failure",
+             "started_at": "2026-11-24T01:00:07Z", "app": {"id": 7, "slug": "external"}}]
+        self.api.statuses = [
+            {"context": "PR safety", "state": "failure", "description": "stale",
+             "created_at": "2026-11-24T01:00:08Z", "creator": {"login": "github-actions[bot]"}},
+            {"context": "PR safety", "state": "success", "description": f"Scanned against {BASE}",
+             "created_at": "2026-11-24T00:59:05Z", "creator": {"login": "github-actions[bot]"}}]
+        self.assertEqual(self.bot.process(1), "COMPLETED: 1 issue(s)")
+        self.assertEqual(self.api.issue["state_reason"], "completed")
+
+    def test_premerge_failed_check_still_blocks_issue_completion(self):
+        self.api.checks = [
+            {"id": 200, "name": "external", "status": "completed", "conclusion": "failure",
+             "started_at": "2026-11-24T00:59:30Z", "app": {"id": 7, "slug": "external"}}]
+        self.assertTrue(self.bot.process(1).startswith("WAIT"))
         self.assertEqual(self.api.writes, [])
 
     def test_failed_pending_skipped_ci_or_external_check_blocks_completion(self):
@@ -252,8 +293,8 @@ class IssueCompletionTests(unittest.TestCase):
 
     def test_base_sha_advance_during_checks_does_not_block_completion(self):
         verifier = merger.AutoMerge.current_ci
-        def advance(bot, candidate):
-            result = verifier(bot, candidate)
+        def advance(bot, candidate, before=None):
+            result = verifier(bot, candidate, before=before)
             self.api.pr["base"]["sha"] = "c" * 40
             return result
         with patch.object(merger.AutoMerge, "current_ci", advance):
@@ -262,9 +303,9 @@ class IssueCompletionTests(unittest.TestCase):
 
     def test_assignment_revoked_while_checks_are_read_is_preserved(self):
         verifier = merger.AutoMerge.current_ci
-        def revoke(bot, candidate):
+        def revoke(bot, candidate, before=None):
             self.api.issue["assignees"] = [{"login": "bob"}]
-            return verifier(bot, candidate)
+            return verifier(bot, candidate, before=before)
         with patch.object(merger.AutoMerge, "current_ci", revoke):
             self.assertTrue(self.bot.process(1).startswith("WAIT"))
         self.assertEqual(self.api.writes, [])
@@ -273,9 +314,9 @@ class IssueCompletionTests(unittest.TestCase):
         self.api.pr["body"] = "Closes #42 and #43"
         self.api.issues["43"] = copy.deepcopy(self.api.issue)
         verifier = merger.AutoMerge.current_ci
-        def revoke(bot, candidate):
+        def revoke(bot, candidate, before=None):
             self.api.issues["43"]["assignees"] = [{"login": "bob"}]
-            return verifier(bot, candidate)
+            return verifier(bot, candidate, before=before)
         with patch.object(merger.AutoMerge, "current_ci", revoke):
             self.assertTrue(self.bot.process(1).startswith("WAIT"))
         self.assertEqual(self.api.writes, [])
@@ -283,18 +324,18 @@ class IssueCompletionTests(unittest.TestCase):
 
     def test_postmerge_description_edit_blocks_stale_issue_completion(self):
         verifier = merger.AutoMerge.current_ci
-        def edit(bot, candidate):
+        def edit(bot, candidate, before=None):
             self.api.pr["body"] = "Closes #42 and #43"
-            return verifier(bot, candidate)
+            return verifier(bot, candidate, before=before)
         with patch.object(merger.AutoMerge, "current_ci", edit):
             self.assertTrue(self.bot.process(1).startswith("WAIT"))
         self.assertEqual(self.api.writes, [])
 
     def test_postmerge_linked_issue_change_blocks_stale_completion(self):
         verifier = merger.AutoMerge.current_ci
-        def link(bot, candidate):
+        def link(bot, candidate, before=None):
             self.api.refs.add((REPO.lower(), 43))
-            return verifier(bot, candidate)
+            return verifier(bot, candidate, before=before)
         with patch.object(merger.AutoMerge, "current_ci", link):
             self.assertTrue(self.bot.process(1).startswith("WAIT"))
         self.assertEqual(self.api.writes, [])
