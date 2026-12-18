@@ -43,12 +43,14 @@ function makeCandidate(overrides: Partial<BacklogCandidate> = {}): BacklogCandid
   };
 }
 
-function makeSnapshot(overrides: {
-  readonly generatedAt?: string;
-  readonly parameters?: Partial<BacklogInspectionReport["parameters"]>;
-  readonly summary?: Partial<BacklogInspectionReport["summary"]>;
-  readonly candidates?: readonly BacklogCandidate[];
-} = {}): BacklogInspectionReport {
+function makeSnapshot(
+  overrides: {
+    readonly generatedAt?: string;
+    readonly parameters?: Partial<BacklogInspectionReport["parameters"]>;
+    readonly summary?: Partial<BacklogInspectionReport["summary"]>;
+    readonly candidates?: readonly BacklogCandidate[];
+  } = {},
+): BacklogInspectionReport {
   return {
     generatedAt: overrides.generatedAt ?? "2026-12-17T09:10:00.000Z",
     readOnly: true,

@@ -1,3 +1,5 @@
+<!-- host-provided: RAIL_WORK_LEASE_MS, MAX_RETRY_DELAY_MS -->
+
 # Rail worker tuning worksheet
 
 Use this worksheet to size **provider concurrency**, **runtime budget**, and **cool-down** in a
@@ -8,17 +10,17 @@ sandbox before changing hosted settings. Every parameter below maps directly to 
 
 ## 1. Tuning levers and code boundaries
 
-| Setting | Default / Range | Where enforced | What it controls |
-| --- | --- | --- | --- |
-| `RAIL_PROVIDER_CONCURRENCY` | `4` (`1..200`) | `src/rails/pass.ts` (`ConcurrencyBudget`) | Max concurrent lookups against the same rail provider identity. |
-| `RAIL_DESTINATION_RPC_CONCURRENCY` | `2` (`1..200`) | `src/rails/pass.ts` | Max concurrent destination receipt/proof checks per destination RPC. |
-| `RAIL_BATCH_SIZE` | `20` (`1..200`) | `src/rails/queue.ts`, `src/rails/pass.ts` | Max due transfers claimed per pass (`LIMIT` in `pendingForRail`). |
-| `RAIL_POLL_INTERVAL_MS` | `15000` (`>= 1000`) | `src/config/config.ts` | Delay between rail passes. |
-| `RAIL_RECHECK_AFTER_MS` | `10000` (`>= 0`) | `src/rails/queue.ts` (`notCheckedSince`) | Minimum cool-down before a non-backoff transfer is re-polled. |
-| `RAIL_MAX_CHECK_FAILURES` | `10` (`>= 1`) | `src/rails/queue.ts` (`maxCheckFailures`) | Consecutive failures before a transfer is held from polling. |
-| Catch-up `totalBudgetMs` | `1..3600000` ms | `src/runtime/budget.ts` (`BudgetTracker`) | Stage split: 10% migrations, 60% source-scans, **20% proof-polling**, 10% graceful-drain. |
-| `RAIL_WORK_LEASE_MS` | `60000` ms | `src/rails/pass.ts`, `src/rails/queue.ts` | Lease TTL for a claimed transfer (`rail_work_lease`). |
-| Provider / circuit cool-down | Up to `MAX_RETRY_DELAY_MS` (`3600000` ms) | `src/rails/pass.ts`, `src/rails/circuit.ts` | Pass-level `cooldownUntil` on `rateLimited` and per-provider circuit breaker `cooldownMs`. |
+| Setting                            | Default / Range                           | Where enforced                              | What it controls                                                                           |
+| ---------------------------------- | ----------------------------------------- | ------------------------------------------- | ------------------------------------------------------------------------------------------ |
+| `RAIL_PROVIDER_CONCURRENCY`        | `4` (`1..200`)                            | `src/rails/pass.ts` (`ConcurrencyBudget`)   | Max concurrent lookups against the same rail provider identity.                            |
+| `RAIL_DESTINATION_RPC_CONCURRENCY` | `2` (`1..200`)                            | `src/rails/pass.ts`                         | Max concurrent destination receipt/proof checks per destination RPC.                       |
+| `RAIL_BATCH_SIZE`                  | `20` (`1..200`)                           | `src/rails/queue.ts`, `src/rails/pass.ts`   | Max due transfers claimed per pass (`LIMIT` in `pendingForRail`).                          |
+| `RAIL_POLL_INTERVAL_MS`            | `15000` (`>= 1000`)                       | `src/config/config.ts`                      | Delay between rail passes.                                                                 |
+| `RAIL_RECHECK_AFTER_MS`            | `10000` (`>= 0`)                          | `src/rails/queue.ts` (`notCheckedSince`)    | Minimum cool-down before a non-backoff transfer is re-polled.                              |
+| `RAIL_MAX_CHECK_FAILURES`          | `10` (`>= 1`)                             | `src/rails/queue.ts` (`maxCheckFailures`)   | Consecutive failures before a transfer is held from polling.                               |
+| Catch-up `totalBudgetMs`           | `1..3600000` ms                           | `src/runtime/budget.ts` (`BudgetTracker`)   | Stage split: 10% migrations, 60% source-scans, **20% proof-polling**, 10% graceful-drain.  |
+| `RAIL_WORK_LEASE_MS`               | `60000` ms                                | `src/rails/pass.ts`, `src/rails/queue.ts`   | Lease TTL for a claimed transfer (`rail_work_lease`).                                      |
+| Provider / circuit cool-down       | Up to `MAX_RETRY_DELAY_MS` (`3600000` ms) | `src/rails/pass.ts`, `src/rails/circuit.ts` | Pass-level `cooldownUntil` on `rateLimited` and per-provider circuit breaker `cooldownMs`. |
 
 > [!WARNING]
 > Circle Iris blocks **every** request for five minutes if request rate exceeds 40 requests/second.

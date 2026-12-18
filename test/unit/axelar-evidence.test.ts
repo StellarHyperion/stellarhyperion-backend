@@ -242,7 +242,7 @@ describe("Axelar stored proof and schema fault boundaries", () => {
       logger,
       readiness: [],
       db: {
-        query: async (sql: string, params: readonly unknown[] = []) => {
+        query: (sql: string, params: readonly unknown[] = []) => {
           calls.push({ sql, params });
           return {
             rows: [
@@ -292,7 +292,7 @@ describe("Axelar stored proof and schema fault boundaries", () => {
       logger,
       readiness: [],
       db: {
-        query: async () => {
+        query: () => {
           queries++;
           return { rows: [], rowCount: 0 };
         },

@@ -417,11 +417,67 @@
         "tags": ["Route health"],
         "summary": "Get latest indexed availability samples for configured routes",
         "parameters": [
+          { "name": "originChain", "in": "query", "schema": { "type": "string" } },
+          { "name": "destinationChain", "in": "query", "schema": { "type": "string" } },
+          {
+            "name": "route",
+            "in": "query",
+            "schema": { "type": "integer", "minimum": 0, "maximum": 3 }
+          },
+          { "name": "token", "in": "query", "schema": { "type": "string" } },
+          { "name": "available", "in": "query", "schema": { "type": "boolean" } },
           { "$ref": "#/components/parameters/SchemaVersionHeader" },
           { "$ref": "#/components/parameters/SchemaVersionQuery" }
         ],
         "responses": {
           "200": { "$ref": "#/components/responses/RouteHealth" },
+          "304": {
+            "description": "The route-health snapshot has not changed; see the ETag response header."
+          },
+          "400": { "$ref": "#/components/responses/Error" },
+          "429": { "$ref": "#/components/responses/Error" },
+          "500": { "$ref": "#/components/responses/Error" },
+          "503": { "$ref": "#/components/responses/Error" },
+          "504": { "$ref": "#/components/responses/Error" }
+        }
+      }
+    },
+    "/v1/routes/health/history": {
+      "get": {
+        "operationId": "getRouteHealthHistory",
+        "tags": ["Route health"],
+        "summary": "Get bounded observation history for one exact route tuple",
+        "description": "Returns a capped recent time series for one exact originChain/destinationChain/route/token tuple. Samples within the recent 24-hour window are retained raw; older identical interior samples may be compacted while preserving transitions and run boundaries. Distinguishes no stored samples (sampleStatus='no_samples') from a recorded unavailable sample (sampleStatus='unavailable').",
+        "parameters": [
+          {
+            "name": "originChain",
+            "in": "query",
+            "required": true,
+            "schema": { "type": "string" }
+          },
+          {
+            "name": "destinationChain",
+            "in": "query",
+            "required": true,
+            "schema": { "type": "string" }
+          },
+          {
+            "name": "route",
+            "in": "query",
+            "required": true,
+            "schema": { "type": "integer", "minimum": 0, "maximum": 3 }
+          },
+          { "name": "token", "in": "query", "required": true, "schema": { "type": "string" } },
+          {
+            "name": "limit",
+            "in": "query",
+            "schema": { "type": "integer", "minimum": 1, "maximum": 200, "default": 50 }
+          },
+          { "$ref": "#/components/parameters/SchemaVersionHeader" },
+          { "$ref": "#/components/parameters/SchemaVersionQuery" }
+        ],
+        "responses": {
+          "200": { "$ref": "#/components/responses/RouteHealthHistory" },
           "400": { "$ref": "#/components/responses/Error" },
           "429": { "$ref": "#/components/responses/Error" },
           "500": { "$ref": "#/components/responses/Error" },
@@ -527,6 +583,17 @@
         },
         "content": {
           "application/json": { "schema": { "$ref": "#/components/schemas/RouteHealthResponse" } }
+        }
+      },
+      "RouteHealthHistory": {
+        "description": "Bounded route-health observation history for one exact route tuple, with retention metadata and explicit sampleStatus.",
+        "headers": {
+          "X-API-Schema-Version": { "schema": { "type": "string", "enum": ["1.0", "1.1"] } }
+        },
+        "content": {
+          "application/json": {
+            "schema": { "$ref": "#/components/schemas/RouteHealthHistoryResponse" }
+          }
         }
       },
       "Evidence": {
@@ -974,7 +1041,9 @@
           "available",
           "blocker",
           "flowAvailable",
-          "observedAt"
+          "observedAt",
+          "sampleAgeMs",
+          "stale"
         ],
         "properties": {
           "originChain": { "type": "string" },
@@ -993,16 +1062,28 @@
             "additionalProperties": true
           },
           "flowAvailable": { "$ref": "#/components/schemas/NullableDecimalString" },
-          "observedAt": { "$ref": "#/components/schemas/Timestamp" }
+          "observedAt": { "$ref": "#/components/schemas/Timestamp" },
+          "sampleAgeMs": {
+            "anyOf": [{ "type": "integer", "minimum": 0 }, { "type": "null" }]
+          },
+          "stale": { "type": "boolean" }
         },
         "additionalProperties": true
       },
       "RouteHealthList": {
         "type": "object",
-        "required": ["routes", "count"],
+        "required": ["routes", "count", "sampleAgePolicy"],
         "properties": {
           "routes": { "type": "array", "items": { "$ref": "#/components/schemas/RouteHealth" } },
-          "count": { "type": "integer" }
+          "count": { "type": "integer" },
+          "sampleAgePolicy": {
+            "type": "object",
+            "required": ["maxSampleAgeMs"],
+            "properties": {
+              "maxSampleAgeMs": { "type": "integer", "minimum": 1 }
+            },
+            "additionalProperties": true
+          }
         },
         "additionalProperties": true
       },
@@ -1012,6 +1093,71 @@
           {
             "allOf": [
               { "$ref": "#/components/schemas/RouteHealthList" },
+              { "$ref": "#/components/schemas/VersionMetadata" }
+            ]
+          }
+        ]
+      },
+      "RouteHealthHistoryList": {
+        "type": "object",
+        "required": [
+          "tuple",
+          "sampleStatus",
+          "latestAvailable",
+          "samples",
+          "count",
+          "limit",
+          "maxLimit",
+          "truncated",
+          "retention",
+          "sampleAgePolicy"
+        ],
+        "properties": {
+          "tuple": {
+            "type": "object",
+            "required": ["originChain", "destinationChain", "route", "token"],
+            "properties": {
+              "originChain": { "type": "string" },
+              "destinationChain": { "type": "string" },
+              "route": { "type": "integer", "minimum": 0, "maximum": 3 },
+              "token": { "type": "string" }
+            },
+            "additionalProperties": true
+          },
+          "sampleStatus": { "type": "string", "enum": ["no_samples", "available", "unavailable"] },
+          "latestAvailable": { "anyOf": [{ "type": "boolean" }, { "type": "null" }] },
+          "samples": { "type": "array", "items": { "$ref": "#/components/schemas/RouteHealth" } },
+          "count": { "type": "integer" },
+          "limit": { "type": "integer" },
+          "maxLimit": { "type": "integer" },
+          "truncated": { "type": "boolean" },
+          "retention": {
+            "type": "object",
+            "required": ["recentRawWindowHours", "compactionPolicy", "note"],
+            "properties": {
+              "recentRawWindowHours": { "type": "integer" },
+              "compactionPolicy": { "type": "string" },
+              "note": { "type": "string" }
+            },
+            "additionalProperties": true
+          },
+          "sampleAgePolicy": {
+            "type": "object",
+            "required": ["maxSampleAgeMs"],
+            "properties": {
+              "maxSampleAgeMs": { "type": "integer", "minimum": 1 }
+            },
+            "additionalProperties": true
+          }
+        },
+        "additionalProperties": true
+      },
+      "RouteHealthHistoryResponse": {
+        "anyOf": [
+          { "$ref": "#/components/schemas/RouteHealthHistoryList" },
+          {
+            "allOf": [
+              { "$ref": "#/components/schemas/RouteHealthHistoryList" },
               { "$ref": "#/components/schemas/VersionMetadata" }
             ]
           }

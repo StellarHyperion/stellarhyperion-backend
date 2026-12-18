@@ -154,13 +154,13 @@ TEST_DATABASE_URL=postgres://hyperion:hyperion-local-only@127.0.0.1:5433/hyperio
 Start with the focused test closest to your change. These unit suites use fakes and need no
 local services:
 
-| Subsystem | First test | Command | Local dependencies |
-| --- | --- | --- | --- |
-| HTTP API | `test/unit/api.test.ts` | `npm run test -- test/unit/api.test.ts` | None |
-| Watchers | `test/unit/stellar-watcher.test.ts` and `test/unit/evm-watcher.test.ts` | `npm run test -- test/unit/stellar-watcher.test.ts test/unit/evm-watcher.test.ts` | None |
-| Rail providers | `test/unit/rails-clients.test.ts` | `npm run test -- test/unit/rails-clients.test.ts` | None; provider responses are faked |
-| Database policy | `test/unit/database-policy.test.ts` | `npm run test -- test/unit/database-policy.test.ts` | None |
-| Keeper | `test/unit/keeper.test.ts` | `npm run test -- test/unit/keeper.test.ts` | None |
+| Subsystem       | First test                                                              | Command                                                                           | Local dependencies                 |
+| --------------- | ----------------------------------------------------------------------- | --------------------------------------------------------------------------------- | ---------------------------------- |
+| HTTP API        | `test/unit/api.test.ts`                                                 | `npm run test -- test/unit/api.test.ts`                                           | None                               |
+| Watchers        | `test/unit/stellar-watcher.test.ts` and `test/unit/evm-watcher.test.ts` | `npm run test -- test/unit/stellar-watcher.test.ts test/unit/evm-watcher.test.ts` | None                               |
+| Rail providers  | `test/unit/rails-clients.test.ts`                                       | `npm run test -- test/unit/rails-clients.test.ts`                                 | None; provider responses are faked |
+| Database policy | `test/unit/database-policy.test.ts`                                     | `npm run test -- test/unit/database-policy.test.ts`                               | None                               |
+| Keeper          | `test/unit/keeper.test.ts`                                              | `npm run test -- test/unit/keeper.test.ts`                                        | None                               |
 
 For database-backed behavior, including the rail poller, database policy and keeper persistence
 tests, use the local PostgreSQL 16 container. The compose file also starts Redis 7, but these

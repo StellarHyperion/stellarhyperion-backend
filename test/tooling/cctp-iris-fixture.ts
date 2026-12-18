@@ -2,7 +2,6 @@ import {
   isIrisMessage,
   isIrisResponsePayload,
   MAX_IRIS_MESSAGE_CANDIDATES,
-  type IrisEnvelope,
   type IrisResponsePayload,
 } from "../../src/rails/cctp/iris.js";
 
@@ -79,8 +78,7 @@ function scrubDecodedMessage(value: unknown): unknown {
       output.decodedMessageBody = null;
     } else if (isRecord(body)) {
       const expirationBlock = scrubScalar(body.expirationBlock);
-      output.decodedMessageBody =
-        expirationBlock === undefined ? {} : { expirationBlock };
+      output.decodedMessageBody = expirationBlock === undefined ? {} : { expirationBlock };
     }
   }
   return output;
@@ -130,8 +128,8 @@ export function scrubIrisFixture(input: unknown): IrisResponsePayload {
   let output: IrisResponsePayload;
   if (Array.isArray(input)) {
     output = scrubMessages(input);
-  } else {
-    const envelope: IrisEnvelope = {};
+  } else if (isRecord(input)) {
+    const envelope: Record<string, unknown> = {};
     if (Array.isArray(input.messages)) envelope.messages = scrubMessages(input.messages);
     if (Array.isArray(input.data)) envelope.data = scrubMessages(input.data);
     if (Object.hasOwn(input, "message")) {
@@ -150,6 +148,8 @@ export function scrubIrisFixture(input: unknown): IrisResponsePayload {
       if (sourceTxHash !== undefined) envelope.sourceTxHash = sourceTxHash;
     }
     output = envelope;
+  } else {
+    throw new TypeError("Input is not a recognized Iris response payload");
   }
 
   if (!isIrisResponsePayload(output)) {

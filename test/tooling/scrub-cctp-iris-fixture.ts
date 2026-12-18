@@ -1,7 +1,4 @@
-import {
-  MAX_CCTP_FIXTURE_INPUT_BYTES,
-  scrubIrisFixture,
-} from "./cctp-iris-fixture.js";
+import { MAX_CCTP_FIXTURE_INPUT_BYTES, scrubIrisFixture } from "./cctp-iris-fixture.js";
 
 async function readInput(): Promise<string> {
   const chunks: Buffer[] = [];

@@ -227,13 +227,13 @@ on the operator's behalf.
 Use these read-only interfaces to inspect where an Axelar transfer stands without mutating state
 or submitting transactions:
 
-| Check | Interface | What it reads | Live RPC / Provider calls |
-| --- | --- | --- | --- |
-| Indexed evidence & checklist | `GET /v1/transfers/:id/evidence` | `axelar_delivery_evidence` and `axelar_status_quarantine` | None (DB only) |
-| Operator support export | `GET /v1/transfers/:id/support-snapshot` | Source transfer anchors, canonical proof route facts, normalized `evidenceOutcome` | None (DB only) |
-| Source-to-payout reconciliation | `npm run rails:reconcile -- [--transfer-id <id>] [--limit <1..500>] [--format json]` | Single `REPEATABLE READ, READ ONLY` join across `outbound_transfer`, `rail_attestation`, `inbound_delivery`, and `axelar_delivery_evidence` | None (DB only) |
-| Rail backlog & retry stage | `npm run rails:backlog -- --route 1 [--stage <stage>] [--retry-class <class>]` | `outbound_transfer`, `rail_attestation`, `inbound_delivery`, and `pending_claim` | None (DB only) |
-| Source gas evidence scan | `ingestAxelarGasEvidence` (`axelar_gas_scan` / `axelar_gas_evidence`) | Source EVM receipt logs (`GasPaid`, `GasAdded`, `Refunded`) | Read-only `getTransactionReceipt` on source EVM |
+| Check                           | Interface                                                                            | What it reads                                                                                                                               | Live RPC / Provider calls                       |
+| ------------------------------- | ------------------------------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------- |
+| Indexed evidence & checklist    | `GET /v1/transfers/:id/evidence`                                                     | `axelar_delivery_evidence` and `axelar_status_quarantine`                                                                                   | None (DB only)                                  |
+| Operator support export         | `GET /v1/transfers/:id/support-snapshot`                                             | Source transfer anchors, canonical proof route facts, normalized `evidenceOutcome`                                                          | None (DB only)                                  |
+| Source-to-payout reconciliation | `npm run rails:reconcile -- [--transfer-id <id>] [--limit <1..500>] [--format json]` | Single `REPEATABLE READ, READ ONLY` join across `outbound_transfer`, `rail_attestation`, `inbound_delivery`, and `axelar_delivery_evidence` | None (DB only)                                  |
+| Rail backlog & retry stage      | `npm run rails:backlog -- --route 1 [--stage <stage>] [--retry-class <class>]`       | `outbound_transfer`, `rail_attestation`, `inbound_delivery`, and `pending_claim`                                                            | None (DB only)                                  |
+| Source gas evidence scan        | `ingestAxelarGasEvidence` (`axelar_gas_scan` / `axelar_gas_evidence`)                | Source EVM receipt logs (`GasPaid`, `GasAdded`, `Refunded`)                                                                                 | Read-only `getTransactionReceipt` on source EVM |
 
 ### Supported recovery and support paths
 

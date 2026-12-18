@@ -1,11 +1,7 @@
 /**
  * Read-only comparison of two public rail queue snapshots for incident handoffs.
  */
-import type {
-  BacklogInspectionReport,
-  BacklogRetryState,
-  MissingProofStage,
-} from "./types.js";
+import type { BacklogInspectionReport, BacklogRetryState, MissingProofStage } from "./types.js";
 
 const RETRY_STATES: readonly BacklogRetryState[] = [
   "never_checked",
@@ -276,10 +272,7 @@ export function compareRailSnapshots(
         baseline.summary.maxReceiptVerificationDelayMs,
         current.summary.maxReceiptVerificationDelayMs,
       ),
-      oldestOverdueByMs: nullableDelta(
-        oldestOverdueByMs(baseline),
-        oldestOverdueByMs(current),
-      ),
+      oldestOverdueByMs: nullableDelta(oldestOverdueByMs(baseline), oldestOverdueByMs(current)),
       oldestEligibleAgeMs: nullableDelta(
         oldestEligibleAgeMs(baseline),
         oldestEligibleAgeMs(current),

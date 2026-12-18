@@ -79,7 +79,9 @@ function buildAssumptions(
   throughputPerSecond: number | null,
 ): readonly string[] {
   const rateText =
-    throughputPerSecond === null ? "unestablished" : `${throughputPerSecond.toFixed(3)} transfers/s`;
+    throughputPerSecond === null
+      ? "unestablished"
+      : `${throughputPerSecond.toFixed(3)} transfers/s`;
   return [
     "Dry-run forecast only; no queue state, leases, or worker settings are modified.",
     "Assumes zero new inbound arrivals during the drain window (net backlog drain).",

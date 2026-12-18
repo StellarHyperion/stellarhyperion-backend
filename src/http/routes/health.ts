@@ -26,7 +26,6 @@ import {
   worstOf,
 } from "../../runtime/readiness.js";
 import { sanitizeDiagnosticText } from "../../logging/logger.js";
-import { sanitizeBuildRevision } from "../../config/build-revision.js";
 
 const LIVENESS_MEANING =
   "This process is running and answering. It says nothing about Postgres or the chains. Use /ready for that.";
@@ -131,21 +130,24 @@ export function registerHealthRoutes(app: FastifyInstance, deps: ServerDeps): vo
     // Degraded still serves. One stalled chain watcher is a reason to alert, not a reason to stop
     // answering questions about the three chains that are fine.
     const status = evaluated.state === "down" ? 503 : 200;
-    return reply.header("Cache-Control", "no-store").code(status).send({
-      status: evaluated.state,
-      meaning: apiOnly ? API_READINESS_MEANING : READINESS_MEANING,
-      network: deps.config.network,
-      deploymentMode: deps.config.deploymentMode,
-      policy: deps.config.readinessPolicy,
-      indexer: !apiOnly && deps.config.indexer.enabled ? "enabled" : "disabled",
-      checks: evaluated.checks,
-      ...(apiOnly
-        ? {}
-        : {
-            runCorrelation,
-            workerRuns: dbCheck.state === "down" ? [] : await readWorkerRuns(deps.db),
-          }),
-    });
+    return reply
+      .header("Cache-Control", "no-store")
+      .code(status)
+      .send({
+        status: evaluated.state,
+        meaning: apiOnly ? API_READINESS_MEANING : READINESS_MEANING,
+        network: deps.config.network,
+        deploymentMode: deps.config.deploymentMode,
+        policy: deps.config.readinessPolicy,
+        indexer: !apiOnly && deps.config.indexer.enabled ? "enabled" : "disabled",
+        checks: evaluated.checks,
+        ...(apiOnly
+          ? {}
+          : {
+              runCorrelation,
+              workerRuns: dbCheck.state === "down" ? [] : await readWorkerRuns(deps.db),
+            }),
+      });
   });
 }
 

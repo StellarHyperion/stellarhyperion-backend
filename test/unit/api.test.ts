@@ -5,10 +5,15 @@
  * and lifecycle stage derivation without requiring a live Postgres instance.
  */
 import { readFileSync } from "node:fs";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 
 import { loadConfig } from "../../src/config/config.js";
 import type { Database } from "../../src/db/pool.js";
+import {
+  MAX_ROUTE_HEALTH_HISTORY_LIMIT,
+  ROUTE_HEALTH_HISTORY_RETENTION,
+  ROUTE_HEALTH_SAMPLE_AGE_POLICY,
+} from "../../src/http/routes/routes.js";
 import { buildServer } from "../../src/http/server.js";
 import { completeEnv } from "../helpers.js";
 import { capturingLogger } from "../stellar-fakes.js";
@@ -293,9 +298,16 @@ describe("REST API endpoints", () => {
         actualPayout: { amount: payout.toString(), unit: "USDC", decimals: 6 },
         plannedMinimum: { amount: (99700000n - budget).toString(), unit: "USDC", decimals: 6 },
       });
-      expect(Object.values(evidence).every((amount) => typeof amount.amount === "string")).toBe(
-        true,
-      );
+      expect(
+        Object.values(evidence).every((item) => {
+          return (
+            typeof item === "object" &&
+            item !== null &&
+            "amount" in item &&
+            typeof (item as Record<string, unknown>).amount === "string"
+          );
+        }),
+      ).toBe(true);
       await app.close();
     },
   );
@@ -469,6 +481,280 @@ describe("REST API endpoints", () => {
     expect(body.routes[0].available).toBe(true);
     expect(body.routes[0].blocker.code).toBe(0);
     expect(body.routes[0].blocker.label).toBe("Ready");
+    expect(body.sampleAgePolicy).toEqual(ROUTE_HEALTH_SAMPLE_AGE_POLICY);
+    expect(typeof body.routes[0].sampleAgeMs).toBe("number");
+    expect(typeof body.routes[0].stale).toBe("boolean");
+  });
+
+  it("#390 exposes sample-age policy and stale hint without rewriting route availability", async () => {
+    vi.useFakeTimers();
+    try {
+      const now = new Date("2026-10-07T12:05:00.000Z");
+      vi.setSystemTime(now);
+
+      const staleObservedAt = new Date(
+        now.getTime() - ROUTE_HEALTH_SAMPLE_AGE_POLICY.maxSampleAgeMs - 1_000,
+      );
+      const freshObservedAt = new Date(now.getTime() - 10_000);
+
+      const db = new MockDb({
+        route_health: [
+          {
+            origin_chain: "stellar-testnet",
+            destination_chain: "sepolia",
+            route: 0,
+            token: "CAS_STALE_AVAILABLE",
+            available: true,
+            blocker: 0,
+            flow_available: "10000000",
+            observed_at: staleObservedAt,
+          },
+          {
+            origin_chain: "stellar-testnet",
+            destination_chain: "sepolia",
+            route: 1,
+            token: "CAS_FRESH_UNAVAILABLE",
+            available: false,
+            blocker: 1,
+            flow_available: "0",
+            observed_at: freshObservedAt,
+          },
+        ],
+      });
+
+      const app = buildServer({
+        config,
+        logger,
+        db: db as unknown as Database,
+        readiness: [],
+      });
+
+      const res = await app.inject({
+        method: "GET",
+        url: "/v1/routes/health",
+      });
+
+      expect(res.statusCode).toBe(200);
+      const body = res.json();
+      expect(body.sampleAgePolicy).toEqual(ROUTE_HEALTH_SAMPLE_AGE_POLICY);
+      expect(body.routes).toHaveLength(2);
+
+      // Stale sample keeps original available: true
+      expect(body.routes[0]).toMatchObject({
+        token: "CAS_STALE_AVAILABLE",
+        available: true,
+        sampleAgeMs: ROUTE_HEALTH_SAMPLE_AGE_POLICY.maxSampleAgeMs + 1_000,
+        stale: true,
+      });
+
+      // Fresh sample does not claim route is usable when original available is false
+      expect(body.routes[1]).toMatchObject({
+        token: "CAS_FRESH_UNAVAILABLE",
+        available: false,
+        sampleAgeMs: 10_000,
+        stale: false,
+      });
+
+      await app.close();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("#393 scopes route-health ETags to filters and schema version and returns 304 when unchanged", async () => {
+    vi.useFakeTimers();
+    try {
+      const now = new Date("2026-10-07T12:05:00.000Z");
+      vi.setSystemTime(now);
+      const observedAt = new Date(now.getTime() - 10_000);
+
+      const db = new MockDb({
+        route_health: [
+          {
+            origin_chain: "stellar-testnet",
+            destination_chain: "sepolia",
+            route: 0,
+            token: "USDC",
+            available: true,
+            blocker: 0,
+            flow_available: "10000000",
+            observed_at: observedAt,
+          },
+          {
+            origin_chain: "stellar-testnet",
+            destination_chain: "sepolia",
+            route: 1,
+            token: "USDC",
+            available: false,
+            blocker: 1,
+            flow_available: "0",
+            observed_at: observedAt,
+          },
+        ],
+      });
+
+      const app = buildServer({
+        config,
+        logger,
+        db: db as unknown as Database,
+        readiness: [],
+      });
+
+      const filteredV1 = await app.inject({
+        method: "GET",
+        url: "/v1/routes/health?route=0",
+      });
+      expect(filteredV1.statusCode).toBe(200);
+      expect(filteredV1.json().routes).toHaveLength(1);
+      expect(filteredV1.headers["cache-control"]).toBe(
+        "private, no-cache, max-age=0, must-revalidate",
+      );
+      const etagV1 = filteredV1.headers.etag;
+      expect(etagV1).toBeDefined();
+
+      // Advance clock slightly (without crossing stale threshold): ETag stays valid -> 304
+      vi.setSystemTime(new Date(now.getTime() + 5_000));
+      const unchanged = await app.inject({
+        method: "GET",
+        url: "/v1/routes/health?route=0",
+        headers: { "if-none-match": `W/${etagV1}` },
+      });
+      expect(unchanged.statusCode).toBe(304);
+      expect(unchanged.payload).toBe("");
+      expect(unchanged.headers.etag).toBe(etagV1);
+
+      // Different filter produces a different ETag and does not 304
+      const otherFilter = await app.inject({
+        method: "GET",
+        url: "/v1/routes/health?route=1",
+        headers: { "if-none-match": etagV1 },
+      });
+      expect(otherFilter.statusCode).toBe(200);
+      expect(otherFilter.json().routes).toHaveLength(1);
+      expect(otherFilter.headers.etag).not.toBe(etagV1);
+
+      // Different schema version produces a different ETag and does not 304
+      const filteredV11 = await app.inject({
+        method: "GET",
+        url: "/v1/routes/health?route=0",
+        headers: { "x-api-schema-version": "1.1", "if-none-match": etagV1 },
+      });
+      expect(filteredV11.statusCode).toBe(200);
+      expect(filteredV11.headers.etag).not.toBe(etagV1);
+
+      // Invalid filter returns 400
+      const invalidRoute = await app.inject({
+        method: "GET",
+        url: "/v1/routes/health?route=9",
+      });
+      expect(invalidRoute.statusCode).toBe(400);
+
+      await app.close();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("#394 returns bounded route-health history, documents retention, and distinguishes no_samples from unavailable", async () => {
+    const db = new MockDb({
+      route_health: [
+        {
+          origin_chain: "stellar-testnet",
+          destination_chain: "sepolia",
+          route: 0,
+          token: "USDC",
+          available: false,
+          blocker: 1,
+          flow_available: "0",
+          observed_at: new Date("2026-10-07T12:02:00Z"),
+        },
+        {
+          origin_chain: "stellar-testnet",
+          destination_chain: "sepolia",
+          route: 0,
+          token: "USDC",
+          available: true,
+          blocker: 0,
+          flow_available: "10000000",
+          observed_at: new Date("2026-10-07T12:01:00Z"),
+        },
+        {
+          origin_chain: "stellar-testnet",
+          destination_chain: "sepolia",
+          route: 0,
+          token: "USDC",
+          available: true,
+          blocker: 0,
+          flow_available: "20000000",
+          observed_at: new Date("2026-10-07T12:00:00Z"),
+        },
+      ],
+    });
+
+    const app = buildServer({
+      config,
+      logger,
+      db: db as unknown as Database,
+      readiness: [],
+    });
+
+    // Missing required tuple parameter -> 400
+    const missingToken = await app.inject({
+      method: "GET",
+      url: "/v1/routes/health/history?originChain=stellar-testnet&destinationChain=sepolia&route=0",
+    });
+    expect(missingToken.statusCode).toBe(400);
+    expect(missingToken.json().error).toBe("invalid_filter");
+
+    // No stored samples for tuple -> sampleStatus: "no_samples", latestAvailable: null
+    const empty = await app.inject({
+      method: "GET",
+      url: "/v1/routes/health/history?originChain=stellar-testnet&destinationChain=sepolia&route=1&token=USDC",
+    });
+    expect(empty.statusCode).toBe(200);
+    expect(empty.json()).toMatchObject({
+      tuple: {
+        originChain: "stellar-testnet",
+        destinationChain: "sepolia",
+        route: 1,
+        token: "USDC",
+      },
+      sampleStatus: "no_samples",
+      latestAvailable: null,
+      count: 0,
+      samples: [],
+      truncated: false,
+      maxLimit: MAX_ROUTE_HEALTH_HISTORY_LIMIT,
+      retention: ROUTE_HEALTH_HISTORY_RETENTION,
+    });
+
+    // Recorded unavailable sample -> sampleStatus: "unavailable", latestAvailable: false, capped at limit=2
+    const capped = await app.inject({
+      method: "GET",
+      url: "/v1/routes/health/history?originChain=stellar-testnet&destinationChain=sepolia&route=0&token=USDC&limit=2",
+    });
+    expect(capped.statusCode).toBe(200);
+    expect(capped.json()).toMatchObject({
+      sampleStatus: "unavailable",
+      latestAvailable: false,
+      count: 2,
+      limit: 2,
+      maxLimit: MAX_ROUTE_HEALTH_HISTORY_LIMIT,
+      truncated: true,
+      retention: ROUTE_HEALTH_HISTORY_RETENTION,
+    });
+    expect(capped.json().samples).toHaveLength(2);
+    expect(capped.json().samples[0].available).toBe(false);
+
+    // Explicit limit above maxLimit is capped
+    const overMax = await app.inject({
+      method: "GET",
+      url: "/v1/routes/health/history?originChain=stellar-testnet&destinationChain=sepolia&route=0&token=USDC&limit=9999",
+    });
+    expect(overMax.statusCode).toBe(200);
+    expect(overMax.json().limit).toBe(MAX_ROUTE_HEALTH_HISTORY_LIMIT);
+
+    await app.close();
   });
 
   it("serves system aggregate metrics", async () => {

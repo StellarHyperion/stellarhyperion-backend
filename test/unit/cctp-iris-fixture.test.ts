@@ -87,7 +87,7 @@ describe("CCTP Iris fixture scrubber", () => {
       messages: [
         {
           status: "pending_confirmations",
-          delayReason: `provider detail at ${"[redacted URL]"}`,
+          delayReason: "provider detail at [redacted URL]",
         },
       ],
       sourceTxHash: "[redacted URL]",
