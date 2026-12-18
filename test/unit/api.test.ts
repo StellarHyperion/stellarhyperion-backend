@@ -9,7 +9,11 @@ import { describe, expect, it, vi } from "vitest";
 
 import { loadConfig } from "../../src/config/config.js";
 import type { Database } from "../../src/db/pool.js";
-import { ROUTE_HEALTH_SAMPLE_AGE_POLICY } from "../../src/http/routes/routes.js";
+import {
+  MAX_ROUTE_HEALTH_HISTORY_LIMIT,
+  ROUTE_HEALTH_HISTORY_RETENTION,
+  ROUTE_HEALTH_SAMPLE_AGE_POLICY,
+} from "../../src/http/routes/routes.js";
 import { buildServer } from "../../src/http/server.js";
 import { completeEnv } from "../helpers.js";
 import { capturingLogger } from "../stellar-fakes.js";
@@ -642,6 +646,108 @@ describe("REST API endpoints", () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+
+  it("#394 returns bounded route-health history, documents retention, and distinguishes no_samples from unavailable", async () => {
+    const db = new MockDb({
+      route_health: [
+        {
+          origin_chain: "stellar-testnet",
+          destination_chain: "sepolia",
+          route: 0,
+          token: "USDC",
+          available: false,
+          blocker: 1,
+          flow_available: "0",
+          observed_at: new Date("2026-10-07T12:02:00Z"),
+        },
+        {
+          origin_chain: "stellar-testnet",
+          destination_chain: "sepolia",
+          route: 0,
+          token: "USDC",
+          available: true,
+          blocker: 0,
+          flow_available: "10000000",
+          observed_at: new Date("2026-10-07T12:01:00Z"),
+        },
+        {
+          origin_chain: "stellar-testnet",
+          destination_chain: "sepolia",
+          route: 0,
+          token: "USDC",
+          available: true,
+          blocker: 0,
+          flow_available: "20000000",
+          observed_at: new Date("2026-10-07T12:00:00Z"),
+        },
+      ],
+    });
+
+    const app = buildServer({
+      config,
+      logger,
+      db: db as unknown as Database,
+      readiness: [],
+    });
+
+    // Missing required tuple parameter -> 400
+    const missingToken = await app.inject({
+      method: "GET",
+      url: "/v1/routes/health/history?originChain=stellar-testnet&destinationChain=sepolia&route=0",
+    });
+    expect(missingToken.statusCode).toBe(400);
+    expect(missingToken.json().error).toBe("invalid_filter");
+
+    // No stored samples for tuple -> sampleStatus: "no_samples", latestAvailable: null
+    const empty = await app.inject({
+      method: "GET",
+      url: "/v1/routes/health/history?originChain=stellar-testnet&destinationChain=sepolia&route=1&token=USDC",
+    });
+    expect(empty.statusCode).toBe(200);
+    expect(empty.json()).toMatchObject({
+      tuple: {
+        originChain: "stellar-testnet",
+        destinationChain: "sepolia",
+        route: 1,
+        token: "USDC",
+      },
+      sampleStatus: "no_samples",
+      latestAvailable: null,
+      count: 0,
+      samples: [],
+      truncated: false,
+      maxLimit: MAX_ROUTE_HEALTH_HISTORY_LIMIT,
+      retention: ROUTE_HEALTH_HISTORY_RETENTION,
+    });
+
+    // Recorded unavailable sample -> sampleStatus: "unavailable", latestAvailable: false, capped at limit=2
+    const capped = await app.inject({
+      method: "GET",
+      url: "/v1/routes/health/history?originChain=stellar-testnet&destinationChain=sepolia&route=0&token=USDC&limit=2",
+    });
+    expect(capped.statusCode).toBe(200);
+    expect(capped.json()).toMatchObject({
+      sampleStatus: "unavailable",
+      latestAvailable: false,
+      count: 2,
+      limit: 2,
+      maxLimit: MAX_ROUTE_HEALTH_HISTORY_LIMIT,
+      truncated: true,
+      retention: ROUTE_HEALTH_HISTORY_RETENTION,
+    });
+    expect(capped.json().samples).toHaveLength(2);
+    expect(capped.json().samples[0].available).toBe(false);
+
+    // Explicit limit above maxLimit is capped
+    const overMax = await app.inject({
+      method: "GET",
+      url: "/v1/routes/health/history?originChain=stellar-testnet&destinationChain=sepolia&route=0&token=USDC&limit=9999",
+    });
+    expect(overMax.statusCode).toBe(200);
+    expect(overMax.json().limit).toBe(MAX_ROUTE_HEALTH_HISTORY_LIMIT);
+
+    await app.close();
   });
 
   it("serves system aggregate metrics", async () => {

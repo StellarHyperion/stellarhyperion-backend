@@ -826,6 +826,22 @@ describe("public response differential runner", () => {
       ),
     ).toEqual([]);
 
+    const routeHistory = await app.inject({
+      method: "GET",
+      url: "/v1/routes/health/history?originChain=stellar-testnet&destinationChain=sepolia&route=1&token=USDC",
+      headers: { "x-api-schema-version": "1.1" },
+    });
+    expect(routeHistory.statusCode).toBe(200);
+    expect(
+      validateOpenApiOperationResponse(
+        openApi,
+        "/v1/routes/health/history",
+        "get",
+        routeHistory.statusCode,
+        routeHistory.json(),
+      ),
+    ).toEqual([]);
+
     const transferResult = await pg.query(
       "SELECT id::text FROM outbound_transfer WHERE origin_tx = 'source-hash' LIMIT 1",
     );
