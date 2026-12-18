@@ -417,11 +417,23 @@
         "tags": ["Route health"],
         "summary": "Get latest indexed availability samples for configured routes",
         "parameters": [
+          { "name": "originChain", "in": "query", "schema": { "type": "string" } },
+          { "name": "destinationChain", "in": "query", "schema": { "type": "string" } },
+          {
+            "name": "route",
+            "in": "query",
+            "schema": { "type": "integer", "minimum": 0, "maximum": 3 }
+          },
+          { "name": "token", "in": "query", "schema": { "type": "string" } },
+          { "name": "available", "in": "query", "schema": { "type": "boolean" } },
           { "$ref": "#/components/parameters/SchemaVersionHeader" },
           { "$ref": "#/components/parameters/SchemaVersionQuery" }
         ],
         "responses": {
           "200": { "$ref": "#/components/responses/RouteHealth" },
+          "304": {
+            "description": "The route-health snapshot has not changed; see the ETag response header."
+          },
           "400": { "$ref": "#/components/responses/Error" },
           "429": { "$ref": "#/components/responses/Error" },
           "500": { "$ref": "#/components/responses/Error" },

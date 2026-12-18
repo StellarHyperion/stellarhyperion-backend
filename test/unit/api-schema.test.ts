@@ -160,9 +160,9 @@ describe("HTTP queries against the migrated PostgreSQL schema", () => {
 
     const firstRead = await app.inject("/v1/routes/health");
     expect(firstRead.statusCode).toBe(200);
-    const first = firstRead.json().routes.find(
-      (route: { originChain: string }) => route.originChain === identity[0],
-    );
+    const first = firstRead
+      .json()
+      .routes.find((route: { originChain: string }) => route.originChain === identity[0]);
     expect(first).toMatchObject({
       blocker: { code: 1 },
       flowAvailable: "100",
@@ -178,14 +178,47 @@ describe("HTTP queries against the migrated PostgreSQL schema", () => {
 
     const secondRead = await app.inject("/v1/routes/health");
     expect(secondRead.statusCode).toBe(200);
-    const second = secondRead.json().routes.find(
-      (route: { originChain: string }) => route.originChain === identity[0],
-    );
+    const second = secondRead
+      .json()
+      .routes.find((route: { originChain: string }) => route.originChain === identity[0]);
     expect(second).toMatchObject({
       blocker: { code: 2 },
       flowAvailable: "200",
       observedAt: "2026-10-07T12:01:00.000Z",
     });
+  });
+  it("#393 supports conditional reads for filtered route-health snapshots and invalidates on new sample", async () => {
+    await pg.query(
+      `INSERT INTO route_health (origin_chain, destination_chain, route, token, available, flow_available, sampled_at)
+       VALUES ('stellar-testnet', 'sepolia', 2, 'USDC', true, 50000000, now())`,
+    );
+    const url = "/v1/routes/health?originChain=stellar-testnet&route=2";
+    const initial = await app.inject({ method: "GET", url });
+    expect(initial.statusCode).toBe(200);
+    expect(initial.json().routes).toHaveLength(1);
+    const etag = initial.headers.etag;
+    expect(etag).toBeDefined();
+
+    const notModified = await app.inject({
+      method: "GET",
+      url,
+      headers: { "if-none-match": etag },
+    });
+    expect(notModified.statusCode).toBe(304);
+    expect(notModified.payload).toBe("");
+
+    await pg.query(
+      `INSERT INTO route_health (origin_chain, destination_chain, route, token, available, flow_available, sampled_at)
+       VALUES ('stellar-testnet', 'sepolia', 2, 'USDC', false, 0, now() + interval '1 second')`,
+    );
+    const updated = await app.inject({
+      method: "GET",
+      url,
+      headers: { "if-none-match": etag },
+    });
+    expect(updated.statusCode).toBe(200);
+    expect(updated.headers.etag).not.toBe(etag);
+    expect(updated.json().routes[0].available).toBe(false);
   });
   it("reads actual cursor position/hash column names in metrics", async () => {
     const response = await app.inject("/v1/metrics");

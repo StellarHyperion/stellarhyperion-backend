@@ -550,6 +550,100 @@ describe("REST API endpoints", () => {
     }
   });
 
+  it("#393 scopes route-health ETags to filters and schema version and returns 304 when unchanged", async () => {
+    vi.useFakeTimers();
+    try {
+      const now = new Date("2026-10-07T12:05:00.000Z");
+      vi.setSystemTime(now);
+      const observedAt = new Date(now.getTime() - 10_000);
+
+      const db = new MockDb({
+        route_health: [
+          {
+            origin_chain: "stellar-testnet",
+            destination_chain: "sepolia",
+            route: 0,
+            token: "USDC",
+            available: true,
+            blocker: 0,
+            flow_available: "10000000",
+            observed_at: observedAt,
+          },
+          {
+            origin_chain: "stellar-testnet",
+            destination_chain: "sepolia",
+            route: 1,
+            token: "USDC",
+            available: false,
+            blocker: 1,
+            flow_available: "0",
+            observed_at: observedAt,
+          },
+        ],
+      });
+
+      const app = buildServer({
+        config,
+        logger,
+        db: db as unknown as Database,
+        readiness: [],
+      });
+
+      const filteredV1 = await app.inject({
+        method: "GET",
+        url: "/v1/routes/health?route=0",
+      });
+      expect(filteredV1.statusCode).toBe(200);
+      expect(filteredV1.json().routes).toHaveLength(1);
+      expect(filteredV1.headers["cache-control"]).toBe(
+        "private, no-cache, max-age=0, must-revalidate",
+      );
+      const etagV1 = filteredV1.headers.etag;
+      expect(etagV1).toBeDefined();
+
+      // Advance clock slightly (without crossing stale threshold): ETag stays valid -> 304
+      vi.setSystemTime(new Date(now.getTime() + 5_000));
+      const unchanged = await app.inject({
+        method: "GET",
+        url: "/v1/routes/health?route=0",
+        headers: { "if-none-match": `W/${etagV1}` },
+      });
+      expect(unchanged.statusCode).toBe(304);
+      expect(unchanged.payload).toBe("");
+      expect(unchanged.headers.etag).toBe(etagV1);
+
+      // Different filter produces a different ETag and does not 304
+      const otherFilter = await app.inject({
+        method: "GET",
+        url: "/v1/routes/health?route=1",
+        headers: { "if-none-match": etagV1 },
+      });
+      expect(otherFilter.statusCode).toBe(200);
+      expect(otherFilter.json().routes).toHaveLength(1);
+      expect(otherFilter.headers.etag).not.toBe(etagV1);
+
+      // Different schema version produces a different ETag and does not 304
+      const filteredV11 = await app.inject({
+        method: "GET",
+        url: "/v1/routes/health?route=0",
+        headers: { "x-api-schema-version": "1.1", "if-none-match": etagV1 },
+      });
+      expect(filteredV11.statusCode).toBe(200);
+      expect(filteredV11.headers.etag).not.toBe(etagV1);
+
+      // Invalid filter returns 400
+      const invalidRoute = await app.inject({
+        method: "GET",
+        url: "/v1/routes/health?route=9",
+      });
+      expect(invalidRoute.statusCode).toBe(400);
+
+      await app.close();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("serves system aggregate metrics", async () => {
     const db = new MockDb({
       outbound_transfer: [{ count: 120 }],
