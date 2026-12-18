@@ -19,6 +19,7 @@ import { readProofRejectionMetrics } from "../proof-rejection-metrics.js";
 import { readKeeperSubmissionMetrics } from "../../keeper/outcomes.js";
 import { readWorkerRuns } from "../../runtime/worker-runs.js";
 import { readCommittedReorgRecovery, reorgRecoveryState } from "../reorg-recovery.js";
+import { readRailPollingMetrics } from "../../rails/polling-metrics.js";
 
 export function registerMetricsRoutes(app: FastifyInstance, deps: ServerDeps): void {
   const db: Database = deps.db;
@@ -219,6 +220,7 @@ export function registerMetricsRoutes(app: FastifyInstance, deps: ServerDeps): v
         downWorkers,
       },
       keeperSubmissions,
+      railPolling: readRailPollingMetrics(),
     });
   });
 }
