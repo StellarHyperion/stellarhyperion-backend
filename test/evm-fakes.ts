@@ -19,7 +19,13 @@ import { join } from "node:path";
 import { encodeEventTopics, encodeAbiParameters, type AbiEvent, type Hex } from "viem";
 import { hyperionRouterAbi } from "@hyperion/protocol/abi";
 
-import type { BlockStamp, EvmClient, LogQuery, RawEvmLog } from "../src/chains/evm/client.js";
+import type {
+  BlockStamp,
+  EvmClient,
+  EvmReceipt,
+  LogQuery,
+  RawEvmLog,
+} from "../src/chains/evm/client.js";
 import { FIXTURES_DIR } from "./helpers.js";
 
 interface CapturedFixture {
@@ -77,14 +83,19 @@ export interface FakeEvmClientOptions {
   readonly chainId?: number;
   /** Blocks the node no longer has, which is how a vanished block is expressed. */
   readonly missing?: readonly bigint[];
+  /** Explicit receipts by transaction hash; null marks a missing receipt. */
+  readonly receipts?:
+    ReadonlyMap<string, EvmReceipt | null> | Readonly<Record<string, EvmReceipt | null>>;
 }
 
 export class FakeEvmClient implements EvmClient {
   readonly logQueries: LogQuery[] = [];
   readonly blockQueries: bigint[][] = [];
+  readonly receiptQueries: Hex[] = [];
   /** Counted, because the watcher is supposed to ask this once per process and not once per pass. */
   chainIdCalls = 0;
 
+  private readonly receiptOverrides = new Map<string, EvmReceipt | null>();
   private log: RawEvmLog[];
   private head: bigint;
   private readonly missing = new Set<bigint>();
@@ -100,6 +111,18 @@ export class FakeEvmClient implements EvmClient {
       options.head ??
       this.log.reduce((max, entry) => (entry.blockNumber > max ? entry.blockNumber : max), 0n) + 1n;
     for (const block of options.missing ?? []) this.missing.add(block);
+    if (options.receipts !== undefined) {
+      const entries =
+        options.receipts instanceof Map
+          ? options.receipts.entries()
+          : Object.entries(options.receipts);
+      for (const [hash, receipt] of entries) this.receiptOverrides.set(hash.toLowerCase(), receipt);
+    }
+  }
+
+  /** Replace or remove the receipt for one transaction hash on a live fake. */
+  setReceipt(hash: Hex, receipt: EvmReceipt | null): void {
+    this.receiptOverrides.set(hash.toLowerCase(), receipt);
   }
 
   get latest(): bigint {
@@ -154,8 +177,49 @@ export class FakeEvmClient implements EvmClient {
           a.blockNumber === b.blockNumber
             ? a.logIndex - b.logIndex
             : Number(a.blockNumber - b.blockNumber),
+        )
+        .map((entry) =>
+          entry.blockHash === undefined
+            ? { ...entry, blockHash: this.stampFor(entry.blockNumber).hash }
+            : entry,
         ),
     );
+  }
+
+  receipt(transactionHash: Hex): Promise<EvmReceipt | null> {
+    const key = transactionHash.toLowerCase();
+    this.receiptQueries.push(transactionHash);
+    if (this.receiptOverrides.has(key))
+      return Promise.resolve(this.receiptOverrides.get(key) ?? null);
+    const logs = this.log.filter((entry) => entry.transactionHash.toLowerCase() === key);
+    const first = logs[0];
+    if (first === undefined) return Promise.resolve(null);
+    const blockHash = this.stampFor(first.blockNumber).hash;
+    return Promise.resolve({
+      transactionHash: first.transactionHash,
+      blockNumber: first.blockNumber,
+      blockHash,
+      status: "success",
+      logs: logs.map((entry) => ({
+        ...entry,
+        blockHash: entry.blockHash ?? this.stampFor(entry.blockNumber).hash,
+      })),
+    });
+  }
+
+  transactionReceipt(transactionHash: Hex): Promise<EvmReceipt | null> {
+    return this.receipt(transactionHash);
+  }
+
+  async receipts(transactionHashes: readonly Hex[]): Promise<Map<string, EvmReceipt>> {
+    const found = new Map<string, EvmReceipt>();
+    const results = await Promise.all(
+      transactionHashes.map(async (hash) => ({ hash, receipt: await this.receipt(hash) })),
+    );
+    for (const { hash, receipt } of results) {
+      if (receipt !== null) found.set(hash.toLowerCase(), receipt);
+    }
+    return found;
   }
 
   blocks(numbers: readonly bigint[]): Promise<Map<bigint, BlockStamp>> {

@@ -54,8 +54,14 @@ import {
   type EvmFinalityPolicy,
   type EvmFinalityPolicyChange,
 } from "./store.js";
-import { decodeRouterLog, fetchEvmLogsAdaptive, LogShapeError, signatureOf } from "./logs.js";
-import type { EvmClient, RawEvmLog } from "./client.js";
+import {
+  decodeRouterLog,
+  fetchEvmLogsAdaptive,
+  LogShapeError,
+  signatureOf,
+  verifyEvmLogReceipts,
+} from "./logs.js";
+import type { EvmClient, EvmReceipt, RawEvmLog } from "./client.js";
 import { readEvmBlockCheckpointHash, recordEvmBlockCheckpoint } from "./checkpoints.js";
 
 /**
@@ -234,15 +240,15 @@ export class EvmWatcher {
         throw new Error("Canonical replay transaction context is missing or unsupported.");
       context.set(logKey(entry.log), transaction);
     }
-    const pairing = new ClaimPairing();
-    const conflicts = this.findOrderingConflicts(
-      [
-        ...evidence.map((entry) => entry.log).filter((log) => !context.has(logKey(log))),
-        ...[...context.values()].flat(),
-      ].filter(
-        (log, index, logs) => logs.findIndex((other) => logKey(other) === logKey(log)) === index,
-      ),
+    const replayLogs = [
+      ...evidence.map((entry) => entry.log).filter((log) => !context.has(logKey(log))),
+      ...[...context.values()].flat(),
+    ].filter(
+      (log, index, logs) => logs.findIndex((other) => logKey(other) === logKey(log)) === index,
     );
+    const replayReceipts = await this.fetchReceipts(replayLogs, signal);
+    const pairing = new ClaimPairing();
+    const conflicts = this.findOrderingConflicts(replayLogs);
     let written = 0;
     let ignored = 0;
     await db.transaction(async (tx) => {
@@ -258,11 +264,19 @@ export class EvmWatcher {
           stamp?.hash.toLowerCase() !== entry.blockHash.toLowerCase()
         )
           throw new Error("Quarantined evidence is outside the confirmed canonical deployment.");
+        const supportLogs = context.get(logKey(entry.log)) ?? [];
+        const backing = verifyEvmLogReceipts([entry.log, ...supportLogs], blocks, replayReceipts);
+        if (backing.get(logKey(entry.log))?.kind === "rejected") {
+          ignored++;
+          continue;
+        }
+        if (supportLogs.some((support) => backing.get(logKey(support))?.kind !== "accepted"))
+          throw new Error("Canonical replay transaction context is missing or unsupported.");
         if (conflicts.has(logKey(entry.log))) {
           ignored++;
           continue;
         }
-        for (const support of context.get(logKey(entry.log)) ?? []) {
+        for (const support of supportLogs) {
           if (
             support.logIndex < entry.log.logIndex &&
             decodeRouterLog(support)?.name === "ClaimParked"
@@ -326,11 +340,15 @@ export class EvmWatcher {
     const blocks = await client.blocks([...wanted], signal);
     if (!blocks.has(to)) throw new Error(`backfill end block ${to.toString()} is unavailable`);
     throwIfAborted(signal);
+    const receipts = await this.fetchReceipts(logs, signal);
+    const receiptBacking = verifyEvmLogReceipts(logs, blocks, receipts);
 
     let written = 0;
     let ignored = 0;
     const pairing = new ClaimPairing();
-    const conflicts = this.findOrderingConflicts(logs);
+    const conflicts = this.findOrderingConflicts(
+      logs.filter((log) => !log.removed && receiptBacking.get(logKey(log))?.kind === "accepted"),
+    );
     let diagnosticCount = 0;
     await db.transaction(async (tx) => {
       await tx.query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))", [
@@ -339,6 +357,30 @@ export class EvmWatcher {
       for (const log of logs) {
         if (signal.aborted) throw new DOMException("backfill cancelled", "AbortError");
         if (log.removed) {
+          ignored += 1;
+          continue;
+        }
+        const backing = receiptBacking.get(logKey(log));
+        if (backing?.kind === "rejected") {
+          const stamp = blocks.get(log.blockNumber);
+          if (stamp === undefined) throw new Error("missing canonical quarantine timestamp");
+          const eventName = decodeRouterLog(log)?.name ?? signatureOf(log);
+          await this.reject(tx, log, "receipt_mismatch", backing.reason, eventName);
+          if (diagnosticCount++ < MAX_QUARANTINED_LOGS_PER_PASS)
+            await quarantineEvmLog(
+              tx,
+              {
+                chainKey,
+                block: log.blockNumber,
+                txHash: log.transactionHash,
+                logIndex: log.logIndex,
+                eventName,
+                reason: backing.reason,
+                raw: log,
+                blockHash: stamp.hash,
+              },
+              new Date(Number(stamp.timestamp) * 1000),
+            );
           ignored += 1;
           continue;
         }
@@ -528,11 +570,15 @@ export class EvmWatcher {
         );
         return false;
       }
+      const receipts = await this.fetchReceipts(logs, signal);
+      const receiptBacking = verifyEvmLogReceipts(logs, blocks, receipts);
 
       let written = 0;
       let ignored = 0;
       const pairing = new ClaimPairing();
-      const quarantined = this.findOrderingConflicts(logs);
+      const quarantined = this.findOrderingConflicts(
+        logs.filter((log) => !log.removed && receiptBacking.get(logKey(log))?.kind === "accepted"),
+      );
       let recordedQuarantines = 0;
 
       // One transaction for the range, the cursor advance, and the finality-policy provenance.
@@ -568,6 +614,48 @@ export class EvmWatcher {
           if (log.removed) {
             // viem marks a log from an orphaned block. Indexing one would record a transfer that is
             // no longer on the chain.
+            ignored += 1;
+            continue;
+          }
+          const backing = receiptBacking.get(logKey(log));
+          if (backing?.kind === "rejected") {
+            const stamp = blocks.get(log.blockNumber);
+            if (stamp === undefined) {
+              throw new Error(
+                `no timestamp for receipt-rejected block ${log.blockNumber.toString()} on ${chainKey}`,
+              );
+            }
+            const eventName = decodeRouterLog(log)?.name ?? signatureOf(log);
+            // The rejection is durable even when the raw diagnostic budget is exhausted.
+            await this.reject(tx, log, "receipt_mismatch", backing.reason, eventName);
+            if (recordedQuarantines < MAX_QUARANTINED_LOGS_PER_PASS) {
+              recordedQuarantines += 1;
+              await quarantineEvmLog(
+                tx,
+                {
+                  chainKey,
+                  block: log.blockNumber,
+                  txHash: log.transactionHash,
+                  logIndex: log.logIndex,
+                  eventName,
+                  reason: backing.reason,
+                  raw: log,
+                  blockHash: stamp.hash,
+                },
+                new Date(Number(stamp.timestamp) * 1000),
+              );
+              logger.warn(
+                {
+                  chain: chainKey,
+                  block: log.blockNumber.toString(),
+                  txHash: log.transactionHash,
+                  logIndex: log.logIndex,
+                  event: eventName,
+                  reason: backing.reason,
+                },
+                "rejected EVM log without canonical successful receipt backing",
+              );
+            }
             ignored += 1;
             continue;
           }
@@ -892,6 +980,45 @@ export class EvmWatcher {
     return from;
   }
 
+  private async fetchReceipts(
+    logs: readonly RawEvmLog[],
+    signal: AbortSignal,
+  ): Promise<Map<string, EvmReceipt>> {
+    const wanted = new Map<string, Hex>();
+    for (const log of logs) {
+      if (log.removed) continue;
+      const key = log.transactionHash.toLowerCase();
+      if (!wanted.has(key)) wanted.set(key, log.transactionHash);
+    }
+    if (wanted.size === 0) return new Map();
+    const { client } = this.options;
+    const hashes = [...wanted.values()];
+    const found = new Map<string, EvmReceipt>();
+    const record = (key: string, receipt: EvmReceipt | null | undefined): void => {
+      if (receipt === null || receipt === undefined) return;
+      found.set(key, receipt);
+    };
+    if (client.receipts !== undefined) {
+      const result = await client.receipts(hashes, signal);
+      const normalized = new Map<string, EvmReceipt>();
+      for (const [hash, receipt] of result) normalized.set(hash.toLowerCase(), receipt);
+      for (const [key, original] of wanted)
+        record(key, normalized.get(key) ?? result.get(original));
+      return found;
+    }
+    const readOne = client.receipt?.bind(client) ?? client.transactionReceipt?.bind(client);
+    if (readOne === undefined)
+      throw new Error("EVM client does not provide canonical transaction receipt evidence");
+    const results = await Promise.all(
+      [...wanted].map(async ([key, hash]) => ({
+        key,
+        receipt: await readOne(hash, signal),
+      })),
+    );
+    for (const { key, receipt } of results) record(key, receipt);
+    return found;
+  }
+
   private async apply(
     tx: Queryable,
     log: RawEvmLog,
@@ -1109,7 +1236,7 @@ interface OrderingConflict {
 }
 
 function logKey(log: Pick<RawEvmLog, "blockNumber" | "transactionHash" | "logIndex">): string {
-  return `${log.blockNumber.toString()}|${log.transactionHash}|${String(log.logIndex)}`;
+  return `${log.blockNumber.toString()}|${log.transactionHash.toLowerCase()}|${String(log.logIndex)}`;
 }
 
 function min(a: bigint, b: bigint): bigint {

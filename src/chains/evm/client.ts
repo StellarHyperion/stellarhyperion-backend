@@ -209,6 +209,8 @@ export interface RawEvmLog {
   readonly address: Hex;
   readonly blockNumber: bigint;
   readonly transactionHash: Hex;
+  /** Canonical block identity reported by the node with the log, when available. */
+  readonly blockHash?: Hex;
   readonly logIndex: number;
   readonly data: Hex;
   /**
@@ -221,6 +223,19 @@ export interface RawEvmLog {
   readonly topics: [] | [Hex, ...Hex[]];
   /** Set by the node when the log is from a block that is no longer canonical. */
   readonly removed: boolean;
+}
+
+export interface RawEvmReceiptLog extends RawEvmLog {
+  /** Receipt logs carry the block identity they were executed in. */
+  readonly blockHash?: Hex;
+}
+
+export interface EvmReceipt {
+  readonly transactionHash: Hex;
+  readonly blockNumber: bigint;
+  readonly blockHash: Hex;
+  readonly status: "success" | "reverted";
+  readonly logs: readonly RawEvmReceiptLog[];
 }
 
 export interface BlockStamp {
@@ -258,6 +273,21 @@ export interface EvmClient {
   logs(query: LogQuery, signal?: AbortSignal): Promise<readonly RawEvmLog[]>;
   /** Hash and timestamp for each block asked for. A block missing from the map is gone. */
   blocks(numbers: readonly bigint[], signal?: AbortSignal): Promise<Map<bigint, BlockStamp>>;
+  /** Canonical transaction receipts for each requested hash. Missing entries are gone. */
+  receipts?(
+    transactionHashes: readonly Hex[],
+    signal?: AbortSignal,
+  ): Promise<Map<string, EvmReceipt>>;
+  /** One canonical transaction receipt, or null when the transaction is absent. */
+  receipt?(transactionHash: Hex, signal?: AbortSignal): Promise<EvmReceipt | null>;
+  /** Alias for a single receipt read, matching the underlying RPC name. */
+  transactionReceipt?(transactionHash: Hex, signal?: AbortSignal): Promise<EvmReceipt | null>;
+}
+
+function isTransactionReceiptNotFound(error: unknown): boolean {
+  if (error === null || typeof error !== "object") return false;
+  const name = "name" in error ? String(error.name) : "";
+  return name === "TransactionReceiptNotFoundError" || name === "TransactionNotFoundError";
 }
 
 export interface ViemClientOptions {
@@ -339,6 +369,37 @@ export function viemClient(
     transport,
   });
 
+  const readReceipt = async (
+    transactionHash: Hex,
+    signal?: AbortSignal,
+  ): Promise<EvmReceipt | null> => {
+    signal?.throwIfAborted();
+    try {
+      const receipt = await client.getTransactionReceipt({ hash: transactionHash });
+      signal?.throwIfAborted();
+      return {
+        transactionHash: receipt.transactionHash,
+        blockNumber: receipt.blockNumber,
+        blockHash: receipt.blockHash,
+        status: receipt.status,
+        logs: receipt.logs.map((log) => ({
+          address: log.address,
+          blockNumber: log.blockNumber,
+          blockHash: log.blockHash,
+          transactionHash: log.transactionHash,
+          logIndex: log.logIndex,
+          data: log.data,
+          topics: log.topics,
+          removed: log.removed,
+        })),
+      };
+    } catch (error) {
+      signal?.throwIfAborted();
+      if (isTransactionReceiptNotFound(error)) return null;
+      throw error;
+    }
+  };
+
   return {
     chainId: () => client.getChainId(),
 
@@ -363,11 +424,27 @@ export function viemClient(
         address: log.address,
         blockNumber: log.blockNumber,
         transactionHash: log.transactionHash,
+        blockHash: log.blockHash,
         logIndex: log.logIndex,
         data: log.data,
         topics: log.topics,
         removed: log.removed,
       }));
+    },
+
+    receipt: (transactionHash, signal) => readReceipt(transactionHash, signal),
+
+    transactionReceipt: (transactionHash, signal) => readReceipt(transactionHash, signal),
+
+    receipts: async (transactionHashes, signal) => {
+      const found = new Map<string, EvmReceipt>();
+      const results = await Promise.all(
+        transactionHashes.map(async (hash) => ({ hash, receipt: await readReceipt(hash, signal) })),
+      );
+      for (const { hash, receipt } of results) {
+        if (receipt !== null) found.set(hash.toLowerCase(), receipt);
+      }
+      return found;
     },
 
     blocks: async (numbers) => {
