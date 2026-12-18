@@ -216,6 +216,10 @@ A claim number identifies funds parked by a destination router after an unsucces
 
 `KEEPER_ENABLED=true` enables BullMQ jobs for router `keep_alive` and Stellar `settle_claim`. Supply a funded testnet `KEEPER_STELLAR_SECRET` from your secret store to submit them. With no signer, jobs report zero confirmed changes and dry-run status. Secrets are redacted from structured logs.
 
+For an isolated TTL/claim discovery walkthrough using in-memory fixtures, a throwaway signer and
+a fake RPC client, see [the safe keeper sandbox walkthrough](docs/keeper-sandbox-walkthrough.md).
+The fixture-based walkthrough does not start the worker or contact a Stellar network.
+
 ### Signed transaction checkpoints
 
 Before a signed keeper transaction is broadcast, its hash, intended operation, chain and contract are durably written to `keeper_checkpoint` with state `submitted`. Only a definitive terminal outcome changes the row to `confirmed` or `failed`; ambiguous responses and timeouts remain `submitted` and block new envelopes, so an unknown broadcast outcome can be reconciled by the saved hash before retrying. Recovery never generates a second claim payment attempt blindly, and no secret key or signed credential material appears in logs.
