@@ -809,13 +809,17 @@ export function registerTransferRoutes(app: FastifyInstance, deps: ServerDeps): 
     });
     let closed = false;
     let polling = false;
-    let disconnectReason: "ordinary_close" | "planned_shutdown" | "backpressure_timeout" | null =
-      null;
+    let disconnectReason:
+      | "ordinary_close"
+      | "planned_shutdown"
+      | "backpressure_timeout"
+      | "invalid_cursor"
+      | null = null;
     let pollTimer: ReturnType<typeof setInterval> | null = null;
     let heartbeatTimer: ReturnType<typeof setInterval> | null = null;
     let unregisterActive: (() => void) | null = null;
     const noteDisconnect = (
-      reason: "ordinary_close" | "planned_shutdown" | "backpressure_timeout",
+      reason: "ordinary_close" | "planned_shutdown" | "backpressure_timeout" | "invalid_cursor",
     ) => {
       // Keep the first real reason so cleanup/end doesn't overwrite it.
       disconnectReason ??= reason;
