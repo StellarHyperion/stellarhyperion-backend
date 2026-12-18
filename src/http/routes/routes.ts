@@ -117,6 +117,18 @@ function normalizeOptionalFilter(value: string | undefined): string | null {
   return trimmed.length > 0 ? trimmed : null;
 }
 
+export const LATEST_ROUTE_HEALTH_QUERY = `SELECT DISTINCT ON (origin_chain, destination_chain, route, token)
+              origin_chain,
+              destination_chain,
+              route,
+              token,
+              available,
+              blocker,
+              flow_available,
+              sampled_at AS observed_at
+         FROM route_health
+        ORDER BY origin_chain, destination_chain, route, token, id DESC`;
+
 export function registerRouteHealthRoutes(app: FastifyInstance, deps: ServerDeps): void {
   const db: Database = deps.db;
 
@@ -183,10 +195,10 @@ export function registerRouteHealthRoutes(app: FastifyInstance, deps: ServerDeps
       const whereClause = conditions.length > 0 ? `WHERE ${conditions.join(" AND ")}` : "";
 
       // Return latest sample per (origin_chain, destination_chain, route, token)
-      const { rows } = await requestQuery(
-        request,
-        db,
-        `SELECT DISTINCT ON (origin_chain, destination_chain, route, token)
+      const query =
+        whereClause === ""
+          ? LATEST_ROUTE_HEALTH_QUERY
+          : `SELECT DISTINCT ON (origin_chain, destination_chain, route, token)
                 origin_chain,
                 destination_chain,
                 route,
@@ -197,9 +209,8 @@ export function registerRouteHealthRoutes(app: FastifyInstance, deps: ServerDeps
                 sampled_at AS observed_at
            FROM route_health
            ${whereClause}
-          ORDER BY origin_chain, destination_chain, route, token, id DESC`,
-        params,
-      );
+          ORDER BY origin_chain, destination_chain, route, token, id DESC`;
+      const { rows } = await requestQuery(request, db, query, params);
 
       const nowMs = Date.now();
       const routes: FormattedRouteHealth[] = rows
