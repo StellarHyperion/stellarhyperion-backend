@@ -265,7 +265,7 @@ export function submitStellar(
         [hash, operation, chainKey, contract, signer, intent, phase],
       );
       const submissionId =
-        options.db !== undefined && options.jobName !== undefined
+        phase === "invoke" && options.db !== undefined && options.jobName !== undefined
           ? await recordKeeperSubmission(options.db, {
               jobName: options.jobName,
               signerPublicKey: signer,

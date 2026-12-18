@@ -1,4 +1,4 @@
-import { Account, Keypair, SorobanDataBuilder, rpc, xdr } from "@stellar/stellar-sdk";
+import { Account, Contract, Keypair, SorobanDataBuilder, rpc, xdr } from "@stellar/stellar-sdk";
 import { describe, expect, it } from "vitest";
 import { loadConfig } from "../../src/config/config.js";
 import { reconcileKeeperCheckpointsBeforeRetry, submitStellar } from "../../src/keeper/stellar.js";
@@ -6,15 +6,19 @@ import { BudgetTracker, runBudgetedCatchUp } from "../../src/runtime/budget.js";
 import { checkSchemaCompatibility, EXPECTED_SCHEMA_VERSION } from "../../src/db/schema.js";
 import { completeEnv } from "../helpers.js";
 
-function fixture() {
+function fixture(archivedFootprint = false) {
   const signer = Keypair.random();
   const config = loadConfig({ env: completeEnv({ KEEPER_STELLAR_SECRET: signer.secret() }) });
   const calls: string[] = [];
+  const checkpointPhases: string[] = [];
+  const outcomeStages: string[] = [];
+  let outcomeCount = 0;
   let pending: Record<string, unknown> | null = null;
   let confirmed: Record<string, unknown> | null = null;
   let accountSequence = 1;
   let broadcasts = 0;
   let preparations = 0;
+  let simulations = 0;
   let unknown = false;
   const db = {
     transaction: async <T>(work: (tx: { query: typeof query }) => Promise<T>) => work({ query }),
@@ -22,12 +26,22 @@ function fixture() {
   };
   function query(sql: string, params: readonly unknown[] = []) {
     calls.push(sql);
-    if (sql.includes("INSERT INTO keeper_checkpoint"))
+    if (sql.includes("INSERT INTO keeper_checkpoint")) {
       pending = { hash: params[0], intent_key: params[5], phase: params[6] };
+      checkpointPhases.push(String(params[6]));
+    }
+    if (sql.includes("INSERT INTO keeper_submission")) {
+      outcomeCount += 1;
+      outcomeStages.push(String(params[3]));
+    }
+    if (sql.includes("UPDATE keeper_submission SET stage=$2"))
+      outcomeStages.push(String(params[1]));
     if (sql.includes("UPDATE keeper_checkpoint")) {
       if (sql.includes("state = 'confirmed'") && pending) confirmed = pending;
       pending = null;
     }
+    if (sql.includes("INSERT INTO keeper_submission"))
+      return Promise.resolve({ rows: [{ id: "1" }], rowCount: 1 });
     if (sql.includes("INSERT INTO keeper_spending_window"))
       return Promise.resolve({ rows: [{ window_key: params[3] }], rowCount: 1 });
     return Promise.resolve({
@@ -65,7 +79,8 @@ function fixture() {
     getAccount: () => Promise.resolve(new Account(signer.publicKey(), String(accountSequence++))),
     simulateTransaction: () => {
       preparations++;
-      return Promise.resolve({
+      simulations++;
+      const success = {
         _parsed: true,
         id: "fixture",
         latestLedger: 1,
@@ -73,7 +88,19 @@ function fixture() {
         transactionData: new SorobanDataBuilder(),
         minResourceFee: "0",
         result: { auth: [], retval: xdr.ScVal.scvVoid() },
-      });
+      };
+      if (archivedFootprint && simulations === 1)
+        return Promise.resolve({
+          ...success,
+          restorePreamble: {
+            transactionData: new SorobanDataBuilder().setFootprint(
+              [],
+              [new Contract(config.indexer.stellar!.routerContractId).getFootprint()],
+            ),
+            minResourceFee: "1000",
+          },
+        });
+      return Promise.resolve(success);
     },
     prepareTransaction: (transaction: unknown) => {
       preparations++;
@@ -95,7 +122,10 @@ function fixture() {
           : rpc.Api.GetTransactionStatus.SUCCESS,
       }),
   } as unknown as rpc.Server;
-  const submit = (operation: "keep_alive" | "settle_claim" = "keep_alive") =>
+  const submit = (
+    operation: "keep_alive" | "settle_claim" = "keep_alive",
+    trackOutcome = false,
+  ) =>
     submitStellar(
       config,
       db,
@@ -104,7 +134,11 @@ function fixture() {
       operation,
       operation,
       () => [],
-      { client, confirmationAttempts: 1 },
+      {
+        client,
+        confirmationAttempts: 1,
+        ...(trackOutcome ? { db, jobName: "ttl-bump" as const } : {}),
+      },
     );
   return {
     submit,
@@ -114,6 +148,10 @@ function fixture() {
     },
     counts: () => ({ broadcasts, preparations }),
     pending: () => pending,
+    checkpointPhases: () => checkpointPhases,
+    outcomeCount: () => outcomeCount,
+    outcomeStages: () => outcomeStages,
+    simulations: () => simulations,
   };
 }
 
@@ -157,6 +195,15 @@ describe("durable keeper admission and recovery", () => {
     expect(hash).toMatch(/^[0-9a-f]{64}$/);
     expect(f.calls[0]).toContain("pg_advisory_xact_lock");
     expect(f.calls.some((sql) => sql.includes("confirmed_at = now()"))).toBe(true);
+  });
+  it("records one maintenance attempt across a restored archived footprint", async () => {
+    const f = fixture(true);
+    await f.submit("keep_alive", true);
+
+    expect(f.simulations()).toBe(2);
+    expect(f.checkpointPhases()).toEqual(["restore", "invoke"]);
+    expect(f.outcomeCount()).toBe(1);
+    expect(f.outcomeStages()).toEqual(["submitted", "pending", "confirmed"]);
   });
   it("renews TTL for unchanged keep_alive targets after prior confirmed upkeep", async () => {
     const f = fixture();
