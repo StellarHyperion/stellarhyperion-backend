@@ -23,6 +23,7 @@ import { runBudgetedCatchUp } from "./runtime/budget.js";
 import { Database, startMaintenanceTask } from "./db/pool.js";
 import { buildServer } from "./http/server.js";
 import { createApiRedis } from "./http/rate-limit-redis.js";
+import { markStreamShutdown } from "./http/stream-disconnect-metrics.js";
 import { createLogger } from "./logging/logger.js";
 import { Shutdown, installSignalHandlers } from "./runtime/shutdown.js";
 
@@ -135,6 +136,11 @@ export async function startContinuousApplication(): Promise<ContinuousApplicatio
   });
   // Registered before listen so a failed listen still closes what is already open.
   shutdown.add("http", () => server.close());
+  // Registered after http so it runs before http close (shutdown executes in reverse order).
+  shutdown.add("event-streams", () => {
+    markStreamShutdown();
+    return Promise.resolve();
+  });
 
   const application: ContinuousApplication = {
     server,
