@@ -11,11 +11,12 @@ from unittest.mock import patch
 spec = importlib.util.spec_from_file_location("policy", Path(__file__).with_name("enforce_pr_assignments.py"))
 policy = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(policy)
-REPO = "StellarHyperion/example"
+REPO = "Mierkhat/example"
 
 
 def pr(author="contributor", body="Closes #7", **changes):
     value = {"number": 42, "title": "Change behavior", "body": body, "state": "open",
+             "base": {"ref": "dev", "repo": {"full_name": REPO}},
              "user": {"login": author, "type": "User"}, "author_association": "FIRST_TIME_CONTRIBUTOR"}
     value.update(changes)
     return value
@@ -27,8 +28,7 @@ class FakeGitHub:
     def __init__(self, assignees=("contributor",), permission="read", owners=()):
         self.owners = set(owners)
         self.permission = permission
-        self.issues = {("stellarhyperion/example", 7): {"assignees": [{"login": x} for x in assignees]}}
-        self.missing = set()
+        self.issues = {("mierkhat/example", 7): {"assignees": [{"login": x} for x in assignees]}}
         self.links = set()
         self.current = pr()
         self.updates = []
@@ -56,25 +56,22 @@ class FakeGitHub:
                 self.on_second_fetch(self)
             return self.current
         target = path.removeprefix("repos/").split("/issues/")
-        key = (target[0], int(target[1]))
-        if key in self.missing:
-            raise urllib.error.HTTPError(path, 404, "Not Found", {}, None)
-        return self.issues[key]
+        return self.issues[(target[0], int(target[1]))]
 
 
 class AssignmentTests(unittest.TestCase):
     def test_issue_references(self):
-        self.assertEqual(policy.text_references("Closes #7; fixes StellarHyperion/other#8 and https://github.com/StellarHyperion/other/issues/9", REPO),
-                         {("stellarhyperion/example", 7), ("stellarhyperion/other", 8), ("stellarhyperion/other", 9)})
+        self.assertEqual(policy.text_references("Closes #7; fixes Mierkhat/other#8 and https://github.com/Mierkhat/other/issues/9", REPO),
+                         {("mierkhat/example", 7), ("mierkhat/other", 8), ("mierkhat/other", 9)})
 
     def test_comments_and_examples_are_not_assignments(self):
         text = "<!-- Closes #1 -->\n```md\nFixes #2\n```\n~~~\n#3\n~~~\nReferences #7"
-        self.assertEqual(policy.text_references(text, REPO), {("stellarhyperion/example", 7)})
+        self.assertEqual(policy.text_references(text, REPO), {("mierkhat/example", 7)})
 
     def test_entire_fenced_description_keeps_issue_reference(self):
         for ending in ["", "\n```"]:
             text = "```\n## Summary\nFixes #7\n## Tests\nPassed" + ending
-            self.assertEqual(policy.text_references(text, REPO), {("stellarhyperion/example", 7)})
+            self.assertEqual(policy.text_references(text, REPO), {("mierkhat/example", 7)})
 
     def test_assigned_author_with_fenced_description_is_kept(self):
         github = FakeGitHub()
@@ -89,23 +86,6 @@ class AssignmentTests(unittest.TestCase):
 
     def test_external_url_fragment_is_not_local_issue(self):
         self.assertEqual(policy.text_references("https://elsewhere.test/page#7", REPO), set())
-
-    def test_external_html_and_markdown_link_labels_are_not_local_issue_refs(self):
-        text = (
-            'Bumps dep <a href="https://redirect.github.com/microsoft/playwright/issues/44640">#44640</a> '
-            '[#44641](https://redirect.github.com/other/repo/issues/44641) '
-            '<a href="https://github.com/StellarHyperion/example/issues/7">#7</a> '
-            '[#8](https://github.com/StellarHyperion/example/issues/8)'
-        )
-        self.assertEqual(policy.text_references(text, REPO),
-                         {("stellarhyperion/example", 7), ("stellarhyperion/example", 8)})
-
-    def test_missing_referenced_issue_is_ignored(self):
-        github = FakeGitHub()
-        github.missing.add(("stellarhyperion/example", 99))
-        self.assertTrue(policy.Enforcement(github).decision(pr(body="Closes #7 and #99"))[0])
-        github.missing.add(("stellarhyperion/example", 7))
-        self.assertFalse(policy.Enforcement(github).decision(pr(body="Closes #7"))[0])
 
     def test_codeowners_extract_users_not_comments_patterns_or_teams(self):
         text = "# @comment\n* @Owner @org/team\n/src @Second # @ignored\n"
@@ -132,28 +112,30 @@ class AssignmentTests(unittest.TestCase):
 
     def test_multiple_issues_require_assignment_to_each(self):
         github = FakeGitHub()
-        github.issues[("stellarhyperion/example", 8)] = {"assignees": [{"login": "other"}]}
+        github.issues[("mierkhat/example", 8)] = {"assignees": [{"login": "other"}]}
         self.assertFalse(policy.Enforcement(github).decision(pr(body="Closes #7, #8"))[0])
 
     def test_manual_link_and_commit_closing_references_count(self):
         github = FakeGitHub()
-        github.links = {("stellarhyperion/example", 7)}
+        github.links = {("mierkhat/example", 7)}
         self.assertTrue(policy.Enforcement(github).decision(pr(body="Implementation"))[0])
 
     def test_sister_repository_assignment(self):
         github = FakeGitHub()
-        github.issues[("stellarhyperion/sister", 8)] = {"assignees": [{"login": "contributor"}]}
-        self.assertTrue(policy.Enforcement(github).decision(pr(body="Fixes StellarHyperion/sister#8"))[0])
+        github.issues[("mierkhat/sister", 8)] = {"assignees": [{"login": "contributor"}]}
+        self.assertTrue(policy.Enforcement(github).decision(pr(body="Fixes Mierkhat/sister#8"))[0])
 
     def test_external_self_assigned_issue_cannot_authorize(self):
-        self.assertFalse(policy.Enforcement(FakeGitHub()).decision(pr(body="Fixes outsider/project#8"))[0])
+        github = FakeGitHub()
+        github.issues[("outsider/project", 8)] = {"assignees": [{"login": "contributor"}]}
+        self.assertFalse(policy.Enforcement(github).decision(pr(body="Fixes outsider/project#8"))[0])
 
     def test_missing_issue_closes(self):
         self.assertFalse(policy.Enforcement(FakeGitHub()).decision(pr(body="Implementation"))[0])
 
     def test_reference_to_another_pr_is_not_an_issue(self):
         github = FakeGitHub()
-        github.issues[("stellarhyperion/example", 7)]["pull_request"] = {}
+        github.issues[("mierkhat/example", 7)]["pull_request"] = {}
         self.assertFalse(policy.Enforcement(github).decision(pr())[0])
 
     def test_bot_exemptions(self):
@@ -173,7 +155,7 @@ class AssignmentTests(unittest.TestCase):
     def test_roles_and_associations_are_exempt(self):
         for association in policy.TRUSTED_ASSOCIATIONS:
             self.assertTrue(policy.Enforcement(FakeGitHub()).decision(pr(body="", author_association=association))[0])
-        for permission in ["admin", "maintain", "write", "triage"]:
+        for permission in ["admin", "maintain"]:
             self.assertTrue(policy.Enforcement(FakeGitHub(permission=permission)).decision(pr(body=""))[0])
 
     def test_past_contribution_does_not_exempt(self):
@@ -197,7 +179,7 @@ class AssignmentTests(unittest.TestCase):
     def test_assignment_changed_before_closure_is_kept(self):
         github = FakeGitHub(assignees=())
         def assigned(client):
-            client.issues[("stellarhyperion/example", 7)]["assignees"] = [{"login": "contributor"}]
+            client.issues[("mierkhat/example", 7)]["assignees"] = [{"login": "contributor"}]
         github.on_second_fetch = assigned
         self.assertEqual(policy.Enforcement(github).enforce(pr())[0], "KEEP")
         self.assertEqual(github.updates, [])
@@ -218,7 +200,7 @@ class AssignmentTests(unittest.TestCase):
         github.pages = pages
         with patch.object(policy, "GitHub", return_value=github), patch.object(policy.time, "sleep"), \
                 patch.dict(policy.os.environ, {"GITHUB_TOKEN": "unused", "GITHUB_REPOSITORY": REPO,
-                                              "POLICY_REF": "main"}, clear=True), \
+                                              "POLICY_REF": "dev"}, clear=True), \
                 contextlib.redirect_stdout(io.StringIO()):
             self.assertEqual(policy.main(), 0)
         self.assertEqual(len(github.updates), 2)
@@ -229,13 +211,13 @@ class AssignmentTests(unittest.TestCase):
         github.pages = lambda path: iter([pr()])
         with patch.object(policy, "GitHub", return_value=github), \
                 patch.dict(policy.os.environ, {"GITHUB_TOKEN": "unused", "GITHUB_REPOSITORY": REPO,
-                                              "POLICY_REF": "main"}, clear=True), \
+                                              "POLICY_REF": "dev"}, clear=True), \
                 contextlib.redirect_stdout(io.StringIO()):
             self.assertEqual(policy.main(), 1)
         self.assertEqual(github.updates, [])
 
     def test_link_pagination(self):
-        github = policy.GitHub("unused", REPO, "main")
+        github = policy.GitHub("unused", REPO, "dev")
         responses = [
             {"data": {"repository": {"pullRequest": {"closingIssuesReferences": {
                 "nodes": [{"number": 7, "repository": {"nameWithOwner": REPO}}],
@@ -249,7 +231,7 @@ class AssignmentTests(unittest.TestCase):
             cursors.append(data["variables"]["after"])
             return responses.pop(0)
         github.request = request
-        self.assertEqual(github.linked_issues(42), {("stellarhyperion/example", 7), ("stellarhyperion/example", 8)})
+        self.assertEqual(github.linked_issues(42), {("mierkhat/example", 7), ("mierkhat/example", 8)})
         self.assertEqual(cursors, [None, "next"])
 
 

@@ -1,133 +1,62 @@
 name: ci
-
 on:
-  pull_request:
-    branches: [main]
-    types: [opened, synchronize, reopened, edited, ready_for_review]
   push:
-    branches: [main]
-  merge_group:
-    branches: [main]
+    branches: [dev]
+  pull_request:
+    branches: [dev]
+    types: [opened, synchronize, reopened, edited, ready_for_review]
   workflow_dispatch:
-
 permissions:
   contents: read
-
 concurrency:
-  group: ci-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  group: dev-ci-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
-
-env:
-  NPM_CONFIG_IGNORE_SCRIPTS: "true"
-  HYPERION_LIVE_ROUTES: "0"
-  HYPERION_LIVE_TESTNET: "0"
-
+defaults:
+  run:
+    shell: bash
 jobs:
-  supply-chain:
-    uses: ./.github/workflows/supply-chain.yml
-
-  source-security:
-    uses: ./.github/workflows/source-security.yml
-
-  pr-description:
-    uses: ./.github/workflows/pr-description.yml
-
-  backend:
-    name: lint, typecheck, test, build
+  security:
     runs-on: ubuntu-24.04
-    timeout-minutes: 15
-
+    timeout-minutes: 10
     steps:
-      # A private, runner-owned cluster needs neither sudo nor Docker after isolation starts.
-      # Redis interactions are mocked by the current tests; no Redis service is required.
-      - name: Prepare isolated PostgreSQL test database
-        run: |
-          set -euo pipefail
-          pg_bin=/usr/lib/postgresql/16/bin
-          pg_data="$RUNNER_TEMP/hyperion-postgres"
-          mkdir -m 700 "$RUNNER_TEMP/hyperion-postgres-socket"
-          "$pg_bin/initdb" --pgdata="$pg_data" --username=hyperion --auth=trust --no-locale
-          "$pg_bin/pg_ctl" --pgdata="$pg_data" --log="$RUNNER_TEMP/hyperion-postgres.log" \
-            --options="-h 127.0.0.1 -p 5432 -k $RUNNER_TEMP/hyperion-postgres-socket" --wait start
-          "$pg_bin/createdb" --host=127.0.0.1 --username=hyperion hyperion_test
-
-      - name: Restrict build network access
-        uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # verified upstream v2 snapshot
+      - name: Check out trusted PR safety policy
+        if: github.event_name == 'pull_request'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
-          egress-policy: block
-          disable-sudo-and-containers: true
-          disable-telemetry: true
-          allowed-endpoints: >-
-            github.com:443
-            api.github.com:443
-            raw.githubusercontent.com:443
-            objects.githubusercontent.com:443
-            release-assets.githubusercontent.com:443
-            registry.npmjs.org:443
-            nodejs.org:443
-
-      - name: Check out backend repository
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+          ref: ${{ github.event.pull_request.base.sha }}
+          path: pr-safety-base
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Scan PR before checking out contributor files
+        if: github.event_name == 'pull_request'
+        working-directory: pr-safety-base
+        env:
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          PR_BASE: ${{ github.event.pull_request.base.sha }}
+          PR_HEAD: ${{ github.event.pull_request.head.sha }}
+        run: |
+          if git cat-file -e HEAD:.github/scripts/pr_safety.py 2>/dev/null; then
+            python3 -B .github/scripts/pr_safety.py scan
+          else
+            printf '%s\n' 'PR safety activates once the policy lands on dev.'
+          fi
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-
-      - name: Set up Node.js 22
-        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
-        with:
-          node-version: 22.22.1
-
-      - name: Install backend dependencies
-        run: npm ci --ignore-scripts
-
-      - name: Check formatting
-        run: npm run fmt:check
-
-      - name: Lint
-        run: npm run lint
-
-      - name: Typecheck
-        run: npm run typecheck
-
-      - name: Check documented environment names
-        run: npm run env:docs
-
-      - name: Build distribution
-        run: npm run build
-
-      - name: Verify migration checksum manifest
-        run: npm run migration:manifest:check
-
-      - name: Run database migrations against test database
-        env:
-          DATABASE_URL: postgres://hyperion:hyperion-local-only@localhost:5432/hyperion_test
-        run: npm run migrate:up
-
-      - name: Run unit and integration tests
-        env:
-          TEST_DATABASE_URL: postgres://hyperion:hyperion-local-only@localhost:5432/hyperion_test
-          REDIS_URL: redis://localhost:6379
-        run: npm test
-
-      - name: Stop isolated PostgreSQL
-        if: always()
-        run: |
-          if [ -f "$RUNNER_TEMP/hyperion-postgres/postmaster.pid" ]; then
-            /usr/lib/postgresql/16/bin/pg_ctl --pgdata="$RUNNER_TEMP/hyperion-postgres" --mode=fast --wait stop
-          fi
-
-  # The paused Vercel project has automatic Git deployments disabled in vercel.json.
-  # Build, test, and contribution security remain required by this gate.
-  gate:
-    name: gate
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
+          fetch-depth: 0
+      - run: ./scripts/ci-security.sh
+      - run: python3 -B .github/scripts/check_dependencies.py
+      - run: python3 -B -m unittest discover -s .github/scripts -p "test_dependencies.py"
+      - run: python3 -B -m unittest discover -s .github/scripts -p "test_pr_safety.py"
+  ci:
+    name: CI
     if: always()
-    needs: [backend, supply-chain, source-security, pr-description]
+    needs: [security]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 2
     steps:
-      - name: Require successful checks
+      - name: Require security checks
         env:
-          CHECK_RESULT: ${{ needs.backend.result }}
-          SECURITY_RESULT: ${{ needs.supply-chain.result }}
-          SOURCE_SECURITY_RESULT: ${{ needs.source-security.result }}
-          DESCRIPTION_RESULT: ${{ needs.pr-description.result }}
-        run: test "$CHECK_RESULT" = success && test "$SECURITY_RESULT" = success && test "$SOURCE_SECURITY_RESULT" = success && test "$DESCRIPTION_RESULT" = success
+          SECURITY: ${{ needs.security.result }}
+        run: |
+          test "$SECURITY" = success

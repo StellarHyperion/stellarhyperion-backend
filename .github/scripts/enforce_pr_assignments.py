@@ -27,16 +27,6 @@ REFERENCE = re.compile(
     r"|(?<![\w/#])#(?P<local_number>[1-9]\d*)\b",
     re.IGNORECASE,
 )
-GITHUB_ISSUE_URL = re.compile(
-    r"https://github\.com/[\w.-]+/[\w.-]+/issues/[1-9]\d*\b", re.IGNORECASE
-)
-HTML_ANCHOR = re.compile(
-    r"<a\b[^>]*\bhref\s*=\s*(?P<quote>['\"])(?P<href>.*?)(?P=quote)[^>]*>(?P<label>.*?)</a\s*>",
-    re.IGNORECASE | re.DOTALL,
-)
-MARKDOWN_LINK = re.compile(
-    r"(?<!!)\[([^\]\n]*)\]\(([^)\s]+)(?:\s+['\"][^)]*['\"])?\)"
-)
 LINKS_QUERY = """
 query($owner: String!, $repo: String!, $number: Int!, $after: String) {
   repository(owner: $owner, name: $repo) {
@@ -66,14 +56,6 @@ def text_references(text, repository):
         elif closing == [len(lines) - 1]:
             text = "\n".join(lines[1:-1])
     text = re.sub(r"(?m)^\s*(`{3,}|~{3,})[^\n]*\n.*?(?:^\s*\1\s*$|\Z)", "", text, flags=re.DOTALL)
-    text = HTML_ANCHOR.sub(
-        lambda match: match.group("href") if GITHUB_ISSUE_URL.fullmatch(match.group("href").strip()) else " ",
-        text,
-    )
-    text = MARKDOWN_LINK.sub(
-        lambda match: match.group(2) if GITHUB_ISSUE_URL.fullmatch(match.group(2).strip()) else " ",
-        text,
-    )
     text = re.sub(
         r"https?://[^\s<>()]+",
         lambda match: match.group(0) if re.match(
@@ -107,15 +89,9 @@ def codeowner_users(text):
     return users
 
 
-def optional_issue(github, repo, number):
-    """Return a real non-PR issue, ignoring references that do not resolve."""
-    try:
-        issue = github.request(f"repos/{repo}/issues/{number}")
-    except urllib.error.HTTPError as error:
-        if error.code == 404:
-            return None
-        raise
-    return None if "pull_request" in issue else issue
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *args, **kwargs):
+        raise ValueError("Authenticated API redirect refused")
 
 
 class GitHub:
@@ -123,6 +99,7 @@ class GitHub:
         self.token = token
         self.repository = repository
         self.policy_ref = policy_ref
+        self.default_branch = os.environ.get("DEFAULT_BRANCH", policy_ref)
 
     def request(self, path, method="GET", data=None):
         payload = None if data is None else json.dumps(data).encode()
@@ -135,11 +112,11 @@ class GitHub:
                     "Authorization": "Bearer " + self.token,
                     "Accept": "application/vnd.github+json",
                     "X-GitHub-Api-Version": "2022-11-28",
-                    "User-Agent": "hyperion-pr-assignment-enforcement",
+                    "User-Agent": "mierkhat-pr-assignment-enforcement",
                 },
             )
             try:
-                with urllib.request.urlopen(request, timeout=30) as response:
+                with urllib.request.build_opener(NoRedirect()).open(request, timeout=30) as response:
                     body = response.read()
                     return json.loads(body) if body else None
             except urllib.error.HTTPError as error:
@@ -204,19 +181,27 @@ class Enforcement:
 
     def decision(self, pr):
         author = pr["user"]["login"].lower()
-        if author in self.bots:
-            # Built-in names must be authenticated GitHub App bots; explicitly
-            # configured names may also be maintainer-run service accounts.
-            if author not in TRUSTED_BOTS or pr["user"]["type"] == "Bot":
-                return True, "trusted helper bot"
-        if pr.get("author_association") in TRUSTED_ASSOCIATIONS:
-            return True, "organization member or repository collaborator"
-        if author in self.owners:
-            return True, "code owner on the default branch"
+        # Only maintainers may target the protected release branch.
+        if pr.get("author_association") == "OWNER" or author in self.owners:
+            return True, "repository maintainer"
+        base = pr.get("base") or {}
+        default_branch = getattr(self.github, "default_branch", "dev")
+        targets_dev = (base.get("ref") == default_branch
+                       and base.get("repo", {}).get("full_name", "").lower() == self.github.repository.lower())
+        helper = author in self.bots and (author not in TRUSTED_BOTS or pr["user"]["type"] == "Bot")
+        if helper:
+            return ((True, "trusted helper bot") if targets_dev else
+                    (False, "contributor pull requests must target " + default_branch))
         permission = self.github.request(
             f"repos/{self.github.repository}/collaborators/{urllib.parse.quote(author, safe='')}/permission"
         )
-        if permission["permission"] in {"admin", "maintain", "write", "triage"}:
+        if permission["permission"] in {"admin", "maintain"}:
+            return True, "repository maintainer"
+        if not targets_dev:
+            return False, "contributor pull requests must target " + default_branch
+        if pr.get("author_association") in TRUSTED_ASSOCIATIONS:
+            return True, "organization member or repository collaborator"
+        if permission["permission"] in {"write", "triage"}:
             return True, "repository role"
 
         refs = text_references(pr.get("title"), self.github.repository)
@@ -227,8 +212,8 @@ class Enforcement:
         refs = {(repo, number) for repo, number in refs if repo.split("/", 1)[0] == organization}
         issues = []
         for repo, number in sorted(refs):
-            issue = optional_issue(self.github, repo, number)
-            if issue is not None:
+            issue = self.github.request(f"repos/{repo}/issues/{number}")
+            if "pull_request" not in issue:
                 issues.append((repo, number, issue))
         if not issues:
             return False, "no referenced issue in this organization; request assignment and link the issue"

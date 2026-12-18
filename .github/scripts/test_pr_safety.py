@@ -1,165 +1,112 @@
-"""Exercise the trusted PR safety policy with inert GitHub API fixtures."""
+"""Regression tests for static inspection, Git object boundaries, and status reporting."""
 
-import base64
-import copy
+from contextlib import chdir, redirect_stdout
+import io
 import json
-import os
+from pathlib import Path
+import tempfile
 import unittest
 from unittest.mock import patch
 
-from pr_safety import CONTEXT, MAX_FILES, STATUS_AUTHOR, Safety, added_lines, findings
-
-BASE, HEAD, BLOB = "a" * 40, "b" * 40, "c" * 40
-REPO = "StellarHyperion/example"
-ENDPOINT = f"repos/{REPO}/pulls/42"
+import check_workflow_security as workflow_security
+import pr_safety as safety
 
 
-def change(path, line="example", **overrides):
-    return {"filename": path, "status": "modified", "sha": BLOB, "additions": 1, "deletions": 0,
-            "patch": "@@ -0,0 +1 @@\n+" + line, **overrides}
+BASE, HEAD = "a" * 40, "b" * 40
+REPOSITORY = "Mierkhat/example"
 
 
-class GitHub:
-    repository = REPO
+class FindingsTests(unittest.TestCase):
+    def test_hidden_text_is_reported_without_echoing_it(self):
+        old = "existing" + " " * 40 + "alignment\n"
+        changed = old + "public" + "\t" * 5 + "private\n" + "ordinary\u202etext\n"
+        findings = list(safety.findings(".gitignore", old, changed))
+        self.assertEqual([line for line, _ in findings], [2, 3])
+        self.assertTrue(all("concealed" in reason for _, reason in findings))
+        self.assertNotIn("private", str(findings))
 
-    def __init__(self):
-        self.pr = {"state": "open", "base": {"sha": BASE, "ref": "dev", "repo": {"full_name": REPO}},
-                   "head": {"sha": HEAD}, "changed_files": 1}
-        self.files = [change("src/example.py")]
-        self.manifests = {}
-        self.writes = []
-        self.statuses = []
-        self.available = True
+    def test_nested_manifests_are_compared_semantically(self):
+        old = json.dumps({"scripts": {"postinstall": "placeholder", "build": "old"}})
+        unchanged = json.dumps({"scripts": {"build": "new", "postinstall": "placeholder"}}, indent=2)
+        changed = json.dumps({"scripts": {"postinstall": "changed", "prepare": "placeholder"}})
+        self.assertEqual(list(safety.findings("packages/protocol/package.json", old, unchanged)), [])
+        self.assertEqual(len(list(safety.findings("evm/package.json", old, changed))), 2)
+        self.assertEqual(len(list(safety.findings("evm/package.json", None, "{"))), 1)
 
-    def comparison(self):
-        return {"base_commit": {"sha": BASE}, "merge_base_commit": {"sha": BASE}, "files": self.files}
-
-    def request(self, path, method="GET", data=None):
-        if path == ENDPOINT:
-            return copy.deepcopy(self.pr)
-        if path == f"repos/{REPO}/compare/{BASE}...{HEAD}?per_page=1" and method == "GET":
-            if not self.available:
-                raise OSError("temporarily unavailable")
-            return self.comparison()
-        if path == f"repos/{REPO}/statuses/{HEAD}" and method == "POST":
-            self.writes.append(data)
-            return None
-        for (ref, manifest), value in self.manifests.items():
-            if path == f"repos/{REPO}/contents/{manifest}?ref={ref}" and method == "GET":
-                return {"type": "file", "encoding": "base64", "sha": BLOB,
-                        "content": base64.b64encode(json.dumps(value).encode()).decode()}
-        raise AssertionError((method, path))
-
-    def pages(self, path):
-        if path == f"repos/{REPO}/commits/{HEAD}/statuses":
-            return iter(self.statuses)
-        raise AssertionError(path)
+    def test_extensionless_editor_and_eslint_surfaces(self):
+        for path, contents in (("evm/init", "placeholder"), ("packages/protocol/init", "placeholder"),
+                               (".vscode/tasks.json", '{"runOn": "folderOpen"}'),
+                               ("packages/protocol/eslint.config.mjs", '// "node:child_process"')):
+            with self.subTest(path=path):
+                self.assertTrue(list(safety.findings(path, None, contents, new=True)))
+        self.assertFalse(list(safety.findings(".vscode/tasks.json", None, '{"runOn": "default"}')))
+        self.assertFalse(list(safety.findings("eslint.config.mjs", None, "export default [];")))
 
 
-class SafetyTests(unittest.TestCase):
+class GitObjectTests(unittest.TestCase):
+    def test_objects_scanned_without_worktree_files_or_symlink_resolution(self):
+        with tempfile.TemporaryDirectory() as directory, chdir(directory):
+            safety.git("init", "-q")
+            safety.git("config", "user.name", "Fixture")
+            safety.git("config", "user.email", "fixture@example.invalid")
+            safety.git("commit", "-qm", "base", "--allow-empty")
+            base = safety.git("rev-parse", "HEAD").decode().strip()
+            Path("source.txt").write_text("ordinary text\n")
+            safety.git("add", "source.txt")
+            safety.git("commit", "-qm", "benign change")
+            clean = safety.git("rev-parse", "HEAD").decode().strip()
+            Path("source.txt").write_text("left" + " " * 35 + "right\n")
+            Path("link").symlink_to("nonexistent-target")
+            safety.git("add", "source.txt", "link")
+            safety.git("commit", "-qm", "static fixtures")
+            head = safety.git("rev-parse", "HEAD").decode().strip()
+            Path("source.txt").unlink()
+            Path("link").unlink()
+            output = io.StringIO()
+            with redirect_stdout(output):
+                self.assertTrue(safety.scan(base, base))
+                self.assertTrue(safety.scan(base, clean))
+                self.assertFalse(safety.scan(clean, head))
+            self.assertIn('"source.txt":1:', output.getvalue())
+            self.assertIn('"link":1:', output.getvalue())
+            self.assertNotIn("nonexistent-target", output.getvalue())
+
+    @patch.object(safety, "git", side_effect=[b"", BASE.encode()])
+    def test_fetch_of_moved_head_is_rejected(self, git):
+        with self.assertRaisesRegex(ValueError, "head moved"):
+            safety.verified_head(REPOSITORY, 7, HEAD)
+        self.assertEqual(git.call_args_list[0].args[-1], "refs/pull/7/head")
+
+
+class ReportingTests(unittest.TestCase):
     def setUp(self):
-        self.github = GitHub()
+        self.pr = {"state": "open", "base": {"sha": BASE, "ref": "dev", "repo": {"full_name": REPOSITORY}},
+                   "head": {"sha": HEAD}}
 
-    def scan(self, *changes):
-        self.github.pr["changed_files"] = len(changes)
-        self.github.files = list(changes)
-        return findings(self.github, self.github.pr, self.github.comparison())
+    @patch.object(safety, "api")
+    def test_only_exact_live_head_gets_result(self, api):
+        api.return_value = self.pr
+        for success, expected in [(True, "success"), (False, "failure")]:
+            safety.report(REPOSITORY, "7", BASE, HEAD, success, "12")
+            self.assertEqual(api.call_args.args[1], f"statuses/{HEAD}")
+            self.assertEqual(api.call_args.args[2]["context"], "PR safety")
+            self.assertEqual(api.call_args.args[2]["state"], expected)
+        api.reset_mock()
+        self.pr["base"]["sha"] = HEAD
+        with self.assertRaisesRegex(ValueError, "stale status"):
+            safety.report(REPOSITORY, "7", BASE, HEAD, True, "12")
+        api.assert_called_once_with(REPOSITORY, "pulls/7")
 
-    def test_clean_source_and_binary_image_pass(self):
-        self.assertEqual(self.scan(change("src/example.py", "    return True"),
-                                   change("docs/image.png", additions=0, patch=None)), [])
-
-    def test_reported_path_categories_and_hidden_layout(self):
-        changes = [change(".gitignore", "regular entry" + " " * 120 + "another entry"),
-                   change("evm/init"), change("packages/protocol/init"),
-                   change("packages/protocol/eslint.config.mjs"), change(".vscode/tasks.json"),
-                   change("example.code-workspace"), change("nested/.npmrc")]
-        issues = self.scan(*changes)
-        self.assertEqual(len(issues), len(changes))
-        for issue, file in zip(issues, changes):
-            self.assertTrue(issue.startswith(file["filename"] + ":"))
-        self.assertNotIn("another entry", issues[0])
-
-    def test_tabs_control_chars_and_extreme_lines_are_flagged(self):
-        for line in ("text" + "\t" * 12 + "more", "text\u202emore", "a" * 4100):
-            with self.subTest(line_length=len(line)):
-                self.assertIn("wide gap", self.scan(change("src/example.py", line))[0])
-
-    def test_markdown_table_alignment_padding_is_not_flagged(self):
-        row = "| Event name | When emitted" + " " * 88 + "| Payload shape |"
-        self.assertEqual(self.scan(change("docs/live-event-stream-delivery.md", row)), [])
-
-    def test_markdown_table_still_flags_internal_gaps_controls_and_length(self):
-        for line in [
-            "| Event name | When" + " " * 88 + "emitted | Payload shape |",
-            "| Event name | When\u202emitted | Payload shape |",
-            "| " + "a" * 4100 + " | Payload shape |",
-        ]:
-            with self.subTest(line=line[:40]):
-                self.assertIn("wide gap", self.scan(change("docs/live-event-stream-delivery.md", line))[0])
-
-    def test_markdown_non_table_and_code_wide_gaps_still_fail(self):
-        row = "| Event name | When emitted" + " " * 88 + "| Payload shape |"
-        for path, line in [("docs/example.md", "text" + " " * 88 + "more"),
-                           ("src/example.py", row)]:
-            with self.subTest(path=path):
-                self.assertIn("wide gap", self.scan(change(path, line))[0])
-
-    def test_only_added_lines_are_checked_and_hunks_must_be_complete(self):
-        patch_text = "@@ -1,2 +1,2 @@\n normal\n-" + " " * 100 + "text\n+new\n\\ No newline at end of file"
-        file = change("src/example.py", deletions=1, patch=patch_text)
-        self.assertEqual(added_lines(file), ["new"])
-        self.assertEqual(self.scan(file), [])
-        self.assertIn("no complete", self.scan({**file, "additions": 2})[0])
-        self.assertIn("no complete", self.scan({**file, "patch": patch_text.replace("-1,2", "-1,3")})[0])
-        self.assertIn("no complete", self.scan({**file, "patch": None})[0])
-
-    def test_opaque_non_asset_and_renamed_autorun_path_fail(self):
-        self.assertEqual(len(self.scan(change("src/example.py", additions=0, patch=None),
-                                       change("misc/settings.json", status="renamed",
-                                              previous_filename=".vscode/tasks.json"))), 2)
-
-    def test_npm_script_changes_fail_but_dependency_changes_pass(self):
-        for path in ("evm/package.json", "packages/protocol/package.json"):
-            with self.subTest(path=path):
-                scripts = {"lint": "lint", "prepare": "prepare"}
-                self.github.manifests[(BASE, path)] = {"scripts": scripts, "dependencies": {"example": "1"}}
-                self.github.manifests[(HEAD, path)] = {"scripts": scripts, "dependencies": {"example": "2"}}
-                self.assertEqual(self.scan(change(path)), [])
-                self.github.manifests[(HEAD, path)]["scripts"] = {**scripts, "prepare": "new-prepare"}
-                self.assertIn("package scripts changed", self.scan(change(path))[0])
-                with self.assertRaises(ValueError):
-                    self.scan(change(path, sha="d" * 40))
-
-    def test_diff_cap_count_and_duplicate_paths_fail_closed(self):
-        for files, count in (([], 1), ([change("src/example.py")] * 2, 2),
-                             ([change(f"src/file-{index}") for index in range(MAX_FILES)], MAX_FILES)):
-            with self.subTest(count=count), self.assertRaises(ValueError):
-                self.github.pr["changed_files"] = count
-                self.github.files = files
-                findings(self.github, self.github.pr, self.github.comparison())
-
-    @patch.dict(os.environ, {"GITHUB_RUN_ID": "17"})
-    def test_writes_exact_head_verdicts_without_repeating_statuses(self):
-        safety = Safety(self.github)
-        self.assertEqual(safety.report(self.github.pr, ENDPOINT), ("success", []))
-        status = self.github.writes[-1]
-        self.assertEqual(status["context"], CONTEXT)
-        self.assertEqual(status["target_url"], f"https://github.com/{REPO}/actions/runs/17")
-        self.github.statuses = [{**status, "creator": {"login": STATUS_AUTHOR}}]
-        safety.report(self.github.pr, ENDPOINT)
-        self.assertEqual(len(self.github.writes), 1)
-        self.github.files = [change("evm/init")]
-        self.assertEqual(safety.report(self.github.pr, ENDPOINT)[0], "failure")
-        self.github.available = False
-        self.assertEqual(safety.report(self.github.pr, ENDPOINT)[0], "error")
-        self.assertEqual([status["state"] for status in self.github.writes], ["success", "failure", "error"])
-
-    def test_head_change_during_scan_skips_status(self):
-        previous = copy.deepcopy(self.github.pr)
-        self.github.pr["head"]["sha"] = "d" * 40
-        self.assertEqual(Safety(self.github).report(previous, ENDPOINT), ("changed", []))
-        self.assertEqual(self.github.writes, [])
+    def test_privileged_workflow_does_not_allow_head_checkout_or_broad_permissions(self):
+        path = Path(__file__).resolve().parents[1] / "workflows" / "pr-safety.yml"
+        text = path.read_text()
+        workflow_security.validate(path.name, text, "")
+        for changed in (text.replace("ref: ${{ github.event.pull_request.base.sha }}",
+                                     "ref: ${{ github.event.pull_request.head.sha }}"),
+                        text.replace("contents: read", "contents: write"),
+                        text.replace("GITHUB_TOKEN: ${{ github.token }}", "GITHUB_TOKEN: ${{ secrets.CUSTOM }}")):
+            with self.subTest(changed=changed), self.assertRaises(ValueError):
+                workflow_security.validate(path.name, changed, "")
 
 
 if __name__ == "__main__":
