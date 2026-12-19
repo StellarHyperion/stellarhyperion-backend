@@ -17,7 +17,7 @@ PREFIX = f"repos/{REPO}/"
 
 def pr():
     return {"number": 1, "state": "open", "draft": False, "title": "Fix #42",
-            "body": "## Summary\nFix #42 and add regression coverage.", "author_association": "NONE",
+            "body": "## What changed\nDescribe change.\n## Why\nWhy it matters.\n## Issues\nCloses #42.\n## Verification\n- [x] Tests", "author_association": "NONE",
             "user": {"login": "alice", "type": "User"}, "mergeable": True,
             "mergeable_state": "clean", "changed_files": 1,
             "head": {"sha": HEAD, "ref": "fix", "repo": {"id": 2, "full_name": "alice/example"}},
@@ -74,7 +74,7 @@ class FakeGitHub:
         if "/attempts/2/jobs?" in path:
             return {"jobs": copy.deepcopy(self.jobs)}
         if "/contents/" in path:
-            return {"type": "file", "encoding": "base64", "content": base64.b64encode(b"## Summary\nDescribe change").decode()}
+            return {"type": "file", "encoding": "base64", "content": base64.b64encode(b"## What changed\nDescribe change.\n## Why\nWhy it matters.\n## Issues\nCloses #42.\n## Verification\n- [x] Tests").decode()}
         if "/issues/" in path:
             return copy.deepcopy(self.issue)
         if "/compare/" in path:
@@ -145,13 +145,17 @@ class AutoMergeTests(unittest.TestCase):
         self.assert_wait("not assigned")
 
     def test_no_issue_and_pr_only_reference_cannot_merge(self):
-        for body, issue in [("## Summary\nNo issue linked.", self.api.issue),
+        for body, issue in [("## What changed\nDescribe change.\n## Why\nWhy it matters.\n## Issues\nNo issue linked.\n## Verification\n- [x] Tests", self.api.issue),
                             (pr()["body"], {**self.api.issue, "pull_request": {}})]:
             with self.subTest(body=body):
                 self.api.pr["title"] = "Fix bug"
                 self.api.pr["body"] = body
                 self.api.issue = issue
                 self.assert_wait("real StellarHyperion issue")
+
+    def test_current_description_is_validated_even_after_green_ci(self):
+        self.api.pr["body"] = "closes #410\ncloses #482\n"
+        self.assert_wait("Include exactly one")
 
     def test_all_ci_jobs_and_latest_attempt_must_succeed(self):
         for conclusion in ["failure", "skipped", "neutral", "cancelled", None]:

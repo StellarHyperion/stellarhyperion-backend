@@ -153,12 +153,13 @@ class WorkflowBoundaryTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             security.validate("another.yml", self.policy, self.bootstrap)
 
-    def test_regular_ci_has_no_write_permissions_and_only_security_gate(self):
+    def test_regular_ci_has_no_write_permissions_and_required_description_gate(self):
         ci = (self.root / "workflows/ci.yml").read_text()
         self.assertIn("branches: [dev]", ci)
-        self.assertIn("needs: [security]", ci)
+        self.assertIn("needs: [security, pr-description]", ci)
         self.assertNotIn("application:", ci)
-        self.assertNotIn("pr-description:", ci)
+        self.assertIn("pr-description:", ci)
+        self.assertIn("check_pr_description.py", ci)
         self.assertNotIn("production:", ci)
         self.assertNotIn("vercel", ci.lower())
         self.assertNotIn("compatibility:", ci)
