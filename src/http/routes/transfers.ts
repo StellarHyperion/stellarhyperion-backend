@@ -756,45 +756,77 @@ export function registerTransferRoutes(app: FastifyInstance, deps: ServerDeps): 
   );
 
   // 2. Look up by transaction hash
-  app.get(
-    "/v1/transfers/by-tx/:txHash",
-    async (request: FastifyRequest<{ Params: { txHash: string } }>, reply: FastifyReply) => {
-      const version = negotiateSchemaVersion(request, reply);
-      if (version === null) return;
+  const handleByTx = async (
+    request: FastifyRequest<{
+      Params: { txHash: string; originChain?: string; originRouter?: string };
+      Querystring: { originChain?: string; originRouter?: string };
+    }>,
+    reply: FastifyReply,
+  ): Promise<unknown> => {
+    const version = negotiateSchemaVersion(request, reply);
+    if (version === null) return;
 
-      const { txHash } = request.params;
-      const { rows } = await requestQuery(
-        request,
-        db,
-        `${TRANSFER_QUERY} WHERE t.origin_tx = $1 OR d.destination_tx = $1 LIMIT 2`,
-        [txHash],
-      );
+    const txHash = request.params.txHash;
+    const originChain = request.params.originChain ?? request.query.originChain;
+    const originRouter = request.params.originRouter ?? request.query.originRouter;
 
-      if (rows.length > 1) {
-        return reply.code(409).send({
-          error: "ambiguous_transfer",
-          message: "Multiple indexed records match this transaction. Look up the transfer by id.",
-        });
-      }
-      const row = rows[0];
-      if (row === undefined) {
-        return reply.code(404).send({
-          error: "not_found",
-          message: `no transfer found with transaction hash ${txHash}`,
-        });
-      }
+    const conditions: string[] = ["(t.origin_tx = $1 OR d.destination_tx = $1)"];
+    const params: unknown[] = [txHash];
+    if (originChain !== undefined && originChain !== "") {
+      params.push(originChain);
+      conditions.push(`t.origin_chain = $${String(params.length)}`);
+    }
+    if (originRouter !== undefined && originRouter !== "") {
+      params.push(originRouter);
+      conditions.push(`t.origin_router = $${String(params.length)}`);
+    }
 
-      const revision = buildTransferRevision(row, deps.config);
-      return sendConditionalDetailResponse(
-        request,
-        reply,
-        withSchemaMetadata(revision.transfer, version),
-        version === "1.0"
-          ? revision.etag
-          : computeCanonicalETag("transfer-v1.1", { base: revision.etag }),
-      );
-    },
-  );
+    const { rows } = await requestQuery(
+      request,
+      db,
+      `${TRANSFER_QUERY} WHERE ${conditions.join(" AND ")} LIMIT 2`,
+      params,
+    );
+
+    if (rows.length > 1) {
+      return reply.code(409).send({
+        error: "ambiguous_transfer",
+        message: "Multiple indexed records match this transaction. Look up the transfer by id or scope it to a deployment.",
+        count: rows.length,
+        ambiguous: true,
+        matches: rows.map((row) => ({
+          id: text(row, "id"),
+          originChain: text(row, "origin_chain"),
+          originRouter: text(row, "origin_router"),
+          nonce: text(row, "nonce"),
+        })),
+      });
+    }
+    const row = rows[0];
+    if (row === undefined) {
+      return reply.code(404).send({
+        error: "not_found",
+        message: `no transfer found with transaction hash ${txHash}`,
+      });
+    }
+
+    const revision = buildTransferRevision(row, deps.config);
+    return sendConditionalDetailResponse(
+      request,
+      reply,
+      withSchemaMetadata(revision.transfer, version),
+      version === "1.0"
+        ? revision.etag
+        : computeCanonicalETag("transfer-v1.1", { base: revision.etag }),
+    );
+  };
+
+  app.get("/v1/transfers/by-tx/:txHash", handleByTx);
+  app.get("/v1/transfers/by-tx/:originChain/:txHash", handleByTx);
+  app.get("/v1/transfers/by-tx/:originChain/:originRouter/:txHash", handleByTx);
+  app.get("/api/v1/transfers/by-tx/:txHash", handleByTx);
+  app.get("/api/v1/transfers/by-tx/:originChain/:txHash", handleByTx);
+  app.get("/api/v1/transfers/by-tx/:originChain/:originRouter/:txHash", handleByTx);
 
   const DESTINATION_TX_LOOKUP_LIMIT = 50;
 
@@ -1104,6 +1136,7 @@ export function registerTransferRoutes(app: FastifyInstance, deps: ServerDeps): 
           limit?: string;
           offset?: string;
           cursor?: string;
+          [key: string]: string | undefined;
         };
       }>,
       reply: FastifyReply,
@@ -1122,6 +1155,67 @@ export function registerTransferRoutes(app: FastifyInstance, deps: ServerDeps): 
         cursor,
       } = request.query;
 
+      const resolveTimeBound = (names: readonly string[]): string | undefined => {
+        for (const name of names) {
+          const value = request.query[name];
+          if (value !== undefined && value !== "") return value;
+        }
+        return undefined;
+      };
+
+      const observedAfterRaw = resolveTimeBound([
+        "observedAfter",
+        "observedSince",
+        "observedFrom",
+        "observedAtOrAfter",
+        "observedAtGte",
+        "observedAtGe",
+        "from",
+        "startTime",
+        "start",
+      ]);
+      const observedBeforeRaw = resolveTimeBound([
+        "observedBefore",
+        "observedUntil",
+        "observedTo",
+        "observedAtOrBefore",
+        "observedAtLte",
+        "observedAtLe",
+        "to",
+        "endTime",
+        "end",
+      ]);
+
+      const parseTimeBound = (value: string | undefined, name: string): Date | undefined => {
+        if (value === undefined) return undefined;
+        const parsed = new Date(value);
+        if (!Number.isFinite(parsed.getTime()))
+          throw invalidFilter(`${name} must be a valid UTC timestamp`);
+        return parsed;
+      };
+
+      let observedAfterDate: Date | undefined;
+      let observedBeforeDate: Date | undefined;
+      try {
+        observedAfterDate = parseTimeBound(observedAfterRaw, "observedAfter");
+        observedBeforeDate = parseTimeBound(observedBeforeRaw, "observedBefore");
+      } catch (error) {
+        return reply.code(400).send({
+          error: "invalid_filter",
+          message: error instanceof Error ? error.message : "invalid time bound",
+        });
+      }
+      if (
+        observedAfterDate !== undefined &&
+        observedBeforeDate !== undefined &&
+        observedAfterDate.getTime() > observedBeforeDate.getTime()
+      ) {
+        return reply.code(400).send({
+          error: "invalid_filter",
+          message: "observedAfter must not be later than observedBefore",
+        });
+      }
+
       const scope: CursorScope = {
         ...(originChain === undefined ? {} : { originChain }),
         ...(destinationChain === undefined ? {} : { destinationChain }),
@@ -1129,6 +1223,8 @@ export function registerTransferRoutes(app: FastifyInstance, deps: ServerDeps): 
         ...(sender === undefined ? {} : { sender }),
         ...(recipient === undefined ? {} : { recipient }),
         ...(search?.trim() ? { search: search.trim() } : {}),
+        ...(observedAfterRaw ? { observedAfter: observedAfterRaw } : {}),
+        ...(observedBeforeRaw ? { observedBefore: observedBeforeRaw } : {}),
       };
       if (cursor !== undefined && offset !== undefined && Number(offset) !== 0) {
         return reply.code(400).send({
@@ -1201,6 +1297,15 @@ export function registerTransferRoutes(app: FastifyInstance, deps: ServerDeps): 
         conditions.push(
           `(t.origin_tx ILIKE ${parameter} OR d.destination_tx ILIKE ${parameter} OR t.sender ILIKE ${parameter} OR t.destination ILIKE ${parameter} OR t.nonce::text ILIKE ${parameter})`,
         );
+      }
+
+      if (observedAfterDate !== undefined) {
+        params.push(observedAfterDate.toISOString());
+        conditions.push(`t.observed_at >= $${String(params.length)}`);
+      }
+      if (observedBeforeDate !== undefined) {
+        params.push(observedBeforeDate.toISOString());
+        conditions.push(`t.observed_at < $${String(params.length)}`);
       }
 
       const parsedLimit = Math.min(Math.max(Number(limit) || 20, 1), 100);
