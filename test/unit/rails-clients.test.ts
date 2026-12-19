@@ -8,6 +8,7 @@
  * and a client that calls either one a failure reports every healthy transfer as broken and spends
  * its backoff doing it.
  */
+import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 
 import { AxelarGmpClient } from "../../src/rails/axelar/gmp.js";
@@ -23,6 +24,7 @@ import {
   MAX_IRIS_MESSAGE_CANDIDATES,
   MAX_IRIS_RESPONSE_BYTES,
   reportFor,
+  summarizeCctpAttestationTimeline,
 } from "../../src/rails/cctp/iris.js";
 import { RailError, type PendingTransfer } from "../../src/rails/types.js";
 
@@ -539,6 +541,54 @@ describe("Circle's Iris", () => {
     });
   });
 
+  it.each([
+    [
+      "older first",
+      [
+        {
+          status: "complete",
+          eventNonce: "1",
+          attestation: "0xaa",
+          attestationTimestamp: "2024-05-01T12:00:00.000Z",
+        },
+        {
+          status: "complete",
+          eventNonce: "2",
+          attestation: "0xbb",
+          attestationTimestamp: "2024-05-01T13:00:00.000Z",
+        },
+      ],
+    ],
+    [
+      "newer first",
+      [
+        {
+          status: "complete",
+          eventNonce: "2",
+          attestation: "0xbb",
+          attestationTimestamp: "2024-05-01T13:00:00.000Z",
+        },
+        {
+          status: "complete",
+          eventNonce: "1",
+          attestation: "0xaa",
+          attestationTimestamp: "2024-05-01T12:00:00.000Z",
+        },
+      ],
+    ],
+  ])(
+    "selects the same newest eligible candidate when responses arrive %s",
+    async (_order, candidates) => {
+      const { fetch } = answering(200, { messages: candidates });
+      const lookup = await new IrisClient("testnet", { fetch }).look(TRANSFER);
+      expect(lookup.kind).toBe("found");
+      if (lookup.kind !== "found") return;
+      expect(lookup.report.reference).toBe("2");
+      expect(lookup.report.attestation).toBe("0xbb");
+      expect(lookup.report.attestationTimestamp).toEqual(new Date("2024-05-01T13:00:00.000Z"));
+    },
+  );
+
   it("maps various status strings across v1 and v2 formats", () => {
     for (const status of [
       "complete",
@@ -557,6 +607,176 @@ describe("Circle's Iris", () => {
     for (const status of ["pending_confirmations", "pending", "unknown_state"]) {
       expect(reportFor({ status }).status).toBe("pending");
     }
+  });
+
+  it("differentiates empty Iris discovery from an upstream timeout while keeping both nonterminal", async () => {
+    const emptyLookup = await new IrisClient("testnet", {
+      fetch: answering(200, { messages: [], sourceTxHash: TRANSFER.originTx }).fetch,
+    }).look(TRANSFER);
+    expect(emptyLookup).toEqual({ kind: "missing" });
+
+    const timeoutFetch = ((_input: unknown, _init?: RequestInit) => {
+      const error = new Error("The operation was aborted due to timeout");
+      error.name = "TimeoutError";
+      return Promise.reject(error);
+    }) as typeof globalThis.fetch;
+
+    let caught: unknown;
+    try {
+      await new IrisClient("testnet", { fetch: timeoutFetch, timeoutMs: 25 }).look(TRANSFER);
+    } catch (error) {
+      caught = error;
+    }
+    expect(caught).toBeInstanceOf(RailError);
+    expect(caught).toMatchObject({
+      rail: "cctp",
+      kind: "transient",
+      message: "cctp: upstream timeout",
+    });
+  });
+
+  it("decodes normalized Iris fixtures with harmless nested extensions identically", async () => {
+    const fixtures = JSON.parse(
+      readFileSync(new URL("../fixtures/iris-response-extensions.json", import.meta.url), "utf8"),
+    ) as {
+      baseline: { messages: unknown[] };
+      extended: { messages: unknown[] };
+    };
+    expect(isIrisResponsePayload(fixtures.baseline)).toBe(true);
+    expect(isIrisResponsePayload(fixtures.extended)).toBe(true);
+    expect(isIrisMessage(fixtures.extended.messages[0])).toBe(true);
+
+    const baselineLookup = await new IrisClient("testnet", {
+      fetch: answering(200, fixtures.baseline).fetch,
+    }).look(TRANSFER);
+    const extendedLookup = await new IrisClient("testnet", {
+      fetch: answering(200, fixtures.extended).fetch,
+    }).look(TRANSFER);
+
+    expect(baselineLookup.kind).toBe("found");
+    expect(extendedLookup.kind).toBe("found");
+    if (baselineLookup.kind !== "found" || extendedLookup.kind !== "found") return;
+
+    const normalize = (report: typeof baselineLookup.report) => ({
+      ...report,
+      cctpMessageVersion: report.cctpMessageVersion
+        ? { ...report.cctpMessageVersion, observedAt: "normalized" }
+        : undefined,
+    });
+    expect(normalize(extendedLookup.report)).toEqual(normalize(baselineLookup.report));
+    expect(extendedLookup.report.status).toBe("attested");
+    expect(extendedLookup.report.messageNonce).toBe(`0x${"ab".repeat(32)}`);
+    expect(extendedLookup.report.messageDigest).toMatch(/^0x[0-9a-f]{64}$/);
+  });
+
+  it("summarizes CCTP attestation timeline for no observations, repeated observations, and replacement history", () => {
+    expect(summarizeCctpAttestationTimeline([], null)).toEqual({
+      observationCount: 0,
+      replacementCount: 0,
+      hasReplacementHistory: false,
+      firstDiscovery: null,
+      lastObservation: null,
+      verifiedVersion: null,
+    });
+
+    const originalNonce = `0x${"11".repeat(32)}`;
+    const originalDigest = `0x${"22".repeat(32)}`;
+    const originalAttestationDigest = `0x${"33".repeat(32)}`;
+    const repeated = summarizeCctpAttestationTimeline(
+      [
+        {
+          messageNonce: originalNonce,
+          messageDigest: originalDigest,
+          forwardTxHash: null,
+          providerStatus: "pending",
+          attestationDigest: null,
+          attestationType: null,
+          attestationTimestamp: null,
+          expirationBlock: "100",
+          observedAt: "2026-11-19T10:00:00.000Z",
+        },
+        {
+          messageNonce: originalNonce,
+          messageDigest: originalDigest,
+          forwardTxHash: `0x${"44".repeat(32)}`,
+          providerStatus: "attested",
+          attestationDigest: originalAttestationDigest,
+          attestationType: "fast",
+          attestationTimestamp: "2026-11-19T10:01:00.000Z",
+          expirationBlock: "100",
+          observedAt: "2026-11-19T10:02:00.000Z",
+        },
+      ],
+      {
+        messageNonce: originalNonce,
+        messageDigest: originalDigest,
+        verifiedAt: "2026-11-19T10:03:00.000Z",
+        status: "canonical",
+      },
+    );
+    expect(repeated.observationCount).toBe(2);
+    expect(repeated.replacementCount).toBe(0);
+    expect(repeated.hasReplacementHistory).toBe(false);
+    expect(repeated.firstDiscovery?.observedAt).toBe("2026-11-19T10:00:00.000Z");
+    expect(repeated.firstDiscovery?.providerStatus).toBe("pending");
+    expect(repeated.lastObservation?.observedAt).toBe("2026-11-19T10:02:00.000Z");
+    expect(repeated.lastObservation?.attestationDigest).toBe(originalAttestationDigest);
+    expect(repeated.verifiedVersion).toEqual({
+      messageNonce: originalNonce,
+      messageDigest: originalDigest,
+      attestationDigest: originalAttestationDigest,
+      attestationType: "fast",
+      attestationTimestamp: "2026-11-19T10:01:00.000Z",
+      observedAt: "2026-11-19T10:02:00.000Z",
+      verifiedAt: "2026-11-19T10:03:00.000Z",
+    });
+
+    const replacementNonce = `0x${"55".repeat(32)}`;
+    const replacementDigest = `0x${"66".repeat(32)}`;
+    const replacementAttestationDigest = `0x${"77".repeat(32)}`;
+    const rawSecretSignature = `0x${"ef".repeat(65)}`;
+    const replaced = summarizeCctpAttestationTimeline(
+      [
+        {
+          messageNonce: originalNonce,
+          messageDigest: originalDigest,
+          forwardTxHash: null,
+          providerStatus: "expired",
+          attestationDigest: originalAttestationDigest,
+          attestationType: "fast",
+          attestationTimestamp: "2026-11-19T10:01:00.000Z",
+          expirationBlock: "100",
+          observedAt: "2026-11-19T10:00:00.000Z",
+          // Simulate an unstripped property that must never be emitted in the summary.
+          attestation: rawSecretSignature,
+        } as unknown as Parameters<typeof summarizeCctpAttestationTimeline>[0][number],
+        {
+          messageNonce: replacementNonce,
+          messageDigest: replacementDigest,
+          forwardTxHash: `0x${"88".repeat(32)}`,
+          providerStatus: "attested",
+          attestationDigest: replacementAttestationDigest,
+          attestationType: "standard",
+          attestationTimestamp: "2026-11-19T10:04:00.000Z",
+          expirationBlock: null,
+          observedAt: "2026-11-19T10:05:00.000Z",
+        },
+      ],
+      {
+        messageNonce: replacementNonce,
+        messageDigest: replacementDigest,
+        verifiedAt: "2026-11-19T10:06:00.000Z",
+        status: "canonical",
+      },
+    );
+    expect(replaced.observationCount).toBe(2);
+    expect(replaced.replacementCount).toBe(1);
+    expect(replaced.hasReplacementHistory).toBe(true);
+    expect(replaced.firstDiscovery?.messageDigest).toBe(originalDigest);
+    expect(replaced.lastObservation?.messageDigest).toBe(replacementDigest);
+    expect(replaced.verifiedVersion?.messageDigest).toBe(replacementDigest);
+    expect(replaced.verifiedVersion?.attestationDigest).toBe(replacementAttestationDigest);
+    expect(JSON.stringify(replaced)).not.toContain(rawSecretSignature);
   });
 });
 

@@ -1,0 +1,61 @@
+{
+  "full": {
+    "transfers": [
+      {
+        "id": "1",
+        "stage": "initiated",
+        "route": 0,
+        "origin": {
+          "chain": "sepolia",
+          "router": null,
+          "nonce": "1",
+          "sender": "0x1111",
+          "token": "0x2222",
+          "symbol": null,
+          "decimals": null,
+          "grossAmount": "100",
+          "fee": "1",
+          "netAmount": "99",
+          "block": "10",
+          "txHash": "0x1",
+          "observedAt": "2026-10-07T12:00:00.000Z"
+        },
+        "destination": {
+          "token": null,
+          "amount": null,
+          "symbol": null,
+          "decimals": null,
+          "cctpFeeReconciliation": null,
+          "chain": "stellar-testnet",
+          "recipient": "GBB...",
+          "delivered": false,
+          "block": null,
+          "txHash": null,
+          "deliveredAt": null
+        },
+        "rail": null,
+        "claim": null
+      }
+    ],
+    "limit": 10,
+    "offset": 0,
+    "count": 1
+  },
+  "summary": {
+    "transfers": [
+      {
+        "id": "1",
+        "amount": "99",
+        "status": "initiated",
+        "timestamps": {
+          "observedAt": "2026-10-07T12:00:00.000Z",
+          "attestedAt": null,
+          "deliveredAt": null
+        }
+      }
+    ],
+    "limit": 10,
+    "offset": 0,
+    "count": 1
+  }
+}

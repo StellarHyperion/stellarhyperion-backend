@@ -11,13 +11,17 @@ import { randomUUID } from "node:crypto";
 import type { AppConfig } from "../config/config.js";
 import type { Transactional } from "../db/pool.js";
 import type { ReadinessReport, ReadinessSource } from "../runtime/readiness.js";
+import { summarizeKeeperJob, type KeeperJobSummary } from "./job-summary.js";
 import { startKeeperQueue, type KeeperHandle } from "./queue.js";
 import { activateKeeperSigner } from "./signers.js";
 
 export class KeeperWorker implements ReadinessSource {
   readonly name = "keeper";
   private handle: KeeperHandle | null = null;
+  private startPromise: Promise<void> | null = null;
+  private stopPromise: Promise<void> | null = null;
   private starting = false;
+  private stopping = false;
   private failedError: string | null = null;
   private readonly signerLeaseOwnerId: string;
 
@@ -60,10 +64,17 @@ export class KeeperWorker implements ReadinessSource {
   }
 
   start(): void {
-    if (!this.config.keeper.enabled || this.handle !== null || this.starting) return;
+    if (
+      !this.config.keeper.enabled ||
+      this.stopping ||
+      this.handle !== null ||
+      this.startPromise !== null
+    ) {
+      return;
+    }
     this.starting = true;
 
-    Promise.resolve()
+    this.startPromise = Promise.resolve()
       .then(async () => {
         if (this.config.keeper.stellarSecrets.length > 0) {
           const signer = await activateKeeperSigner(this.db, this.config);
@@ -83,25 +94,50 @@ export class KeeperWorker implements ReadinessSource {
           this.config.redisUrl,
         );
       })
-      .then((handle) => {
+      .then(async (handle) => {
+        if (this.stopping) {
+          // Shutdown won the race with startup. Release the resources that just opened and
+          // leave no worker handle behind for a later stop to leak.
+          await handle.close();
+          return;
+        }
         this.handle = handle;
-        this.starting = false;
         this.logger.info("keeper BullMQ worker and queue ready");
       })
       .catch(() => {
-        this.starting = false;
-        this.failedError =
-          "signer ownership, balance, network or queue readiness could not be verified";
+        if (!this.stopping) {
+          this.failedError =
+            "signer ownership, balance, network or queue readiness could not be verified";
+        }
         this.logger.error(
           "failed to start keeper queue; details omitted to protect configured credentials",
         );
+      })
+      .finally(() => {
+        this.starting = false;
       });
   }
 
+  /**
+   * Read-only, shareable summary of one retained keeper job: public kind, terminal category and
+   * safe next action. Queue configuration and raw failure details are never included.
+   */
+  async failedJobSummary(jobId: string): Promise<KeeperJobSummary> {
+    if (this.handle === null) throw new Error("Keeper queue is not running on this replica.");
+    return summarizeKeeperJob(this.handle.queue, jobId);
+  }
+
   async stop(): Promise<void> {
-    if (this.handle !== null) {
-      await this.handle.close();
-      this.handle = null;
-    }
+    this.stopping = true;
+    this.stopPromise ??= (async () => {
+      // Wait for an in-flight startup so it cannot open Redis after shutdown begins.
+      if (this.startPromise !== null) await this.startPromise;
+      if (this.handle !== null) {
+        const handle = this.handle;
+        this.handle = null;
+        await handle.close();
+      }
+    })();
+    await this.stopPromise;
   }
 }

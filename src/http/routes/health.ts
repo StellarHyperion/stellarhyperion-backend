@@ -16,6 +16,7 @@
 import type { FastifyInstance } from "fastify";
 
 import type { ServerDeps } from "../server.js";
+import { API_READ_TABLES } from "../../db/policy.js";
 import type { ReadinessReport, WorkerHeartbeatRecord } from "../../runtime/readiness.js";
 import { readWorkerRuns } from "../../runtime/worker-runs.js";
 import {
@@ -36,25 +37,27 @@ const API_READINESS_MEANING =
 const READINESS_MEANING =
   "This process can do its job: Postgres and Redis answer and every watcher is current. A 503 here means take this replica out of rotation, not restart it.";
 
-export function registerHealthRoutes(app: FastifyInstance, deps: ServerDeps): void {
-  const startedAt = deps.startedAt ?? new Date();
+const inFlightDatabaseChecks = new WeakMap<object, Promise<ReadinessReport>>();
 
-  app.get("/health", () => ({
-    status: "ok",
-    meaning: LIVENESS_MEANING,
-    service: "hyperion-backend",
-    network: deps.config.network,
-    deploymentEnvironment: deps.config.deploymentEnvironment,
-    databaseEnvironment: deps.config.databaseEnvironment,
-    databaseRole: deps.config.databaseRole,
-    uptimeSeconds: Math.floor((Date.now() - startedAt.getTime()) / 1000),
-    configDigest: deps.config.configDigest,
-    configProvenance: deps.config.configProvenance,
-  }));
+export function registerHealthRoutes(app: FastifyInstance, deps: ServerDeps): void {
+  app.get("/health", (_request, reply) =>
+    reply.header("Cache-Control", "no-store").send({
+      status: "ok",
+      meaning: LIVENESS_MEANING,
+      service: "hyperion-backend",
+      network: deps.config.network,
+      deploymentEnvironment: deps.config.deploymentEnvironment,
+      databaseEnvironment: deps.config.databaseEnvironment,
+      databaseRole: deps.config.databaseRole,
+      uptimeSeconds: Math.floor(process.uptime()),
+      configDigest: deps.config.configDigest,
+      configProvenance: deps.config.configProvenance,
+    }),
+  );
 
   app.get("/ready", async (_request, reply) => {
     const apiOnly = deps.config.deploymentMode === "api-only";
-    const dbCheck = await checkDatabase(deps);
+    const dbCheck = await checkDatabaseOnce(deps);
     const checks: ReadinessReport[] = [dbCheck, await checkRedis(deps)];
 
     for (const source of apiOnly ? [] : deps.readiness) {
@@ -66,7 +69,7 @@ export function registerHealthRoutes(app: FastifyInstance, deps: ServerDeps): vo
         // A readiness check that throws is itself a failure, and swallowing it would report
         // ready for a component nobody can hear from.
         checks.push({
-          name: "unknown",
+          name: source.name ?? "unknown",
           state: "down",
           detail: `readiness check threw: ${messageOf(error)}`,
         });
@@ -128,27 +131,75 @@ export function registerHealthRoutes(app: FastifyInstance, deps: ServerDeps): vo
     // Degraded still serves. One stalled chain watcher is a reason to alert, not a reason to stop
     // answering questions about the three chains that are fine.
     const status = evaluated.state === "down" ? 503 : 200;
-    return reply.code(status).send({
-      status: evaluated.state,
-      meaning: apiOnly ? API_READINESS_MEANING : READINESS_MEANING,
-      network: deps.config.network,
-      deploymentMode: deps.config.deploymentMode,
-      policy: deps.config.readinessPolicy,
-      indexer: !apiOnly && deps.config.indexer.enabled ? "enabled" : "disabled",
-      checks: evaluated.checks,
-      ...(apiOnly
-        ? {}
-        : {
-            runCorrelation,
-            workerRuns: dbCheck.state === "down" ? [] : await readWorkerRuns(deps.db),
-          }),
-    });
+    return reply
+      .header("Cache-Control", "no-store")
+      .code(status)
+      .send({
+        status: evaluated.state,
+        meaning: apiOnly ? API_READINESS_MEANING : READINESS_MEANING,
+        network: deps.config.network,
+        deploymentMode: deps.config.deploymentMode,
+        policy: deps.config.readinessPolicy,
+        indexer: !apiOnly && deps.config.indexer.enabled ? "enabled" : "disabled",
+        checks: evaluated.checks,
+        ...(apiOnly
+          ? {}
+          : {
+              runCorrelation,
+              workerRuns: dbCheck.state === "down" ? [] : await readWorkerRuns(deps.db),
+            }),
+      });
   });
+}
+
+function checkDatabaseOnce(deps: ServerDeps): Promise<ReadinessReport> {
+  const existing = inFlightDatabaseChecks.get(deps.db);
+  if (existing !== undefined) {
+    return existing;
+  }
+
+  const check = checkDatabase(deps);
+  inFlightDatabaseChecks.set(deps.db, check);
+  const clear = () => {
+    if (inFlightDatabaseChecks.get(deps.db) === check) {
+      inFlightDatabaseChecks.delete(deps.db);
+    }
+  };
+  void check.then(clear, clear);
+  return check;
 }
 
 async function checkDatabase(deps: ServerDeps): Promise<ReadinessReport> {
   try {
-    await deps.db.ping();
+    if (deps.config.databaseRole === "read-only") {
+      const { rows } = await deps.db.query(
+        `SELECT name
+           FROM unnest($1::text[]) AS required(name)
+          WHERE to_regclass('public.' || name) IS NULL
+             OR NOT coalesce(
+               has_table_privilege(
+                 current_user,
+                 to_regclass('public.' || name),
+                 'SELECT'
+               ),
+               false
+             )
+          ORDER BY name
+          LIMIT 1`,
+        [API_READ_TABLES],
+        { workload: "health" },
+      );
+      const missing = rows[0]?.name;
+      if (typeof missing === "string") {
+        return {
+          name: "postgres",
+          state: "down",
+          detail: `required read capability unavailable for public.${missing}`,
+        };
+      }
+    } else {
+      await deps.db.ping();
+    }
     return { name: "postgres", state: "ready", detail: "answering" };
   } catch (error) {
     // The message is from pg and can name a host and a database but never a password, because

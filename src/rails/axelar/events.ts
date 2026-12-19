@@ -228,19 +228,51 @@ export function inspectAxelarGasEvidence<T extends DeliveryLog>(
   return records;
 }
 
-export type VerificationMismatchCategory =
-  | "source_identity"
-  | "command"
-  | "token"
-  | "precision"
-  | "recipient"
-  | "amount"
-  | "payment_evidence";
+export const VERIFICATION_MISMATCH_CATEGORIES = [
+  "discovery_status",
+  "discovery_output",
+  "receipt_read",
+  "source_identity",
+  "command",
+  "token",
+  "precision",
+  "recipient",
+  "amount",
+  "payment_evidence",
+] as const;
+
+export type VerificationMismatchCategory = (typeof VERIFICATION_MISMATCH_CATEGORIES)[number];
 
 export interface VerificationDiagnostic {
   readonly category: VerificationMismatchCategory;
   readonly expected: string | null;
   readonly observed: string | null;
+}
+
+export function parseVerificationDiagnostics(value: unknown): readonly VerificationDiagnostic[] {
+  if (!Array.isArray(value)) throw new Error("stored verification diagnostics are invalid");
+  const items = value.map((item): VerificationDiagnostic => {
+    if (typeof item !== "object" || item === null || Array.isArray(item)) {
+      throw new Error("stored verification diagnostic is invalid");
+    }
+    const record = item as Record<string, unknown>;
+    if (
+      typeof record.category !== "string" ||
+      !VERIFICATION_MISMATCH_CATEGORIES.includes(
+        record.category as VerificationMismatchCategory,
+      ) ||
+      (record.expected !== null && typeof record.expected !== "string") ||
+      (record.observed !== null && typeof record.observed !== "string")
+    ) {
+      throw new Error("stored verification diagnostic is invalid");
+    }
+    return {
+      category: record.category as VerificationMismatchCategory,
+      expected: record.expected,
+      observed: record.observed,
+    };
+  });
+  return normalizeVerificationDiagnostics(items);
 }
 
 export interface PaymentInspection<T extends DeliveryLog> {
@@ -378,19 +410,10 @@ export function inspectDeliveryEvidence<T extends DeliveryLog>(
 export function normalizeVerificationDiagnostics(
   items: readonly VerificationDiagnostic[],
 ): readonly VerificationDiagnostic[] {
-  const categories: readonly VerificationMismatchCategory[] = [
-    "source_identity",
-    "command",
-    "token",
-    "precision",
-    "recipient",
-    "amount",
-    "payment_evidence",
-  ];
   const result: VerificationDiagnostic[] = [];
   for (const item of items) {
     if (
-      !categories.includes(item.category) ||
+      !VERIFICATION_MISMATCH_CATEGORIES.includes(item.category) ||
       result.some((previous) => previous.category === item.category)
     )
       continue;
@@ -399,7 +422,7 @@ export function normalizeVerificationDiagnostics(
       expected: bounded(item.expected),
       observed: bounded(item.observed),
     });
-    if (result.length === categories.length) break;
+    if (result.length === VERIFICATION_MISMATCH_CATEGORIES.length) break;
   }
   return result;
 }
