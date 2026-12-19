@@ -136,6 +136,9 @@ jobs:
       - name: Check formatting, lint and types
         run: npm run fmt:check && npm run lint && npm run typecheck
 
+      - name: Replay README curl examples against fixture responses
+        run: npm run docs:examples
+
   gate:
     name: dev gate
     runs-on: ubuntu-latest
