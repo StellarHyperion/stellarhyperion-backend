@@ -19,7 +19,7 @@
         "operationId": "getTransfersBulk",
         "tags": ["Transfers"],
         "summary": "Look up a bounded set of transfers by canonical source identities",
-        "description": "Each identity is scoped by source chain, emitting router, and full-width nonce. Results preserve input order and distinguish found transfers, indexed-but-missing transfers, and identities whose source history is unavailable.",
+        "description": "Each identity is scoped by source chain, emitting router, and full-width nonce. Results preserve input order and distinguish found transfers, indexed-but-missing transfers, and identities whose source history is unavailable. An empty identities array returns no results; duplicate identities are returned for each input occurrence but looked up once.",
         "parameters": [
           { "$ref": "#/components/parameters/SchemaVersionHeader" },
           { "$ref": "#/components/parameters/SchemaVersionQuery" }
@@ -34,7 +34,7 @@
                 "properties": {
                   "identities": {
                     "type": "array",
-                    "minItems": 1,
+                    "minItems": 0,
                     "maxItems": 50,
                     "items": { "$ref": "#/components/schemas/TransferIdentity" }
                   }
@@ -165,6 +165,77 @@
         }
       }
     },
+    "/v1/axelar/evidence-readiness": {
+      "get": {
+        "operationId": "getAxelarEvidenceReadiness",
+        "tags": ["Evidence"],
+        "summary": "Summarize recent Axelar ITS evidence readiness by known destination route",
+        "description": "Requires an explicit recent window from 1 to 720 hours. Provider-only statuses are candidate discovery and never count as verified evidence or completed payouts. Stale counts include the latest orphaned or superseded evidence for a transfer.",
+        "parameters": [
+          {
+            "name": "windowHours",
+            "in": "query",
+            "required": true,
+            "schema": { "type": "integer", "minimum": 1, "maximum": 720 }
+          },
+          { "$ref": "#/components/parameters/SchemaVersionHeader" },
+          { "$ref": "#/components/parameters/SchemaVersionQuery" }
+        ],
+        "responses": {
+          "200": {
+            "description": "Evidence readiness counts for the supported Axelar ITS destination routes.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": ["generatedAt", "window", "providerStatusSufficient", "routes"],
+                  "properties": {
+                    "generatedAt": { "$ref": "#/components/schemas/Timestamp" },
+                    "window": {
+                      "type": "object",
+                      "required": ["hours", "from", "to"],
+                      "properties": {
+                        "hours": { "type": "integer", "minimum": 1, "maximum": 720 },
+                        "from": { "$ref": "#/components/schemas/Timestamp" },
+                        "to": { "$ref": "#/components/schemas/Timestamp" }
+                      }
+                    },
+                    "providerStatusSufficient": { "type": "boolean", "const": false },
+                    "routes": {
+                      "type": "array",
+                      "items": {
+                        "type": "object",
+                        "required": [
+                          "route",
+                          "destinationChain",
+                          "queued",
+                          "candidateOnly",
+                          "verified",
+                          "stale"
+                        ],
+                        "properties": {
+                          "route": { "type": "string", "const": "axelar_its" },
+                          "destinationChain": { "type": "string" },
+                          "queued": { "type": "integer", "minimum": 0 },
+                          "candidateOnly": { "type": "integer", "minimum": 0 },
+                          "verified": { "type": "integer", "minimum": 0 },
+                          "stale": { "type": "integer", "minimum": 0 }
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "400": { "$ref": "#/components/responses/Error" },
+          "429": { "$ref": "#/components/responses/Error" },
+          "500": { "$ref": "#/components/responses/Error" },
+          "503": { "$ref": "#/components/responses/Error" },
+          "504": { "$ref": "#/components/responses/Error" }
+        }
+      }
+    },
     "/v1/transfers/{id}/evidence": {
       "get": {
         "operationId": "getTransferEvidence",
@@ -187,12 +258,34 @@
         }
       }
     },
+    "/v1/transfers/{id}/support-snapshot": {
+      "get": {
+        "operationId": "getAxelarTransferSupportSnapshot",
+        "tags": ["Evidence"],
+        "summary": "Export a compact public Axelar transfer support snapshot",
+        "description": "Returns public transaction and block-hash anchors, route facts only when backed by canonical Axelar ITS proof, and a normalized evidence outcome. Raw provider responses, quarantine payloads, and internal errors are excluded.",
+        "parameters": [
+          { "$ref": "#/components/parameters/TransferId" },
+          { "$ref": "#/components/parameters/SchemaVersionHeader" },
+          { "$ref": "#/components/parameters/SchemaVersionQuery" }
+        ],
+        "responses": {
+          "200": { "$ref": "#/components/responses/SupportSnapshot" },
+          "400": { "$ref": "#/components/responses/Error" },
+          "404": { "$ref": "#/components/responses/Error" },
+          "429": { "$ref": "#/components/responses/Error" },
+          "500": { "$ref": "#/components/responses/Error" },
+          "503": { "$ref": "#/components/responses/Error" },
+          "504": { "$ref": "#/components/responses/Error" }
+        }
+      }
+    },
     "/v1/transfers/{id}/stream": {
       "get": {
         "operationId": "streamTransfer",
         "tags": ["Transfers"],
         "summary": "Stream replayable transfer and rail-transition updates",
-        "description": "Server-sent events are replayable using Last-Event-ID. Provider status and evidence references are sanitized candidate diagnostics; only independently verified destination records establish delivery.",
+        "description": "Server-sent events are replayable using Last-Event-ID. The stream opens with an id-less retry directive (the reconnection delay in milliseconds: the poll interval, at least 3000 and at most 30000) and repeats it before a resync event or before the stream closes after a failed poll. Provider status and evidence references are sanitized candidate diagnostics; only independently verified destination records establish delivery.",
         "parameters": [
           { "$ref": "#/components/parameters/TransferId" },
           {
@@ -244,7 +337,7 @@
             "content": {
               "text/event-stream": {
                 "schema": { "type": "string" },
-                "example": "event: transfer_update\ndata: {\"id\":\"123\",\"stage\":\"attesting\"}\n\n"
+                "example": "retry: 3000\n\nevent: transfer_update\ndata: {\"id\":\"123\",\"stage\":\"attesting\"}\n\n"
               }
             }
           },
@@ -324,11 +417,67 @@
         "tags": ["Route health"],
         "summary": "Get latest indexed availability samples for configured routes",
         "parameters": [
+          { "name": "originChain", "in": "query", "schema": { "type": "string" } },
+          { "name": "destinationChain", "in": "query", "schema": { "type": "string" } },
+          {
+            "name": "route",
+            "in": "query",
+            "schema": { "type": "integer", "minimum": 0, "maximum": 3 }
+          },
+          { "name": "token", "in": "query", "schema": { "type": "string" } },
+          { "name": "available", "in": "query", "schema": { "type": "boolean" } },
           { "$ref": "#/components/parameters/SchemaVersionHeader" },
           { "$ref": "#/components/parameters/SchemaVersionQuery" }
         ],
         "responses": {
           "200": { "$ref": "#/components/responses/RouteHealth" },
+          "304": {
+            "description": "The route-health snapshot has not changed; see the ETag response header."
+          },
+          "400": { "$ref": "#/components/responses/Error" },
+          "429": { "$ref": "#/components/responses/Error" },
+          "500": { "$ref": "#/components/responses/Error" },
+          "503": { "$ref": "#/components/responses/Error" },
+          "504": { "$ref": "#/components/responses/Error" }
+        }
+      }
+    },
+    "/v1/routes/health/history": {
+      "get": {
+        "operationId": "getRouteHealthHistory",
+        "tags": ["Route health"],
+        "summary": "Get bounded observation history for one exact route tuple",
+        "description": "Returns a capped recent time series for one exact originChain/destinationChain/route/token tuple. Samples within the recent 24-hour window are retained raw; older identical interior samples may be compacted while preserving transitions and run boundaries. Distinguishes no stored samples (sampleStatus='no_samples') from a recorded unavailable sample (sampleStatus='unavailable').",
+        "parameters": [
+          {
+            "name": "originChain",
+            "in": "query",
+            "required": true,
+            "schema": { "type": "string" }
+          },
+          {
+            "name": "destinationChain",
+            "in": "query",
+            "required": true,
+            "schema": { "type": "string" }
+          },
+          {
+            "name": "route",
+            "in": "query",
+            "required": true,
+            "schema": { "type": "integer", "minimum": 0, "maximum": 3 }
+          },
+          { "name": "token", "in": "query", "required": true, "schema": { "type": "string" } },
+          {
+            "name": "limit",
+            "in": "query",
+            "schema": { "type": "integer", "minimum": 1, "maximum": 200, "default": 50 }
+          },
+          { "$ref": "#/components/parameters/SchemaVersionHeader" },
+          { "$ref": "#/components/parameters/SchemaVersionQuery" }
+        ],
+        "responses": {
+          "200": { "$ref": "#/components/responses/RouteHealthHistory" },
           "400": { "$ref": "#/components/responses/Error" },
           "429": { "$ref": "#/components/responses/Error" },
           "500": { "$ref": "#/components/responses/Error" },
@@ -436,6 +585,17 @@
           "application/json": { "schema": { "$ref": "#/components/schemas/RouteHealthResponse" } }
         }
       },
+      "RouteHealthHistory": {
+        "description": "Bounded route-health observation history for one exact route tuple, with retention metadata and explicit sampleStatus.",
+        "headers": {
+          "X-API-Schema-Version": { "schema": { "type": "string", "enum": ["1.0", "1.1"] } }
+        },
+        "content": {
+          "application/json": {
+            "schema": { "$ref": "#/components/schemas/RouteHealthHistoryResponse" }
+          }
+        }
+      },
       "Evidence": {
         "description": "Stored destination evidence and replayable provider quarantine. An empty history is distinct from unavailable evidence.",
         "headers": {
@@ -444,6 +604,17 @@
         "content": {
           "application/json": {
             "schema": { "$ref": "#/components/schemas/EvidenceVersionedResponse" }
+          }
+        }
+      },
+      "SupportSnapshot": {
+        "description": "Compact public Axelar transfer snapshot without raw provider data or internal diagnostics.",
+        "headers": {
+          "X-API-Schema-Version": { "schema": { "type": "string", "enum": ["1.0", "1.1"] } }
+        },
+        "content": {
+          "application/json": {
+            "schema": { "$ref": "#/components/schemas/SupportSnapshotVersionedResponse" }
           }
         }
       },
@@ -698,9 +869,21 @@
       },
       "TransferList": {
         "type": "object",
-        "required": ["transfers", "limit", "count", "nextCursor"],
+        "required": ["transfers", "filters", "limit", "count", "nextCursor"],
         "properties": {
           "transfers": { "type": "array", "items": { "$ref": "#/components/schemas/Transfer" } },
+          "filters": {
+            "type": "object",
+            "properties": {
+              "originChain": { "type": "string" },
+              "destinationChain": { "type": "string" },
+              "route": { "type": "integer", "minimum": 0, "maximum": 3 },
+              "sender": { "type": "string" },
+              "recipient": { "type": "string" },
+              "search": { "type": "string" }
+            },
+            "additionalProperties": false
+          },
           "limit": { "type": "integer" },
           "offset": { "type": "integer" },
           "count": { "type": "integer" },
@@ -858,7 +1041,9 @@
           "available",
           "blocker",
           "flowAvailable",
-          "observedAt"
+          "observedAt",
+          "sampleAgeMs",
+          "stale"
         ],
         "properties": {
           "originChain": { "type": "string" },
@@ -877,16 +1062,28 @@
             "additionalProperties": true
           },
           "flowAvailable": { "$ref": "#/components/schemas/NullableDecimalString" },
-          "observedAt": { "$ref": "#/components/schemas/Timestamp" }
+          "observedAt": { "$ref": "#/components/schemas/Timestamp" },
+          "sampleAgeMs": {
+            "anyOf": [{ "type": "integer", "minimum": 0 }, { "type": "null" }]
+          },
+          "stale": { "type": "boolean" }
         },
         "additionalProperties": true
       },
       "RouteHealthList": {
         "type": "object",
-        "required": ["routes", "count"],
+        "required": ["routes", "count", "sampleAgePolicy"],
         "properties": {
           "routes": { "type": "array", "items": { "$ref": "#/components/schemas/RouteHealth" } },
-          "count": { "type": "integer" }
+          "count": { "type": "integer" },
+          "sampleAgePolicy": {
+            "type": "object",
+            "required": ["maxSampleAgeMs"],
+            "properties": {
+              "maxSampleAgeMs": { "type": "integer", "minimum": 1 }
+            },
+            "additionalProperties": true
+          }
         },
         "additionalProperties": true
       },
@@ -896,6 +1093,71 @@
           {
             "allOf": [
               { "$ref": "#/components/schemas/RouteHealthList" },
+              { "$ref": "#/components/schemas/VersionMetadata" }
+            ]
+          }
+        ]
+      },
+      "RouteHealthHistoryList": {
+        "type": "object",
+        "required": [
+          "tuple",
+          "sampleStatus",
+          "latestAvailable",
+          "samples",
+          "count",
+          "limit",
+          "maxLimit",
+          "truncated",
+          "retention",
+          "sampleAgePolicy"
+        ],
+        "properties": {
+          "tuple": {
+            "type": "object",
+            "required": ["originChain", "destinationChain", "route", "token"],
+            "properties": {
+              "originChain": { "type": "string" },
+              "destinationChain": { "type": "string" },
+              "route": { "type": "integer", "minimum": 0, "maximum": 3 },
+              "token": { "type": "string" }
+            },
+            "additionalProperties": true
+          },
+          "sampleStatus": { "type": "string", "enum": ["no_samples", "available", "unavailable"] },
+          "latestAvailable": { "anyOf": [{ "type": "boolean" }, { "type": "null" }] },
+          "samples": { "type": "array", "items": { "$ref": "#/components/schemas/RouteHealth" } },
+          "count": { "type": "integer" },
+          "limit": { "type": "integer" },
+          "maxLimit": { "type": "integer" },
+          "truncated": { "type": "boolean" },
+          "retention": {
+            "type": "object",
+            "required": ["recentRawWindowHours", "compactionPolicy", "note"],
+            "properties": {
+              "recentRawWindowHours": { "type": "integer" },
+              "compactionPolicy": { "type": "string" },
+              "note": { "type": "string" }
+            },
+            "additionalProperties": true
+          },
+          "sampleAgePolicy": {
+            "type": "object",
+            "required": ["maxSampleAgeMs"],
+            "properties": {
+              "maxSampleAgeMs": { "type": "integer", "minimum": 1 }
+            },
+            "additionalProperties": true
+          }
+        },
+        "additionalProperties": true
+      },
+      "RouteHealthHistoryResponse": {
+        "anyOf": [
+          { "$ref": "#/components/schemas/RouteHealthHistoryList" },
+          {
+            "allOf": [
+              { "$ref": "#/components/schemas/RouteHealthHistoryList" },
               { "$ref": "#/components/schemas/VersionMetadata" }
             ]
           }
@@ -1112,6 +1374,68 @@
         },
         "additionalProperties": true
       },
+      "SupportSnapshotResponse": {
+        "type": "object",
+        "required": ["transferId", "anchors", "verifiedRouteFacts", "evidenceOutcome"],
+        "properties": {
+          "transferId": { "$ref": "#/components/schemas/DecimalString" },
+          "anchors": {
+            "type": "object",
+            "required": [
+              "sourceTransactionHash",
+              "axelarCommandId",
+              "destinationTransactionHash",
+              "destinationBlockHash"
+            ],
+            "properties": {
+              "sourceTransactionHash": { "type": "string" },
+              "axelarCommandId": { "type": ["string", "null"] },
+              "destinationTransactionHash": { "type": ["string", "null"] },
+              "destinationBlockHash": { "type": ["string", "null"] }
+            },
+            "additionalProperties": false
+          },
+          "verifiedRouteFacts": {
+            "type": ["object", "null"],
+            "required": [
+              "route",
+              "sourceChain",
+              "sourceRouter",
+              "sourceNonce",
+              "sourceSender",
+              "sourceToken",
+              "destinationChain",
+              "recipient",
+              "amount",
+              "interchainTokenService",
+              "tokenId",
+              "destinationToken",
+              "tokenManager"
+            ],
+            "properties": {
+              "route": { "type": "string", "const": "axelar_its" },
+              "sourceChain": { "type": "string" },
+              "sourceRouter": { "type": ["string", "null"] },
+              "sourceNonce": { "$ref": "#/components/schemas/DecimalString" },
+              "sourceSender": { "type": "string" },
+              "sourceToken": { "type": "string" },
+              "destinationChain": { "type": "string" },
+              "recipient": { "type": "string" },
+              "amount": { "$ref": "#/components/schemas/DecimalString" },
+              "interchainTokenService": { "type": "string" },
+              "tokenId": { "type": "string" },
+              "destinationToken": { "type": "string" },
+              "tokenManager": { "type": "string" }
+            },
+            "additionalProperties": false
+          },
+          "evidenceOutcome": {
+            "type": "string",
+            "enum": ["verified", "not_verified", "unavailable", "not_applicable"]
+          }
+        },
+        "additionalProperties": true
+      },
       "EvidenceResponseVersioned": {
         "allOf": [
           { "$ref": "#/components/schemas/EvidenceResponse" },
@@ -1122,6 +1446,18 @@
         "anyOf": [
           { "$ref": "#/components/schemas/EvidenceResponse" },
           { "$ref": "#/components/schemas/EvidenceResponseVersioned" }
+        ]
+      },
+      "SupportSnapshotResponseVersioned": {
+        "allOf": [
+          { "$ref": "#/components/schemas/SupportSnapshotResponse" },
+          { "$ref": "#/components/schemas/VersionMetadata" }
+        ]
+      },
+      "SupportSnapshotVersionedResponse": {
+        "anyOf": [
+          { "$ref": "#/components/schemas/SupportSnapshotResponse" },
+          { "$ref": "#/components/schemas/SupportSnapshotResponseVersioned" }
         ]
       },
       "Error": {

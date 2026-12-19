@@ -30,6 +30,23 @@ export {
   type InspectRailBacklogOptions,
 } from "./backlog.js";
 
+export {
+  compareRailSnapshots,
+  formatRailSnapshotComparisonText,
+  type CountDelta,
+  type NullableDelta,
+  type RailSnapshotComparison,
+  type SnapshotThresholdMismatch,
+} from "./handoff.js";
+
+export {
+  forecastQueueCapacity,
+  formatQueueCapacityForecastText,
+  type QueueCapacityForecast,
+  type QueueCapacityForecastOptions,
+  type ThroughputSample,
+} from "./forecast.js";
+
 export { requeueTerminalTransfer } from "./requeue.js";
 
 const STATUSES: readonly string[] = ["pending", "attested", "delivered", "failed", "expired"];

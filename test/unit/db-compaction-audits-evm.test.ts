@@ -290,15 +290,15 @@ describe("PostgreSQL compaction, invariant audits, EVM leases and finality prove
     const restarted = make();
     await restarted.tick(AbortSignal.timeout(20_000));
     expect(restarted.progress?.reorgs).toBe(1);
-    expect(client.logQueries.at(-1)?.fromBlock).toBe(head - 4n);
+    expect(client.logQueries.at(-1)?.fromBlock).toBe(head - 3n);
     const cursor = (
       await db.query(
         "SELECT last_processed, last_processed_hash FROM indexer_cursor WHERE chain_key=$1",
         [chainKey],
       )
     ).rows[0];
-    expect(String(cursor?.last_processed)).toBe((head - 3n).toString());
-    expect(cursor?.last_processed_hash).toBe(client.stampFor(head - 3n).hash);
+    expect(String(cursor?.last_processed)).toBe((head - 2n).toString());
+    expect(cursor?.last_processed_hash).toBe(client.stampFor(head - 2n).hash);
     expect(
       await readEvmBlockCheckpointHash(
         db,

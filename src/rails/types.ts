@@ -1,4 +1,5 @@
 import type { AllbridgeSignedIntent, AllbridgeDestinationPayment } from "./allbridge/intent.js";
+import type { VerificationDiagnostic } from "./axelar/events.js";
 /**
  * The part of a transfer's life neither chain can tell you about, and one vocabulary for it.
  *
@@ -260,6 +261,7 @@ export interface BacklogCandidate {
   readonly railReference: string | null;
   readonly attestedAt: string | null;
   readonly lastCheckedAt: string | null;
+  readonly verificationDiagnostics: readonly VerificationDiagnostic[];
   readonly checkFailures: number;
   readonly retryAttempts: number;
   readonly retryClass: RailRetryClass | null;
