@@ -325,7 +325,21 @@
         "summary": "Get latest indexed availability samples for configured routes",
         "parameters": [
           { "$ref": "#/components/parameters/SchemaVersionHeader" },
-          { "$ref": "#/components/parameters/SchemaVersionQuery" }
+          { "$ref": "#/components/parameters/SchemaVersionQuery" },
+          {
+            "name": "destination",
+            "in": "query",
+            "required": false,
+            "description": "Exact destination chain key on the configured network.",
+            "schema": { "type": "string" }
+          },
+          {
+            "name": "asset",
+            "in": "query",
+            "required": false,
+            "description": "Exact token or asset identifier, such as a contract id, EVM address, or bounded symbol.",
+            "schema": { "type": "string", "maxLength": 128 }
+          }
         ],
         "responses": {
           "200": { "$ref": "#/components/responses/RouteHealth" },

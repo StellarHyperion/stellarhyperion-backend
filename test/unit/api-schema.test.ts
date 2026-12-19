@@ -148,6 +148,24 @@ describe("HTTP queries against the migrated PostgreSQL schema", () => {
     expect(response.json().routes[0].flowAvailable).toBe("90000000");
     expect(response.json().routes[0].observedAt).toMatch(/^\d{4}-/);
   });
+  it("filters route health by exact destination and asset, including an empty result", async () => {
+    const combined = await app.inject("/v1/routes/health?destination=sepolia&asset=USDC");
+    expect(combined.statusCode).toBe(200);
+    expect(combined.json()).toMatchObject({ count: 1 });
+    expect(combined.json().routes[0]).toMatchObject({
+      destinationChain: "sepolia",
+      token: "USDC",
+    });
+
+    const empty = await app.inject("/v1/routes/health?destination=sepolia&asset=USDCX");
+    expect(empty.statusCode).toBe(200);
+    expect(empty.json()).toMatchObject({ routes: [], count: 0 });
+
+    const invalidDestination = await app.inject("/v1/routes/health?destination=not-a-chain");
+    expect(invalidDestination.statusCode).toBe(400);
+    const invalidAsset = await app.inject("/v1/routes/health?asset=0xnothex");
+    expect(invalidAsset.statusCode).toBe(400);
+  });
   it("reads actual cursor position/hash column names in metrics", async () => {
     const response = await app.inject("/v1/metrics");
     expect(response.statusCode).toBe(200);
