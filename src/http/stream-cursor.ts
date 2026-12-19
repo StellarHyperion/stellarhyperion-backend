@@ -1,5 +1,6 @@
 import { text } from "../db/rows.js";
 import type { Queryable } from "../db/pool.js";
+import type { QueryOptions } from "../db/telemetry.js";
 
 export const STREAM_REPLAY_LIMIT = 100;
 export const STREAM_CURSOR_TTL_MS = 15 * 60_000;
@@ -88,20 +89,31 @@ export function decodeStreamCursor(cursor: string, transferId: string, now = Dat
   return value.historyId;
 }
 
-export async function readStreamTransitions(db: Queryable, transferId: string, afterId: string) {
+export async function readStreamTransitions(
+  db: Queryable,
+  transferId: string,
+  afterId: string,
+  options?: QueryOptions,
+) {
   const result = await db.query(
     `SELECT id::text,old_status,new_status,reason,rail_status,evidence_reference,observed_at
     FROM rail_attestation_history WHERE transfer_id=$1 AND id>$2::bigint ORDER BY id LIMIT $3`,
     [transferId, afterId, STREAM_REPLAY_LIMIT + 1],
+    options,
   );
   if (result.rows.length > STREAM_REPLAY_LIMIT) throw new StreamCursorError();
   return result.rows;
 }
 
-export async function latestStreamTransition(db: Queryable, transferId: string): Promise<string> {
+export async function latestStreamTransition(
+  db: Queryable,
+  transferId: string,
+  options?: QueryOptions,
+): Promise<string> {
   const result = await db.query(
     "SELECT id::text FROM rail_attestation_history WHERE transfer_id=$1 ORDER BY id DESC LIMIT 1",
     [transferId],
+    options,
   );
   const row = result.rows[0];
   return row === undefined ? "0" : text(row, "id");

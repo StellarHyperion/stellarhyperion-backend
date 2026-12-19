@@ -22,8 +22,14 @@ import type { AppConfig } from "../../config/config.js";
  */
 import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
 
-import type { Database } from "../../db/pool.js";
-import { requestQuery, PUBLIC_READ_BUDGET_MS } from "../request-budget.js";
+import type { Database, Queryable } from "../../db/pool.js";
+import {
+  onServerShutdown,
+  PUBLIC_READ_BUDGET_MS,
+  requestQuery,
+  requestShutdownSignal,
+  RequestShutdownError,
+} from "../request-budget.js";
 import {
   encodeStreamCursor,
   decodeStreamCursor,
@@ -149,6 +155,17 @@ export interface FormattedTransfer {
     readonly id: string;
     readonly settled: boolean;
   } | null;
+}
+
+export interface TransferSummary {
+  readonly id: string;
+  readonly amount: string;
+  readonly status: TransferLifecycleStage;
+  readonly timestamps: {
+    readonly observedAt: string;
+    readonly attestedAt: string | null;
+    readonly deliveredAt: string | null;
+  };
 }
 
 function deriveStage(
@@ -506,13 +523,9 @@ function parseTransferIdentities(body: unknown, network: AppConfig["network"]): 
   if (typeof body !== "object" || body === null || Array.isArray(body))
     throw invalidFilter("body must be an object containing an identities array");
   const identitiesValue = (body as Record<string, unknown>).identities;
-  if (
-    !Array.isArray(identitiesValue) ||
-    identitiesValue.length < 1 ||
-    identitiesValue.length > MAX_BULK_TRANSFER_IDENTITIES
-  ) {
+  if (!Array.isArray(identitiesValue) || identitiesValue.length > MAX_BULK_TRANSFER_IDENTITIES) {
     throw invalidFilter(
-      `identities must contain between 1 and ${MAX_BULK_TRANSFER_IDENTITIES} items`,
+      `identities must contain between 0 and ${MAX_BULK_TRANSFER_IDENTITIES} items`,
     );
   }
 
@@ -599,6 +612,16 @@ export function registerTransferRoutes(app: FastifyInstance, deps: ServerDeps): 
       if (version === null) return;
 
       const identities = parseTransferIdentities(request.body, deps.config.network);
+      if (identities.length === 0) {
+        return reply.send(withSchemaMetadata({ results: [], count: 0 }, version));
+      }
+
+      const identityKey = (
+        identity: Pick<TransferIdentity, "originChain" | "originRouter" | "nonce">,
+      ): string => JSON.stringify([identity.originChain, identity.originRouter, identity.nonce]);
+      const lookupIdentities = [
+        ...new Map(identities.map((identity) => [identityKey(identity), identity])).values(),
+      ];
       const { rows } = await requestQuery(
         request,
         db,
@@ -627,23 +650,44 @@ export function registerTransferRoutes(app: FastifyInstance, deps: ServerDeps): 
               AND t.nonce = i.nonce`,
          )}
          ORDER BY i.position`,
-        [JSON.stringify(identities)],
+        [JSON.stringify(lookupIdentities)],
       );
 
-      const results = rows.map((row) => {
+      const resultsByIdentity = new Map<
+        string,
+        {
+          identity: { originChain: string; originRouter: string; nonce: string };
+          status: "found" | "missing" | "unavailable";
+          transfer: FormattedTransfer | null;
+        }
+      >();
+      for (const row of rows) {
         const identity = {
           originChain: text(row, "requested_origin_chain"),
           originRouter: text(row, "requested_origin_router"),
           nonce: text(row, "requested_nonce"),
         };
         if (row.id === null || row.id === undefined) {
-          return {
+          resultsByIdentity.set(identityKey(identity), {
             identity,
             status: row.indexed_source === true ? "missing" : "unavailable",
             transfer: null,
-          };
+          });
+        } else {
+          resultsByIdentity.set(identityKey(identity), {
+            identity,
+            status: "found",
+            transfer: formatRow(row, deps.config),
+          });
         }
-        return { identity, status: "found", transfer: formatRow(row, deps.config) };
+      }
+
+      const results = identities.map((identity) => {
+        const result = resultsByIdentity.get(identityKey(identity));
+        if (result === undefined) {
+          throw new Error("Bulk transfer lookup omitted a requested identity");
+        }
+        return result;
       });
 
       return reply.send(withSchemaMetadata({ results, count: results.length }, version));
@@ -752,7 +796,43 @@ export function registerTransferRoutes(app: FastifyInstance, deps: ServerDeps): 
     },
   );
 
-  // 3. SSE live stream endpoint
+  const DESTINATION_TX_LOOKUP_LIMIT = 50;
+
+  // 3. Reverse lookup by a verified destination transaction proof
+  app.get(
+    "/v1/transfers/by-destination-tx/:destinationChain/:txHash",
+    async (
+      request: FastifyRequest<{
+        Params: { destinationChain: string; txHash: string };
+      }>,
+      reply: FastifyReply,
+    ) => {
+      const { destinationChain, txHash } = request.params;
+      const { rows } = await db.query(
+        `SELECT DISTINCT transfer_rows.*
+           FROM (${TRANSFER_QUERY}) AS transfer_rows
+          WHERE transfer_rows.destination_chain = $1
+            AND transfer_rows.destination_tx = $2
+          ORDER BY transfer_rows.id DESC
+          LIMIT $3`,
+        [destinationChain, txHash, DESTINATION_TX_LOOKUP_LIMIT + 1],
+      );
+      const truncated = rows.length > DESTINATION_TX_LOOKUP_LIMIT;
+      const transfers = rows
+        .slice(0, DESTINATION_TX_LOOKUP_LIMIT)
+        .map((row) => formatRow(row, deps.config));
+
+      reply.header("Cache-Control", LIST_CACHE_CONTROL);
+      return reply.send({
+        transfers,
+        limit: DESTINATION_TX_LOOKUP_LIMIT,
+        count: transfers.length,
+        truncated,
+      });
+    },
+  );
+
+  // 4. SSE live stream endpoint
   const handleStream = async (
     request: FastifyRequest<{
       Params: { id: string };
@@ -762,12 +842,15 @@ export function registerTransferRoutes(app: FastifyInstance, deps: ServerDeps): 
   ) => {
     const version = negotiateSchemaVersion(request, reply);
     if (version === null) return;
+    const shutdownSignal = requestShutdownSignal(request);
+    if (shutdownSignal?.aborted) throw new RequestShutdownError();
     const { id } = request.params;
     const initial = await queryTransferById(request, id);
     if (initial === null)
       return reply.code(404).send({ error: "not_found", message: "Transfer not found." });
-    const reads = {
-      query: (sql: string, params?: readonly unknown[]) => requestQuery(request, db, sql, params),
+    const reads: Queryable = {
+      query: (sql, params, options) =>
+        requestQuery(request, db, sql, params, PUBLIC_READ_BUDGET_MS, options?.signal),
     };
     const latest = await latestStreamTransition(reads, id);
     let afterId = latest;
@@ -793,6 +876,7 @@ export function registerTransferRoutes(app: FastifyInstance, deps: ServerDeps): 
         return reply.code(409).send({ error: error.code, message: error.message, resync: true });
       }
     }
+    if (shutdownSignal?.aborted) throw new RequestShutdownError();
     reply.hijack();
     reply.raw.writeHead(200, {
       "Content-Type": "text/event-stream",
@@ -802,31 +886,51 @@ export function registerTransferRoutes(app: FastifyInstance, deps: ServerDeps): 
       "X-API-Schema-Version": version,
       Vary: "X-API-Schema-Version",
     });
-    let closed = false;
-    let polling = false;
-    let pollTimer: ReturnType<typeof setInterval> | null = null;
-    let heartbeatTimer: ReturnType<typeof setInterval> | null = null;
+    const stream: {
+      closed: boolean;
+      polling: boolean;
+      pollTimer: ReturnType<typeof setInterval> | null;
+      heartbeatTimer: ReturnType<typeof setInterval> | null;
+      cancelWrite: (() => void) | null;
+      removeShutdown: () => void;
+    } = {
+      closed: false,
+      polling: false,
+      pollTimer: null,
+      heartbeatTimer: null,
+      cancelWrite: null,
+      removeShutdown: () => undefined,
+    };
     const cleanup = () => {
-      if (closed) return;
-      closed = true;
-      if (pollTimer !== null) clearInterval(pollTimer);
-      if (heartbeatTimer !== null) clearInterval(heartbeatTimer);
+      if (stream.closed) return;
+      stream.closed = true;
+      if (stream.pollTimer !== null) clearInterval(stream.pollTimer);
+      if (stream.heartbeatTimer !== null) clearInterval(stream.heartbeatTimer);
+      stream.cancelWrite?.();
+      stream.cancelWrite = null;
+      stream.removeShutdown();
       reply.raw.off("close", cleanup);
       reply.raw.off("error", cleanup);
     };
+    const isClosed = () => stream.closed;
     const end = () => {
       cleanup();
-      if (!reply.raw.destroyed && !reply.raw.writableEnded) reply.raw.end();
+      if (!reply.raw.destroyed && !reply.raw.writableEnded) {
+        if (reply.raw.writableNeedDrain) reply.raw.destroy();
+        else reply.raw.end();
+      }
     };
     reply.raw.once("close", cleanup);
     reply.raw.once("error", cleanup);
+    stream.removeShutdown = onServerShutdown(request, end);
     const write = async (chunk: string) => {
-      if (closed || reply.raw.destroyed || reply.raw.writableEnded)
+      if (stream.closed || reply.raw.destroyed || reply.raw.writableEnded)
         throw new Error("Stream closed.");
       if (reply.raw.write(chunk)) return;
       await new Promise<void>((resolve, reject) => {
         const done = (error?: Error) => {
           clearTimeout(timer);
+          stream.cancelWrite = null;
           reply.raw.off("drain", drained);
           reply.raw.off("close", disconnected);
           if (error) reject(error);
@@ -841,6 +945,7 @@ export function registerTransferRoutes(app: FastifyInstance, deps: ServerDeps): 
         const timer = setTimeout(() => {
           done(new Error("Stream backpressure exceeded its budget."));
         }, PUBLIC_READ_BUDGET_MS);
+        stream.cancelWrite = disconnected;
         reply.raw.once("drain", drained);
         reply.raw.once("close", disconnected);
       });
@@ -881,14 +986,19 @@ export function registerTransferRoutes(app: FastifyInstance, deps: ServerDeps): 
       end();
       return;
     }
-    pollTimer = setInterval(() => {
-      if (closed || polling) return;
-      polling = true;
+    if (stream.closed || shutdownSignal?.aborted) {
+      end();
+      return;
+    }
+    stream.pollTimer = setInterval(() => {
+      if (stream.closed || stream.polling) return;
+      stream.polling = true;
       void (async () => {
         try {
           await emitTransitions(await readStreamTransitions(reads, id, afterId));
+          if (stream.closed) return;
           const current = await queryTransferById(request, id);
-          if (current === null) {
+          if (isClosed() || current === null) {
             end();
             return;
           }
@@ -903,13 +1013,15 @@ export function registerTransferRoutes(app: FastifyInstance, deps: ServerDeps): 
             end();
           }
         } catch (error) {
-          try {
-            // Re-advertise the delay so the client backs off before it reconnects.
-            await write(retryDirective);
-          } catch {
-            /* Connection already closed. */
+          if (!stream.closed) {
+            try {
+              // Re-advertise the delay so the client backs off before it reconnects.
+              await write(retryDirective);
+            } catch {
+              /* Connection already closed. */
+            }
           }
-          if (error instanceof StreamCursorError) {
+          if (!stream.closed && error instanceof StreamCursorError) {
             try {
               await event("resync", { error: error.code, message: error.message, resync: true });
             } catch {
@@ -918,19 +1030,19 @@ export function registerTransferRoutes(app: FastifyInstance, deps: ServerDeps): 
           }
           end();
         } finally {
-          polling = false;
+          stream.polling = false;
         }
       })();
     }, intervals.poll);
-    heartbeatTimer = setInterval(() => {
-      if (closed || polling) return;
-      polling = true;
+    stream.heartbeatTimer = setInterval(() => {
+      if (stream.closed || stream.polling) return;
+      stream.polling = true;
       void write(": ping\n\n")
         .catch(() => {
           end();
         })
         .finally(() => {
-          polling = false;
+          stream.polling = false;
         });
     }, intervals.heartbeat);
   };
@@ -947,7 +1059,7 @@ export function registerTransferRoutes(app: FastifyInstance, deps: ServerDeps): 
   app.get("/v1/transfers/:id/stream", streamRouteConfig, handleStream);
   app.get("/api/v1/transfers/:id/stream", streamRouteConfig, handleStream);
 
-  // 4. Look up by ID
+  // 5. Look up by ID
   const getTransferById = async (
     request: FastifyRequest<{ Params: { id: string } }>,
     reply: FastifyReply,
@@ -976,7 +1088,7 @@ export function registerTransferRoutes(app: FastifyInstance, deps: ServerDeps): 
   app.get("/v1/transfers/:id", getTransferById);
   app.get("/api/v1/transfers/:id", getTransferById);
 
-  // 3. List transfers with filtering
+  // 6. List transfers with filtering
   app.get(
     "/v1/transfers",
     async (
@@ -988,6 +1100,7 @@ export function registerTransferRoutes(app: FastifyInstance, deps: ServerDeps): 
           sender?: string;
           recipient?: string;
           search?: string;
+          projection?: string;
           limit?: string;
           offset?: string;
           cursor?: string;
@@ -1033,44 +1146,57 @@ export function registerTransferRoutes(app: FastifyInstance, deps: ServerDeps): 
         search,
       });
 
+      const effectiveFilters = {
+        ...(originChain === undefined ? {} : { originChain }),
+        ...(destinationChain === undefined ? {} : { destinationChain }),
+        ...(route === undefined ? {} : { route: Number(route) }),
+        ...(sender === undefined
+          ? {}
+          : { sender: sender.startsWith("0x") ? sender.toLowerCase() : sender }),
+        ...(recipient === undefined
+          ? {}
+          : {
+              recipient: recipient.startsWith("0x")
+                ? `0x${recipient.slice(2).padStart(64, "0")}`.toLowerCase()
+                : recipient,
+            }),
+        ...(search?.trim() ? { search: search.trim() } : {}),
+      };
+
       const conditions: string[] = [];
       const params: unknown[] = [];
 
-      if (originChain) {
-        params.push(originChain);
+      if (effectiveFilters.originChain) {
+        params.push(effectiveFilters.originChain);
         conditions.push(`t.origin_chain = $${String(params.length)}`);
       }
-      if (destinationChain) {
-        params.push(destinationChain);
+      if (effectiveFilters.destinationChain) {
+        params.push(effectiveFilters.destinationChain);
         conditions.push(`t.destination_chain = $${String(params.length)}`);
       }
-      if (route !== undefined) {
-        params.push(Number(route));
+      if (effectiveFilters.route !== undefined) {
+        params.push(effectiveFilters.route);
         conditions.push(`t.route = $${String(params.length)}`);
       }
-      if (sender) {
-        params.push(sender);
+      if (effectiveFilters.sender) {
+        params.push(effectiveFilters.sender);
         conditions.push(
-          sender.startsWith("0x")
+          effectiveFilters.sender.startsWith("0x")
             ? `lower(t.sender) = lower($${String(params.length)})`
             : `t.sender = $${String(params.length)}`,
         );
       }
-      if (recipient) {
-        params.push(
-          recipient.startsWith("0x") && recipient.length === 42
-            ? `0x${recipient.slice(2).padStart(64, "0")}`
-            : recipient,
-        );
+      if (effectiveFilters.recipient) {
+        params.push(effectiveFilters.recipient);
         conditions.push(
-          recipient.startsWith("0x")
+          effectiveFilters.recipient.startsWith("0x")
             ? `lower(t.destination) = lower($${String(params.length)})`
             : `t.destination = $${String(params.length)}`,
         );
       }
 
-      if (search?.trim()) {
-        params.push(`%${search.trim()}%`);
+      if (effectiveFilters.search) {
+        params.push(`%${effectiveFilters.search}%`);
         const parameter = `$${String(params.length)}`;
         conditions.push(
           `(t.origin_tx ILIKE ${parameter} OR d.destination_tx ILIKE ${parameter} OR t.sender ILIKE ${parameter} OR t.destination ILIKE ${parameter} OR t.nonce::text ILIKE ${parameter})`,
@@ -1120,6 +1246,7 @@ export function registerTransferRoutes(app: FastifyInstance, deps: ServerDeps): 
         withSchemaMetadata(
           {
             transfers: rows.map((row) => formatRow(row, deps.config)),
+            filters: effectiveFilters,
             limit: parsedLimit,
             ...(cursor === undefined ? { offset: parsedOffset } : {}),
             count: rows.length,

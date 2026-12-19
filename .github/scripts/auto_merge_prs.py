@@ -16,21 +16,14 @@ import sys
 import urllib.error
 import urllib.parse
 
-from check_pr_description import DEPENDENCY_BOTS, validate_description, visible_markdown
+from check_pr_description import DEPENDENCY_BOTS
 from enforce_pr_assignments import Enforcement, GitHub, text_references
-from pr_safety import CONTEXT as SAFETY_CONTEXT, STATUS_AUTHOR, compare as safety_compare, findings as safety_findings
 
-CI_PATH = ".github/workflows/dev-ci.yml"
-MAIN_CI_PATH = ".github/workflows/ci.yml"
-CI_GATE = "dev gate"
+CI_PATH = ".github/workflows/ci.yml"
+ISSUE_REPOSITORIES = {"stellarhyperion/stellarhyperion-frontend", "stellarhyperion/stellarhyperion-backend", "stellarhyperion/stellarhyperion-contracts"}
 BOT_LOGIN = "github-actions[bot]"
 MARKER = "<!-- hyperion-auto-merge:v1 -->"
 SHA = re.compile(r"[0-9a-f]{40}")
-ISSUE_TARGET = (r"(?:https://github\.com/[\w.-]+/[\w.-]+/issues/[1-9]\d*"
-                r"|[\w.-]+/[\w.-]+#[1-9]\d*|#[1-9]\d*)\b")
-CLOSING_REFERENCE = re.compile(
-    r"\b(?:close[sd]?|fix(?:es|ed)?|resolve[sd]?)\s*:?[ \t]+"
-    + ISSUE_TARGET + r"(?:[ \t]*,[ \t]*(?:and[ \t]+)?" + ISSUE_TARGET + r")*", re.IGNORECASE)
 THREADS_QUERY = """
 query($owner: String!, $repo: String!, $number: Int!, $after: String) {
   repository(owner: $owner, name: $repo) {
@@ -55,6 +48,30 @@ def state(pr):
             base["sha"], base["ref"], target.get("id"), target.get("full_name"))
 
 
+def completion_state(pr):
+    """Completion identity; the base SHA legitimately advances when a PR merges."""
+    head, base, user = pr["head"], pr["base"], pr["user"]
+    fork, target = head.get("repo") or {}, base.get("repo") or {}
+    return (pr.get("state"), pr.get("merged"), pr.get("merged_at"), pr.get("title"), pr.get("body"),
+            user["login"], user["type"], head["sha"], head["ref"],
+            fork.get("id"), fork.get("full_name"), base["ref"], target.get("id"), target.get("full_name"))
+
+
+def parse_time(value):
+    if not isinstance(value, str):
+        return None
+    try:
+        parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return parsed if parsed.tzinfo else parsed.replace(tzinfo=timezone.utc)
+
+
+def before_cutoff(value, cutoff):
+    parsed = parse_time(value)
+    return cutoff is None or parsed is None or parsed <= cutoff
+
+
 def run_matches(pr, run, repository):
     head = pr["head"]
     fork, run_fork = head.get("repo") or {}, run.get("head_repository") or {}
@@ -73,22 +90,29 @@ def safe_text(value):
     return html.escape(value, quote=False).replace("@", "&#64;")
 
 
-def completion_references(body, repository):
-    """Only positive closing declarations, never incidental issue mentions."""
-    refs = set()
-    for line in visible_markdown(body).splitlines():
-        if re.search(r"\b(?:not|never|don't)\s+(?:close|fix|resolve)\b", line, re.IGNORECASE):
-            continue
-        for match in CLOSING_REFERENCE.finditer(line):
-            refs |= text_references(match[0], repository)
-    return refs
+def issue_references(pr, github):
+    user = pr["user"]
+    refs = text_references(pr.get("title"), github.repository)
+    # Authenticated dependency bots import upstream release notes and commit
+    # links. Their rendered issue-number labels are not contributor claims.
+    body = pr.get("body") or ""
+    if user["type"] == "Bot" and user["login"].lower() in DEPENDENCY_BOTS:
+        body = re.sub(r"<details\b[^>]*>\s*<summary>\s*(?:Release notes|Commits|Changelog|Compatibility score)\s*</summary>.*?</details\s*>",
+                      "", body, flags=re.IGNORECASE | re.DOTALL)
+    refs |= text_references(body, github.repository)
+    return refs | github.linked_issues(pr["number"])
+
+
+def failure_reason(error):
+    if isinstance(error, urllib.error.HTTPError):
+        return f"HTTP {error.code} at {urllib.parse.urlsplit(error.url).path}"
+    return type(error).__name__
 
 
 class AutoMerge:
     def __init__(self, github, policy, default_branch):
         self.github, self.policy, self.default_branch = github, policy, default_branch
         self.prefix = f"repos/{github.repository}/"
-        self.template = None
 
     def items(self, path, key):
         for page in range(1, 31):
@@ -109,10 +133,11 @@ class AutoMerge:
             raise ValueError("Trusted policy content unavailable")
         return base64.b64decode(result["content"]).decode("utf-8")
 
-    def current_ci(self, pr):
+    def current_ci(self, pr, before=None):
         runs = [run for run in self.items(
-            f"actions/workflows/dev-ci.yml/runs?event=pull_request&head_sha={pr['head']['sha']}",
+            f"actions/workflows/ci.yml/runs?event=pull_request&head_sha={pr['head']['sha']}",
             "workflow_runs") if run_matches(pr, run, self.github.repository)]
+        runs = [run for run in runs if before_cutoff(run.get("created_at"), before)]
         if not runs:
             return None, ["CI has not registered for this revision. Wait for CI; authorized fork CI is started by Automatic PR CI."]
         if any(type(run.get("id")) is not int or run["id"] <= 0 for run in runs):
@@ -131,18 +156,16 @@ class AutoMerge:
             if job.get("status") != "completed" or job.get("conclusion") != "success":
                 reasons.append(f"CI job {job.get('name', 'unknown')} is {job.get('conclusion') or job.get('status', 'pending')}. Fix it or wait for completion. {url}")
         if run.get("status") != "completed" or run.get("conclusion") != "success":
-            reasons.append(f"The newest CI attempt is {run.get('conclusion') or run.get('status', 'pending')}. All required development checks must succeed. {url}")
-        gates = [job for job in jobs if job.get("name") == CI_GATE]
+            reasons.append(f"The newest CI attempt is {run.get('conclusion') or run.get('status', 'pending')}. All tests and security checks must succeed. {url}")
+        gates = [job for job in jobs if job.get("name") == "CI"]
         if len(gates) != 1 or gates[0].get("conclusion") != "success":
-            reasons.append(f"The current CI attempt must contain a successful dev gate job. {url}")
+            reasons.append(f"The current CI attempt must contain a successful CI job. {url}")
         if any(job.get("head_sha") != pr["head"]["sha"] for job in jobs):
             raise ValueError("CI jobs do not match the current revision")
         return (run["id"], attempt), reasons
 
     def issues(self, pr):
-        refs = text_references(pr.get("title"), self.github.repository)
-        refs |= text_references(pr.get("body"), self.github.repository)
-        refs |= self.github.linked_issues(pr["number"])
+        refs = issue_references(pr, self.github)
         issues = []
         for repo, number in sorted(refs):
             issue = self.github.request(f"repos/{repo}/issues/{number}")
@@ -178,11 +201,13 @@ class AutoMerge:
             return ["Address the requested changes, then ask the reviewer to approve or dismiss their change request."]
         return []
 
-    def latest_checks(self, sha):
+    def latest_checks(self, sha, before=None):
         # "latest" is per suite. Select the latest workflow run and attempt explicitly,
         # retaining every job (including matrix jobs with identical display names).
         selected, unidentified, workflows, action_groups = {}, [], {}, {}
         for check in self.items(f"commits/{sha}/check-runs?filter=all", "check_runs"):
+            if not before_cutoff(check.get("started_at") or check.get("completed_at"), before):
+                continue
             app = check.get("app") or {}
             app_id, check_id, name = app.get("id"), check.get("id"), check.get("name")
             if (type(app_id) is not int or app_id <= 0 or type(check_id) is not int
@@ -206,17 +231,14 @@ class AutoMerge:
             if run_id not in workflows:
                 workflows[run_id] = self.github.request(self.prefix + f"actions/runs/{run_id}")
             run = workflows[run_id]
+            if not before_cutoff(run.get("created_at"), before):
+                continue
             workflow_id, attempt = run.get("workflow_id"), run.get("run_attempt")
             if (type(run.get("id")) is not int or run.get("id") != run_id or check.get("head_sha") != sha
                     or run.get("repository", {}).get("full_name", "").lower() != self.github.repository.lower()
                     or run.get("head_sha") != sha or type(workflow_id) is not int or workflow_id <= 0
                     or type(attempt) is not int or attempt <= 0):
                 unidentified.append(check)
-                continue
-            # Full main promotion results are advisory for dev integration. Only
-            # this provenance-verified workflow path is excluded; failed dev CI
-            # and all other workflows or external checks remain blocking.
-            if self.default_branch == "dev" and run.get("path") == MAIN_CI_PATH:
                 continue
             # A different workflow using the same job name must not hide a failure.
             action_groups.setdefault((app_id, workflow_id), {}).setdefault(run_id, []).append(check)
@@ -244,32 +266,36 @@ class AutoMerge:
                            "status": run.get("status"), "conclusion": run.get("conclusion")})
         return result
 
-    def checks(self, pr):
+    def checks(self, pr, require_safety=True, before=None):
         reasons = []
         revisions = {pr["head"]["sha"]}
+        safety_verified = False
         merge_sha = pr.get("merge_commit_sha")
         if isinstance(merge_sha, str) and SHA.fullmatch(merge_sha):
             revisions.add(merge_sha)
         for sha in sorted(revisions):
-            for check in self.latest_checks(sha):
+            for check in self.latest_checks(sha, before=before):
                 if check.get("status") != "completed" or check.get("conclusion") != "success":
                     reasons.append(f"Check {check.get('name', 'unknown')} is {check.get('conclusion') or check.get('status', 'pending')}. All checks must report success.")
             # Status API ordering is newest first; superseded statuses are ignored by context.
             seen = set()
             for status in self.github.pages(self.prefix + f"commits/{sha}/statuses"):
+                if not before_cutoff(status.get("created_at") or status.get("updated_at"), before):
+                    continue
                 context = status.get("context")
                 if context in seen:
                     continue
                 seen.add(context)
-                if context == SAFETY_CONTEXT:
-                    if (status.get("creator") or {}).get("login") != STATUS_AUTHOR:
-                        reasons.append("The PR safety status must come from GitHub Actions.")
-                    if not (status.get("description") or "").endswith(f" (base {pr['base']['sha']})"):
-                        reasons.append("Wait for the trusted PR safety status for the current dev base.")
+                if sha == pr["head"]["sha"] and context == "PR safety":
+                    safety_verified = (
+                        status.get("state") == "success"
+                        and status.get("description") == f"Scanned against {pr['base']['sha']}"
+                        and (status.get("creator") or {}).get("login") == "github-actions[bot]"
+                    )
                 if status.get("state") != "success":
                     reasons.append(f"Status {context} is {status.get('state', 'pending')}. Fix it or wait for success.")
-            if sha == pr["head"]["sha"] and SAFETY_CONTEXT not in seen:
-                reasons.append("Wait for the trusted PR safety status on the current head.")
+        if require_safety and not safety_verified:
+            reasons.append("A trusted PR safety scan must pass for the current head and dev base.")
         return reasons
 
     def inspect(self, pr):
@@ -290,11 +316,11 @@ class AutoMerge:
         organization = self.github.repository.split("/")[0].lower()
         if not any(repo.split("/")[0] == organization for repo, *_ in issues):
             reasons.append("Reference at least one real StellarHyperion issue in the title or description (for example, Closes #42). PR references and outside issues do not grant eligibility.")
-        if self.template is None:
-            self.template = self.content(".github/pull_request_template.md")
-        user = pr["user"]
-        if not (user["type"] == "Bot" and user["login"].lower() in DEPENDENCY_BOTS):
-            reasons.extend(validate_description(pr.get("body"), self.template))
+        author = pr["user"]["login"].lower()
+        unassigned = [f"{repo}#{number}" for repo, number, *_details, assignees in issues
+                      if author not in assignees]
+        if unassigned:
+            reasons.append("Author is not assigned to every referenced issue: " + ", ".join(unassigned))
         ci, ci_reasons = self.current_ci(pr)
         reasons.extend(ci_reasons)
         if pr.get("mergeable") is False:
@@ -305,12 +331,21 @@ class AutoMerge:
             reasons.append("Update your branch with the latest default branch, then let CI run again.")
         if reasons:
             return None, reasons
-        # Require that the tested head includes current dev, even if an administrator
+        # Require that the tested head includes current main, even if an administrator
         # has temporarily disabled GitHub's strict status check setting.
-        compare = safety_compare(self.github, pr)
+        compare = self.github.request(self.prefix + f"compare/{pr['base']['sha']}...{pr['head']['sha']}")
         if compare.get("merge_base_commit", {}).get("sha") != pr["base"]["sha"] or compare.get("status") not in {"ahead", "identical"}:
             reasons.append("Update your branch with the latest default branch, then let CI run again.")
-        reasons.extend("PR safety: " + issue for issue in safety_findings(self.github, pr, compare)[:20])
+        files = list(self.github.pages(self.prefix + f"pulls/{pr['number']}/files"))
+        if len(files) != pr.get("changed_files"):
+            raise ValueError("GitHub did not return the complete changed-file list")
+        # A contributor must not replace the very workflows/scripts producing green
+        # checks. Control-plane changes are a maintainer task, not automatic merges.
+        protected = [name for item in files for name in [item["filename"], item.get("previous_filename", "")]
+                     if name.startswith(".github/") or name in {"CODEOWNERS", "docs/CODEOWNERS", "scripts/ci-security.sh"}
+                     or name.rsplit("/", 1)[-1].lower() in {"agent.md", "agents.md", ".gitleaksignore"}]
+        if protected:
+            reasons.append("Maintainer merge required for changes to CI, automation, agent instructions, or security policy: " + ", ".join(sorted(set(protected))))
         reasons.extend(self.conversations(pr))
         reasons.extend(self.checks(pr))
         return (state(pr), issues, ci), reasons
@@ -344,6 +379,9 @@ class AutoMerge:
         pr = self.github.request(endpoint)
         if pr["state"] != "open":
             return "SKIP: already closed"
+        if (pr["base"]["ref"] != self.default_branch
+                or pr["base"]["repo"]["full_name"].lower() != self.github.repository.lower()):
+            return "SKIP: contributor automation targets " + self.default_branch
         snapshot, reasons = self.inspect(pr)
         if not reasons:
             # Fetch all admission evidence again: comments/assignments/issues/CI reruns
@@ -367,33 +405,65 @@ class AutoMerge:
                             "commit_title": f"Merge PR #{number}",
                             "commit_message": "Automatically merged after CI, issue-link and assignment verification."})
                         if result.get("merged") is True:
-                            # GITHUB_TOKEN merges do not trigger another Actions workflow.
-                            # Complete issues here too; periodic reconciliation retries errors.
                             completed = IssueCompletion(self.github, self.default_branch).process(number)
                             return "MERGED: all test-based policy checks passed; " + completed
                         reasons = ["GitHub declined the merge. A maintainer must inspect branch rules and merge permissions."]
                     except urllib.error.HTTPError as error:
-                        if error.code not in {403, 405, 409, 422}:
+                        code = error.code
+                        error.close()
+                        if code not in {403, 405, 409, 422}:
                             raise
-                        reasons = [f"GitHub refused the merge (HTTP {error.code}). Check branch protection, pending checks, unresolved conversations and whether the head changed. A maintainer may need to fix repository permissions."]
+                        reasons = [f"GitHub refused the merge (HTTP {code}). Check branch protection, pending checks, unresolved conversations and whether the head changed. A maintainer may need to fix repository permissions."]
         self.comment(number, reasons, dry_run)
         return "WAIT: " + "; ".join(reasons)
 
 
-class IssueCompletion:
-    """Complete declared closing/development links only after a real merge.
 
-    Mentions in comments/fenced examples, other organizations and PR references
+class IssueCompletion:
+    """Complete all real referenced issues only after a verified merge.
+
+    Mentions in comments/fenced examples, repositories outside this project and PR references
     are excluded by the same reference parser and real-issue checks as admission.
-    Every target must still be assigned to the original PR author, even when
-    that author has a maintainer role. Successful current-head PR CI and all
+    Every real referenced issue must still be assigned to the original PR author,
+    even when that author has a maintainer role. Successful current-head PR CI and all
     head checks are required for reconciliation as well as immediate completion.
+    Completed issues carry a comment attributing them to the original PR author.
     Assignees, PR authors and commit history are never modified.
     """
 
     def __init__(self, github, default_branch):
         self.github, self.default_branch = github, default_branch
         self.prefix = f"repos/{github.repository}/"
+        token = os.environ.get("ISSUE_COMPLETION_TOKEN")
+        self.writer = GitHub(token, github.repository, github.policy_ref) if token else github
+
+    def references(self, pr):
+        return issue_references(pr, self.github)
+
+    def all_assigned(self, refs, author):
+        for repo, number in sorted(refs):
+            issue = self.github.request(f"repos/{repo}/issues/{number}")
+            if ("pull_request" not in issue
+                    and author not in {user["login"].lower() for user in issue["assignees"]}):
+                return False
+        return True
+
+    def attribution(self, repo, issue_number, number, pr):
+        pr_repo = self.github.repository
+        marker = f"<!-- issue-completion:v1:{pr_repo.lower()}#{number}:{repo}#{issue_number} -->"
+        login = str(pr["user"]["login"])
+        mention = ("@" + login if re.fullmatch(r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})(?:\[bot\])?", login)
+                   else safe_text(login))
+        body = (f"Completed by [{pr_repo}#{number}](https://github.com/{pr_repo}/pull/{number}), "
+                f"authored by {mention}.\n\n{marker}")
+        return marker, body
+
+    def attribute(self, repo, issue_number, marker, body):
+        for comment in self.github.pages(f"repos/{repo}/issues/{issue_number}/comments"):
+            if marker in (comment.get("body") or ""):
+                return False
+        self.writer.request(f"repos/{repo}/issues/{issue_number}/comments", "POST", {"body": body})
+        return True
 
     def process(self, number, dry_run=False):
         if type(number) is not int or number <= 0:
@@ -411,44 +481,58 @@ class IssueCompletion:
         comparison = self.github.request(self.prefix + f"compare/{merge_sha}...{branch}")
         if (comparison.get("merge_base_commit", {}).get("sha") != merge_sha
                 or comparison.get("status") not in {"ahead", "identical"}):
-            raise ValueError("Merged revision is not on the current default branch")
+            return "SKIP: merged revision is not on the current default branch"
+        merged_at = parse_time(pr.get("merged_at"))
+        if merged_at is None:
+            raise ValueError("Invalid merge timestamp")
         author = pr["user"]["login"].lower()
-        refs = completion_references(pr.get("body"), self.github.repository)
-        refs |= self.github.linked_issues(number)
-        organization = self.github.repository.split("/")[0].lower()
-        refs = {(repo, issue) for repo, issue in refs if repo.split("/")[0] == organization}
+        refs = self.references(pr)
         candidates = []
         for repo, issue_number in sorted(refs):
             issue = self.github.request(f"repos/{repo}/issues/{issue_number}")
-            if ("pull_request" not in issue
-                    and author in {user["login"].lower() for user in issue["assignees"]}
+            if "pull_request" in issue:
+                continue
+            if author not in {user["login"].lower() for user in issue["assignees"]}:
+                return "WAIT: author is not assigned to every referenced issue; issues preserved"
+            if (repo in ISSUE_REPOSITORIES
                     and not (issue.get("state") == "closed" and issue.get("state_reason") == "completed")):
                 candidates.append((repo, issue_number))
         if not candidates:
             return "COMPLETED: 0 issue(s)"
         verifier = AutoMerge(self.github, None, self.default_branch)
-        _, reasons = verifier.current_ci(pr)
-        # Post-merge push checks are separate from the PR's checks. The original
-        # PR head must pass every gate; a newer failed/pending rerun blocks closure.
-        reasons.extend(verifier.checks({**pr, "merge_commit_sha": None}))
+        _, reasons = verifier.current_ci(pr, before=merged_at)
+        # Post-merge push checks are separate from the PR's checks. Reruns started
+        # after the merge (for example after a description edit) are not merge
+        # gates; every check that existed at merge time must still have succeeded.
+        reasons.extend(verifier.checks(
+            {**pr, "merge_commit_sha": None}, require_safety=False, before=merged_at))
         if reasons:
             return "WAIT: PR checks have not all succeeded; issues preserved"
         completed, errors = 0, []
         for repo, issue_number in candidates:
             try:
+                # A late assignment revocation anywhere blocks every remaining write.
+                # Re-read PR references too: descriptions can change after merging.
+                latest = self.github.request(self.prefix + f"pulls/{number}")
+                if completion_state(latest) != completion_state(pr) or self.references(latest) != refs:
+                    return "WAIT: PR references changed; issues preserved"
+                if not self.all_assigned(refs, author):
+                    return "WAIT: author is not assigned to every referenced issue; issues preserved"
                 endpoint = f"repos/{repo}/issues/{issue_number}"
                 issue = self.github.request(endpoint)
                 if "pull_request" in issue:
                     continue
                 if author not in {user["login"].lower() for user in issue["assignees"]}:
-                    continue
+                    return "WAIT: author is not assigned to every referenced issue; issues preserved"
                 # Native GitHub closing keywords may already have completed it.
                 if issue.get("state") == "closed" and issue.get("state_reason") == "completed":
                     continue
                 if dry_run:
                     completed += 1
                     continue
-                updated = self.github.request(endpoint, "PATCH", {
+                marker, body = self.attribution(repo, issue_number, number, pr)
+                self.attribute(repo, issue_number, marker, body)
+                updated = self.writer.request(endpoint, "PATCH", {
                     "state": "closed", "state_reason": "completed"})
                 if updated.get("state") != "closed" or updated.get("state_reason") != "completed":
                     raise ValueError("Issue completion was not confirmed")
@@ -470,6 +554,13 @@ class IssueCompletion:
             if pr.get("merged_at"):
                 yield pr
 
+    def all(self):
+        for pr in self.github.pages(self.prefix + "pulls?state=closed&sort=updated&direction=desc"):
+            base = pr.get("base") or {}
+            if (pr.get("merged_at") and base.get("ref") == self.default_branch
+                    and base.get("repo", {}).get("full_name", "").lower() == self.github.repository.lower()):
+                yield pr
+
 
 def main():
     github = GitHub(os.environ["GITHUB_TOKEN"], os.environ["GITHUB_REPOSITORY"], os.environ["POLICY_SHA"])
@@ -478,13 +569,15 @@ def main():
     event = json.loads(Path(os.environ["GITHUB_EVENT_PATH"]).read_text())
     dry_run = os.environ.get("DRY_RUN", "false").lower() == "true"
     event_name = os.environ["GITHUB_EVENT_NAME"]
+    full_reconcile = os.environ.get("FULL_RECONCILE", "false").lower() == "true"
     completion = IssueCompletion(github, bot.default_branch)
     if event_name == "pull_request_target":
         prs = []
         merged = [event["pull_request"]]
     else:
         prs = list(github.pages(bot.prefix + "pulls?state=open"))
-        merged = list(completion.recent()) if event_name in {"schedule", "workflow_dispatch"} else []
+        merged = (list(completion.all() if full_reconcile else completion.recent())
+                  if event_name in {"schedule", "workflow_dispatch"} else [])
     if event_name == "workflow_run":
         trigger = event["workflow_run"]
         if trigger.get("event") != "pull_request" or trigger.get("path") != CI_PATH:
@@ -497,7 +590,7 @@ def main():
             result = bot.process(number, dry_run)
         except Exception as error:
             errors += 1
-            result = f"ERROR: {type(error).__name__}; merge or issue completion requires a retry"
+            result = f"ERROR: {failure_reason(error)}; merge or issue completion requires a retry"
             try:
                 bot.comment(number, ["GitHub API or policy verification failed. The bot will retry; a maintainer should inspect the Automatic PR merge workflow if this persists."], dry_run)
             except Exception:
@@ -508,7 +601,7 @@ def main():
             result = completion.process(pr["number"], dry_run)
         except Exception as error:
             errors += 1
-            result = f"ERROR: {type(error).__name__}; issue completion will retry"
+            result = f"ERROR: {failure_reason(error)}; issue completion will retry"
         print(f"PR {pr['number']} issues: {safe_text(result)}", flush=True)
     return int(bool(errors))
 

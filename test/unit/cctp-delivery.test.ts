@@ -208,6 +208,33 @@ describe("CCTP forwarded destination proof", () => {
       ).failure,
     ).toBe("amount_mismatch");
   });
+  it.each([
+    { label: "zero fee", maxFee: 500000n, feeExecuted: 0n },
+    { label: "one-unit fee", maxFee: 500000n, feeExecuted: 1n },
+    { label: "maximum valid fee", maxFee: 99700000n - 1n, feeExecuted: 99700000n - 1n },
+  ])("reconciles an integer burn and mint at the $label boundary", ({ maxFee, feeExecuted }) => {
+    const burnMessage = hexToBytes(raw);
+    burnMessage.set(word(`0x${maxFee.toString(16)}`), 280);
+    burnMessage.set(word(`0x${feeExecuted.toString(16)}`), 312);
+    const boundaryRaw = toHex(burnMessage);
+    const payout = expected.sourceAmount / 10n - feeExecuted;
+    const result = inspectCctpMessage(boundaryRaw, expected);
+    if (result.failure !== null) throw new Error(`Expected valid CCTP fixture: ${result.failure}`);
+
+    expect(result.amount).toBe(payout);
+    expect(result.feeReconciliation).toEqual({
+      burnedAmountSourceUnits: expected.sourceAmount,
+      forwardingBudgetDestinationUnits: maxFee,
+      executedDeductionDestinationUnits: feeExecuted,
+      actualPayoutDestinationUnits: payout,
+    });
+
+    const mint: DeliveryLog = {
+      ...paid,
+      data: encodeAbiParameters([{ type: "uint256" }], [payout]),
+    };
+    expect(matchingCctpPayment([mint], boundaryRaw, expected)).toBe(mint);
+  });
   it.each(["sourceToken", "sourceAdapter", "sourceMessenger"] as const)(
     "binds the %s to the indexed source deployment",
     (field) => {

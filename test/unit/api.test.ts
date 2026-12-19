@@ -4,13 +4,36 @@
  * Verifies endpoint routing, JSON response formatting, 404 handlers,
  * and lifecycle stage derivation without requiring a live Postgres instance.
  */
-import { describe, expect, it } from "vitest";
+import { readFileSync } from "node:fs";
+import { describe, expect, it, vi } from "vitest";
 
 import { loadConfig } from "../../src/config/config.js";
 import type { Database } from "../../src/db/pool.js";
+import {
+  MAX_ROUTE_HEALTH_HISTORY_LIMIT,
+  ROUTE_HEALTH_HISTORY_RETENTION,
+  ROUTE_HEALTH_SAMPLE_AGE_POLICY,
+} from "../../src/http/routes/routes.js";
 import { buildServer } from "../../src/http/server.js";
 import { completeEnv } from "../helpers.js";
 import { capturingLogger } from "../stellar-fakes.js";
+
+const transferListContract = JSON.parse(
+  readFileSync(new URL("../fixtures/transfer-list-contract.json", import.meta.url), "utf8"),
+) as {
+  full: {
+    transfers: unknown[];
+    limit: number;
+    offset: number;
+    count: number;
+  };
+  summary: {
+    transfers: unknown[];
+    limit: number;
+    offset: number;
+    count: number;
+  };
+};
 
 /** Mock database for HTTP unit testing. */
 class MockDb {
@@ -82,6 +105,45 @@ describe("REST API endpoints", () => {
     expect(response.statusCode).toBe(statusCode);
     expect(response.json()).toMatchObject({ code });
     expect(response.body).not.toMatch(/private_table|password|postgres:/);
+    await app.close();
+  });
+
+  it("exposes request IDs to cross-origin clients on success and errors", async () => {
+    const app = buildServer({
+      config,
+      logger,
+      db: new MockDb({}) as unknown as Database,
+      readiness: [],
+    });
+    app.get("/test/request-id", (request) => ({ requestId: request.id }));
+
+    const preflight = await app.inject({
+      method: "OPTIONS",
+      url: "/test/request-id",
+      headers: {
+        origin: "https://consumer.example",
+        "access-control-request-method": "GET",
+      },
+    });
+    expect(preflight.statusCode).toBe(204);
+    expect(preflight.headers["access-control-expose-headers"]).toMatch(
+      /(?:^|,\s*)X-Request-Id(?:,|$)/i,
+    );
+
+    const success = await app.inject({
+      method: "GET",
+      url: "/test/request-id",
+      headers: { origin: "https://consumer.example" },
+    });
+    expect(success.headers["x-request-id"]).toBe(success.json().requestId);
+
+    const error = await app.inject({
+      method: "GET",
+      url: "/no-such-route",
+      headers: { origin: "https://consumer.example" },
+    });
+    expect(error.headers["x-request-id"]).toBe(error.json().requestId);
+
     await app.close();
   });
 
@@ -160,70 +222,95 @@ describe("REST API endpoints", () => {
     expect(body.rail.reference).toBe("iris-42");
   });
 
-  it("returns CCTP planned minimum and actual native-USDC payout in their base units", async () => {
-    const db = new MockDb({
-      outbound_transfer: [
-        {
-          id: "7",
-          origin_chain: "stellar-testnet",
-          origin_router: "",
-          route: 0,
-          nonce: "8",
-          sender: "GABC",
-          token: "CBIELTK6YBZJU5UP2WWQEUCYKLPU6AUNZ2BQ4WWFEIE3USCIHMXQDAMA",
-          gross_amount: "1000000000",
-          fee: "3000000",
-          net_amount: "997000000",
-          destination_chain: "sepolia",
-          destination: `0x${"00".repeat(12)}${"11".repeat(20)}`,
-          rail_ref: null,
-          origin_block: "100",
-          origin_tx: `0x${"22".repeat(32)}`,
-          observed_at: new Date("2026-10-07T12:00:00Z"),
-          attestation_status: "delivered",
-          rail_status: "complete",
-          verification_failure: null,
-          rail_reference: null,
-          attested_at: new Date("2026-10-07T12:01:00Z"),
-          last_error: null,
-          inbound_delivered: true,
-          destination_block: "200",
-          destination_tx: `0x${"33".repeat(32)}`,
-          received_token: "0x1c7d4b196cb0c7b01d743fbc6116a902379c7238",
-          received_amount: "99600000",
-          cctp_burned_amount_source_units: "997000000",
-          cctp_forwarding_budget_destination_units: "500000",
-          cctp_executed_deduction_destination_units: "100000",
-          cctp_actual_payout_destination_units: "99600000",
-          delivered_at: new Date("2026-10-07T12:02:00Z"),
-          claim_id: null,
-          claim_settled: false,
-        },
-      ],
-    });
-    const app = buildServer({
-      config,
-      logger,
-      db: db as unknown as Database,
-      readiness: [],
-    });
+  it.each([
+    { label: "zero fee", budget: 500000n, deduction: 0n, payout: 99700000n },
+    { label: "one-unit fee", budget: 500000n, deduction: 1n, payout: 99699999n },
+    {
+      label: "maximum valid fee",
+      budget: 99699999n,
+      deduction: 99699999n,
+      payout: 1n,
+    },
+  ])(
+    "publishes exact CCTP totals for the $label boundary",
+    async ({ budget, deduction, payout }) => {
+      const db = new MockDb({
+        outbound_transfer: [
+          {
+            id: "7",
+            origin_chain: "stellar-testnet",
+            origin_router: "",
+            route: 0,
+            nonce: "8",
+            sender: "GABC",
+            token: "CBIELTK6YBZJU5UP2WWQEUCYKLPU6AUNZ2BQ4WWFEIE3USCIHMXQDAMA",
+            gross_amount: "1000000000",
+            fee: "3000000",
+            net_amount: "997000000",
+            destination_chain: "sepolia",
+            destination: `0x${"00".repeat(12)}${"11".repeat(20)}`,
+            rail_ref: null,
+            origin_block: "100",
+            origin_tx: `0x${"22".repeat(32)}`,
+            observed_at: new Date("2026-10-07T12:00:00Z"),
+            attestation_status: "delivered",
+            rail_status: "complete",
+            verification_failure: null,
+            rail_reference: null,
+            attested_at: new Date("2026-10-07T12:01:00Z"),
+            last_error: null,
+            inbound_delivered: true,
+            destination_block: "200",
+            destination_tx: `0x${"33".repeat(32)}`,
+            received_token: "0x1c7d4b196cb0c7b01d743fbc6116a902379c7238",
+            received_amount: payout.toString(),
+            cctp_burned_amount_source_units: "997000000",
+            cctp_forwarding_budget_destination_units: budget.toString(),
+            cctp_executed_deduction_destination_units: deduction.toString(),
+            cctp_actual_payout_destination_units: payout.toString(),
+            delivered_at: new Date("2026-10-07T12:02:00Z"),
+            claim_id: null,
+            claim_settled: false,
+          },
+        ],
+      });
 
-    const res = await app.inject({
-      method: "GET",
-      url: "/v1/transfers/stellar-testnet/8",
-    });
+      const app = buildServer({
+        config,
+        logger,
+        db: db as unknown as Database,
+        readiness: [],
+      });
 
-    expect(res.statusCode).toBe(200);
-    const destination = res.json().destination;
-    expect(destination.amount).toBe("99600000");
-    expect(destination.cctpFeeReconciliation).toEqual({
-      burnedAmount: { amount: "997000000", unit: "USDC", decimals: 7 },
-      forwardingBudget: { amount: "500000", unit: "USDC", decimals: 6 },
-      executedDeduction: { amount: "100000", unit: "USDC", decimals: 6 },
-      actualPayout: { amount: "99600000", unit: "USDC", decimals: 6 },
-      plannedMinimum: { amount: "99200000", unit: "USDC", decimals: 6 },
-    });
-  });
+      const res = await app.inject({
+        method: "GET",
+        url: "/v1/transfers/stellar-testnet/8",
+      });
+
+      expect(res.statusCode).toBe(200);
+      const destination = res.json().destination;
+      expect(destination.amount).toBe(payout.toString());
+      const evidence = destination.cctpFeeReconciliation;
+      expect(evidence).toEqual({
+        burnedAmount: { amount: "997000000", unit: "USDC", decimals: 7 },
+        forwardingBudget: { amount: budget.toString(), unit: "USDC", decimals: 6 },
+        executedDeduction: { amount: deduction.toString(), unit: "USDC", decimals: 6 },
+        actualPayout: { amount: payout.toString(), unit: "USDC", decimals: 6 },
+        plannedMinimum: { amount: (99700000n - budget).toString(), unit: "USDC", decimals: 6 },
+      });
+      expect(
+        Object.values(evidence).every((item) => {
+          return (
+            typeof item === "object" &&
+            item !== null &&
+            "amount" in item &&
+            typeof (item as Record<string, unknown>).amount === "string"
+          );
+        }),
+      ).toBe(true);
+      await app.close();
+    },
+  );
 
   it("returns 404 when transfer is not found", async () => {
     const db = new MockDb({});
@@ -304,11 +391,14 @@ describe("REST API endpoints", () => {
     });
 
     expect(res.statusCode).toBe(200);
-    const body = res.json();
-    expect(body.transfers).toHaveLength(1);
-    expect(body.limit).toBe(10);
-    expect(body.offset).toBe(0);
-    expect(body.count).toBe(1);
+    expect(res.json()).toEqual(transferListContract.full);
+
+    const summary = await app.inject({
+      method: "GET",
+      url: "/v1/transfers?limit=10&offset=0&projection=summary",
+    });
+    expect(summary.statusCode).toBe(200);
+    expect(summary.json()).toEqual(transferListContract.summary);
   });
 
   it("serves parked claims list and by id", async () => {
@@ -391,6 +481,280 @@ describe("REST API endpoints", () => {
     expect(body.routes[0].available).toBe(true);
     expect(body.routes[0].blocker.code).toBe(0);
     expect(body.routes[0].blocker.label).toBe("Ready");
+    expect(body.sampleAgePolicy).toEqual(ROUTE_HEALTH_SAMPLE_AGE_POLICY);
+    expect(typeof body.routes[0].sampleAgeMs).toBe("number");
+    expect(typeof body.routes[0].stale).toBe("boolean");
+  });
+
+  it("#390 exposes sample-age policy and stale hint without rewriting route availability", async () => {
+    vi.useFakeTimers();
+    try {
+      const now = new Date("2026-10-07T12:05:00.000Z");
+      vi.setSystemTime(now);
+
+      const staleObservedAt = new Date(
+        now.getTime() - ROUTE_HEALTH_SAMPLE_AGE_POLICY.maxSampleAgeMs - 1_000,
+      );
+      const freshObservedAt = new Date(now.getTime() - 10_000);
+
+      const db = new MockDb({
+        route_health: [
+          {
+            origin_chain: "stellar-testnet",
+            destination_chain: "sepolia",
+            route: 0,
+            token: "CAS_STALE_AVAILABLE",
+            available: true,
+            blocker: 0,
+            flow_available: "10000000",
+            observed_at: staleObservedAt,
+          },
+          {
+            origin_chain: "stellar-testnet",
+            destination_chain: "sepolia",
+            route: 1,
+            token: "CAS_FRESH_UNAVAILABLE",
+            available: false,
+            blocker: 1,
+            flow_available: "0",
+            observed_at: freshObservedAt,
+          },
+        ],
+      });
+
+      const app = buildServer({
+        config,
+        logger,
+        db: db as unknown as Database,
+        readiness: [],
+      });
+
+      const res = await app.inject({
+        method: "GET",
+        url: "/v1/routes/health",
+      });
+
+      expect(res.statusCode).toBe(200);
+      const body = res.json();
+      expect(body.sampleAgePolicy).toEqual(ROUTE_HEALTH_SAMPLE_AGE_POLICY);
+      expect(body.routes).toHaveLength(2);
+
+      // Stale sample keeps original available: true
+      expect(body.routes[0]).toMatchObject({
+        token: "CAS_STALE_AVAILABLE",
+        available: true,
+        sampleAgeMs: ROUTE_HEALTH_SAMPLE_AGE_POLICY.maxSampleAgeMs + 1_000,
+        stale: true,
+      });
+
+      // Fresh sample does not claim route is usable when original available is false
+      expect(body.routes[1]).toMatchObject({
+        token: "CAS_FRESH_UNAVAILABLE",
+        available: false,
+        sampleAgeMs: 10_000,
+        stale: false,
+      });
+
+      await app.close();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("#393 scopes route-health ETags to filters and schema version and returns 304 when unchanged", async () => {
+    vi.useFakeTimers();
+    try {
+      const now = new Date("2026-10-07T12:05:00.000Z");
+      vi.setSystemTime(now);
+      const observedAt = new Date(now.getTime() - 10_000);
+
+      const db = new MockDb({
+        route_health: [
+          {
+            origin_chain: "stellar-testnet",
+            destination_chain: "sepolia",
+            route: 0,
+            token: "USDC",
+            available: true,
+            blocker: 0,
+            flow_available: "10000000",
+            observed_at: observedAt,
+          },
+          {
+            origin_chain: "stellar-testnet",
+            destination_chain: "sepolia",
+            route: 1,
+            token: "USDC",
+            available: false,
+            blocker: 1,
+            flow_available: "0",
+            observed_at: observedAt,
+          },
+        ],
+      });
+
+      const app = buildServer({
+        config,
+        logger,
+        db: db as unknown as Database,
+        readiness: [],
+      });
+
+      const filteredV1 = await app.inject({
+        method: "GET",
+        url: "/v1/routes/health?route=0",
+      });
+      expect(filteredV1.statusCode).toBe(200);
+      expect(filteredV1.json().routes).toHaveLength(1);
+      expect(filteredV1.headers["cache-control"]).toBe(
+        "private, no-cache, max-age=0, must-revalidate",
+      );
+      const etagV1 = filteredV1.headers.etag;
+      expect(etagV1).toBeDefined();
+
+      // Advance clock slightly (without crossing stale threshold): ETag stays valid -> 304
+      vi.setSystemTime(new Date(now.getTime() + 5_000));
+      const unchanged = await app.inject({
+        method: "GET",
+        url: "/v1/routes/health?route=0",
+        headers: { "if-none-match": `W/${etagV1}` },
+      });
+      expect(unchanged.statusCode).toBe(304);
+      expect(unchanged.payload).toBe("");
+      expect(unchanged.headers.etag).toBe(etagV1);
+
+      // Different filter produces a different ETag and does not 304
+      const otherFilter = await app.inject({
+        method: "GET",
+        url: "/v1/routes/health?route=1",
+        headers: { "if-none-match": etagV1 },
+      });
+      expect(otherFilter.statusCode).toBe(200);
+      expect(otherFilter.json().routes).toHaveLength(1);
+      expect(otherFilter.headers.etag).not.toBe(etagV1);
+
+      // Different schema version produces a different ETag and does not 304
+      const filteredV11 = await app.inject({
+        method: "GET",
+        url: "/v1/routes/health?route=0",
+        headers: { "x-api-schema-version": "1.1", "if-none-match": etagV1 },
+      });
+      expect(filteredV11.statusCode).toBe(200);
+      expect(filteredV11.headers.etag).not.toBe(etagV1);
+
+      // Invalid filter returns 400
+      const invalidRoute = await app.inject({
+        method: "GET",
+        url: "/v1/routes/health?route=9",
+      });
+      expect(invalidRoute.statusCode).toBe(400);
+
+      await app.close();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("#394 returns bounded route-health history, documents retention, and distinguishes no_samples from unavailable", async () => {
+    const db = new MockDb({
+      route_health: [
+        {
+          origin_chain: "stellar-testnet",
+          destination_chain: "sepolia",
+          route: 0,
+          token: "USDC",
+          available: false,
+          blocker: 1,
+          flow_available: "0",
+          observed_at: new Date("2026-10-07T12:02:00Z"),
+        },
+        {
+          origin_chain: "stellar-testnet",
+          destination_chain: "sepolia",
+          route: 0,
+          token: "USDC",
+          available: true,
+          blocker: 0,
+          flow_available: "10000000",
+          observed_at: new Date("2026-10-07T12:01:00Z"),
+        },
+        {
+          origin_chain: "stellar-testnet",
+          destination_chain: "sepolia",
+          route: 0,
+          token: "USDC",
+          available: true,
+          blocker: 0,
+          flow_available: "20000000",
+          observed_at: new Date("2026-10-07T12:00:00Z"),
+        },
+      ],
+    });
+
+    const app = buildServer({
+      config,
+      logger,
+      db: db as unknown as Database,
+      readiness: [],
+    });
+
+    // Missing required tuple parameter -> 400
+    const missingToken = await app.inject({
+      method: "GET",
+      url: "/v1/routes/health/history?originChain=stellar-testnet&destinationChain=sepolia&route=0",
+    });
+    expect(missingToken.statusCode).toBe(400);
+    expect(missingToken.json().error).toBe("invalid_filter");
+
+    // No stored samples for tuple -> sampleStatus: "no_samples", latestAvailable: null
+    const empty = await app.inject({
+      method: "GET",
+      url: "/v1/routes/health/history?originChain=stellar-testnet&destinationChain=sepolia&route=1&token=USDC",
+    });
+    expect(empty.statusCode).toBe(200);
+    expect(empty.json()).toMatchObject({
+      tuple: {
+        originChain: "stellar-testnet",
+        destinationChain: "sepolia",
+        route: 1,
+        token: "USDC",
+      },
+      sampleStatus: "no_samples",
+      latestAvailable: null,
+      count: 0,
+      samples: [],
+      truncated: false,
+      maxLimit: MAX_ROUTE_HEALTH_HISTORY_LIMIT,
+      retention: ROUTE_HEALTH_HISTORY_RETENTION,
+    });
+
+    // Recorded unavailable sample -> sampleStatus: "unavailable", latestAvailable: false, capped at limit=2
+    const capped = await app.inject({
+      method: "GET",
+      url: "/v1/routes/health/history?originChain=stellar-testnet&destinationChain=sepolia&route=0&token=USDC&limit=2",
+    });
+    expect(capped.statusCode).toBe(200);
+    expect(capped.json()).toMatchObject({
+      sampleStatus: "unavailable",
+      latestAvailable: false,
+      count: 2,
+      limit: 2,
+      maxLimit: MAX_ROUTE_HEALTH_HISTORY_LIMIT,
+      truncated: true,
+      retention: ROUTE_HEALTH_HISTORY_RETENTION,
+    });
+    expect(capped.json().samples).toHaveLength(2);
+    expect(capped.json().samples[0].available).toBe(false);
+
+    // Explicit limit above maxLimit is capped
+    const overMax = await app.inject({
+      method: "GET",
+      url: "/v1/routes/health/history?originChain=stellar-testnet&destinationChain=sepolia&route=0&token=USDC&limit=9999",
+    });
+    expect(overMax.statusCode).toBe(200);
+    expect(overMax.json().limit).toBe(MAX_ROUTE_HEALTH_HISTORY_LIMIT);
+
+    await app.close();
   });
 
   it("serves system aggregate metrics", async () => {

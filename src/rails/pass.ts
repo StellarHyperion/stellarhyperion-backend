@@ -757,6 +757,7 @@ export class RailPass {
         signal,
         logger: this.options.logger,
         candidateReceiptCache,
+        observedAt: at,
       };
       const verificationKey = this.verificationCircuitKey(transfer.destinationChain);
       const releaseDestination = await this.acquireDestinationBudget(transfer, signal);
@@ -764,7 +765,7 @@ export class RailPass {
         if (this.circuits.allow(verificationKey)) {
           try {
             const its =
-              report.execution || report.forwardTxHash
+              report.execution || report.forwardTxHash || transfer.route === RouteKind.AxelarIts
                 ? await abortable(
                     verifyItsDelivery(
                       this.options.config,

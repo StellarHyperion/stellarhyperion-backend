@@ -1,5 +1,8 @@
 # Hyperion backend
 
+<!-- documented-env: API_READ_TABLES, HYPERION_DATABASE_BENCHMARK, HYPERION_DATABASE_URL, HYPERION_REHEARSAL_ALLOW_PROTECTED, HYPERION_REHEARSAL_DATABASE_URL, MIGRATION_DATABASE_URL, NEXT_PUBLIC_HYPERION_API_URL, TEST_DATABASE_URL -->
+<!-- host-provided: GITHUB_SHA, HYPERION_REVISION -->
+
 [App](https://stellarhyperion.vercel.app/) | [Public API health](https://stellarhyperion-backend.vercel.app/health) | [Contracts and deployment evidence](https://github.com/StellarHyperion/stellarhyperion-contracts)
 
 Indexes Hyperion contract events, serves public transfer/claim history, polls rail status and optionally submits Stellar maintenance transactions. The checked-in deployment is the Stellar Testnet router. Active routes deliver Stellar USDC through Axelar ITS to Ethereum Sepolia, or through Circle CCTP to native USDC on Ethereum Sepolia, Base Sepolia and Arc Testnet. The frontend can first convert other liquid classic Stellar assets into USDC. The wallet-owned deployment is active; signed deployment and successful transfer evidence are described in the contracts repository's `docs/TESTNET_ACTIVATION.md`.
@@ -161,7 +164,13 @@ Stellar router events establish source transfers and claim changes. The EVM watc
 
 For direct Stellar ITS transfers, Axelar's status API supplies a candidate destination transaction. Delivery is recorded only after the destination RPC confirms a successful receipt, sufficient confirmations, the matching ITS command/token/source/recipient/amount event and a matching token payment. The received asset is the ITS representation of Stellar USDC, with seven decimals. A rail API `executed` status alone is not delivery.
 
+See [Axelar receipt evidence examples](docs/axelar-receipt-evidence.md) for sanitized examples of unrelated token transfers, a qualifying payment, and a provider-only candidate.
+
 For CCTP, Circle's forwarding hash is a candidate only. The backend binds the attested message to the source transfer, then verifies finalized Circle message execution and the exact native-USDC mint to the recipient in a successful confirmed canonical destination receipt. Activity exposes the actual received amount, token and six-decimal precision, separately from the source amount before forwarding fees. After applying `1792800000000_cctp-verification-failure-reasons`, transfer and backlog responses also expose a nullable `verificationFailure` category. Recipient, domain, token and amount mismatches remain distinct; missing evidence stays pending and retryable without consuming the provider failure budget. A category never proves delivery. Provider text is bounded and redacted, and oversized message/signature payloads are omitted. Real acceptance on all three destinations is recorded in `deployments/evidence/2026-10-29-cctp.json` in the contracts repository.
+
+To produce a shareable Iris-shaped fixture from a local provider response, pipe its JSON to
+`npm run --silent cctp:fixture:scrub`. The scrubber drops message bytes and signatures, removes
+unrecognized fields and URL details, and bounds input size, candidate count and output size.
 
 Unknown or unreachable APIs produce errors; there are no fabricated deliveries or fallback attestations. Claims, route health and metrics query the actual migrated schema. Transfer amounts remain base-unit integer strings, with decimals/symbol supplied from deployment metadata when known.
 
@@ -206,6 +215,10 @@ A claim number identifies funds parked by a destination router after an unsucces
 ## Keeper
 
 `KEEPER_ENABLED=true` enables BullMQ jobs for router `keep_alive` and Stellar `settle_claim`. Supply a funded testnet `KEEPER_STELLAR_SECRET` from your secret store to submit them. With no signer, jobs report zero confirmed changes and dry-run status. Secrets are redacted from structured logs.
+
+For an isolated TTL/claim discovery walkthrough using in-memory fixtures, a throwaway signer and
+a fake RPC client, see [the safe keeper sandbox walkthrough](docs/keeper-sandbox-walkthrough.md).
+The fixture-based walkthrough does not start the worker or contact a Stellar network.
 
 ### Signed transaction checkpoints
 
@@ -261,6 +274,7 @@ for a seeded history.
   also include an opaque `nextCursor`; pass it back with the same filters for stable keyset
   pagination. Cursors are scoped to the descending transfer-id order and reject mismatched filters.
 - `GET /v1/transfers/by-tx/:txHash`, `GET /v1/transfers/:originChain/:nonce`
+- `GET /v1/transfers/by-destination-tx/:destinationChain/:txHash` returns up to 100 distinct transfers backed by verified destination proof records; `truncated` indicates additional matches
 - `GET /v1/claims`, `GET /v1/claims/:chain/:claimId`
 - `GET /v1/routes/health`, `GET /v1/metrics`
 
@@ -274,9 +288,11 @@ the client was disconnected, then emits the current `transfer_update` snapshot. 
 100 transitions and cursors expire after 15 minutes. Each stream opens with an SSE `retry`
 directive, sent in its own block without an `id`, so it changes no event ID. Its value is the poll interval,
 at least 3 seconds and at most 30 seconds, which keeps every reconnect well inside the cursor TTL. The
-directive is repeated before a `resync` event or a server-side close. Invalid, expired or oversized replay windows return
+directive is repeated before a `resync` event or before the stream closes after a failed poll. Invalid, expired or oversized replay windows return
 `409 cursor_expired` with `resync=true`; reconnect without the cursor. Slow clients wait for socket drain
-within a bounded budget, and disconnected clients stop polling.
+within a bounded budget, and disconnected clients stop polling. See
+[Live event-stream delivery](docs/live-event-stream-delivery.md) for `EventSource` and `fetch`
+client examples, reconnect and cursor-resync handling, and browser credentials assumptions.
 
 `npm run check` runs formatting, lint, type checking and tests. Schema/API regressions execute repository migrations in embedded PostgreSQL (PGlite). The full PostgreSQL integration suite requires `TEST_DATABASE_URL`; it is skipped when unset. Use `npm run build` for emitted production code.
 
@@ -285,8 +301,8 @@ within a bounded budget, and disconnected clients stop polling.
 `npm run smoke:offline` is a quick check that needs no PostgreSQL, Redis or public network. It runs
 one read API request (`GET /v1/transfers/:id`) against fixture database rows and one Stellar
 watcher scan against a fake RPC and a recording database. The test fails if anything opens a
-socket or calls `fetch`, so a change that starts contacting a dependency is caught. Dev CI runs it
-inside a network-blocked job, and it finishes in a few seconds on a fresh clone after `npm ci`.
+socket or calls `fetch`, so a change that starts contacting a dependency is caught. It is part of
+`npm test`, and it finishes in a few seconds on a fresh clone after `npm ci`.
 
 It is not the integration gate. `ci.yml` runs the full suite against a real PostgreSQL service
 (`TEST_DATABASE_URL`), executing migrations, real SQL, transaction and lease behaviour, and
@@ -324,6 +340,15 @@ Use `npm run evm:backfill -- start <operator> <chain> <from> <to>` on a trusted
 local machine with database access. The returned job ID supports `resume` and
 `cancel` commands with the same operator. Owner is audit metadata, not HTTP
 authentication. The public API exposes only bounded job status reads.
+
+`npm run evm:backfill -- export <chain> <from> <to>` writes a portable,
+versioned JSON backfill plan manifest containing the planned chain, deployment,
+inclusive block bounds and finality assumptions. `preview <manifest-file>` (or
+`import <manifest-file>`) validates that manifest against local configuration
+and prints the bounded range and page preview without creating a job, touching
+the database or making RPC calls. The manifest schema version is `1`; manifests
+from another chain, deployment, finality policy or unbounded/unsupported range
+are rejected.
 
 Jobs commit range progress in the same PostgreSQL transaction as their events.
 Stopping the process rolls back its unfinished range; resume uses the saved
@@ -538,7 +563,7 @@ snapshot and matching destination chain, command, transaction, recipient, token 
 amount. Migration179320 adds nullable source bindings; legacy proofs without that snapshot are
 reported as `missing_source_binding`. Missing backend history and missing canonical proof are
 reported explicitly. Source changes during verification are rejected before proof admission.
-Recoverable provider gas errors remain retryable and cannot by themselves establish payment.
+Recoverable provider gas errors remain retryable and cannot by themselves establish payment. See [Axelar recovery without gas top-ups](docs/axelar-receipt-evidence.md#4-interpreting-axelar-recovery-without-gas-top-ups) for read-only operator checks, supported recovery paths, and manual actions not available in the backend.
 
 ### Public API error compatibility
 
