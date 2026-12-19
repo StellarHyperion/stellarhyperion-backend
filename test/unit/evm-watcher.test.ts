@@ -21,6 +21,7 @@ import {
   ANVIL_START_BLOCK,
   FakeEvmClient,
   encodedLog,
+  evmLog,
 } from "../evm-fakes.js";
 import { RecordingDb, capturingLogger } from "../stellar-fakes.js";
 
@@ -75,11 +76,12 @@ function cursorRow(
   block: bigint,
   hash: string | null,
   contract = ANVIL_ROUTER,
+  observedAt = new Date("2026-10-01T12:00:00.000Z"),
 ): Record<string, unknown> {
   return {
     last_processed: block.toString(),
     contract,
-    last_processed_at: new Date("2026-10-01T12:00:00.000Z"),
+    last_processed_at: observedAt,
     last_processed_hash: hash,
   };
 }
@@ -341,13 +343,56 @@ describe("when the chain changes its mind", () => {
   it("carries on quietly when the hash still matches", async () => {
     const client = new FakeEvmClient({ head: 60n });
     const { watcher, db, lines } = harness({ client, confirmations: 3 });
-    db.cursorRow = cursorRow(40n, client.stampFor(40n).hash);
+    const stamp = client.stampFor(40n);
+    db.cursorRow = cursorRow(
+      40n,
+      stamp.hash,
+      ANVIL_ROUTER,
+      new Date(Number(stamp.timestamp) * 1000),
+    );
 
     await watcher.tick(AbortSignal.timeout(5_000));
 
     // Straight on from the next block, with no rewind and nothing logged about a reorg.
     expect(client.logQueries[0]?.fromBlock).toBe(41n);
     expect(lines.some((line) => line.message.includes("reorg"))).toBe(false);
+  });
+
+  it("rejects a provider that moves block timestamps backwards", async () => {
+    const client = new FakeEvmClient({
+      head: 60n,
+      logs: [evmLog({ blockNumber: 10n, logIndex: 0 }), evmLog({ blockNumber: 20n, logIndex: 0 })],
+    });
+    const readBlocks = client.blocks.bind(client);
+    client.blocks = async (numbers) => {
+      const found = await readBlocks(numbers);
+      const earlier = found.get(10n);
+      const later = found.get(20n);
+      if (earlier) found.set(10n, { ...earlier, timestamp: 2_000_000_000n });
+      if (later) found.set(20n, { ...later, timestamp: 1_000_000_000n });
+      return found;
+    };
+    const { watcher, db } = harness({ client, confirmations: 0 });
+
+    await expect(watcher.tick(AbortSignal.timeout(5_000))).rejects.toThrow("is earlier than block");
+    expect(cursorWrites(db)).toEqual([]);
+  });
+
+  it("rejects a cursor timestamp that contradicts its own committed hash", async () => {
+    const client = new FakeEvmClient({ head: 60n });
+    const stamp = client.stampFor(40n);
+    const { watcher, db } = harness({ client, confirmations: 3 });
+    db.cursorRow = cursorRow(
+      40n,
+      stamp.hash,
+      ANVIL_ROUTER,
+      new Date((Number(stamp.timestamp) + 1) * 1000),
+    );
+
+    await expect(watcher.tick(AbortSignal.timeout(5_000))).rejects.toThrow(
+      "timestamp conflicts with the committed cursor timestamp",
+    );
+    expect(cursorWrites(db)).toEqual([]);
   });
 
   it("never rewinds past the block the router was deployed in", async () => {
@@ -640,6 +685,68 @@ describe("an arrival, which the capture has none of", () => {
         (entry) => entry.transaction !== null && db.commits.includes(entry.transaction),
       ),
     ).toHaveLength(0);
+  });
+
+  it("orders several logs that share a block by log index, not provider order", async () => {
+    const first = encodedLog(
+      "BridgeIn",
+      {
+        route: 0,
+        recipient: RECIPIENT,
+        token: TOKEN,
+        amount: 500_000n,
+        sourceChain: "stellar-testnet",
+        sourceNonce: 1n,
+        messageId: MESSAGE,
+      },
+      { blockNumber: 20n, logIndex: 0, txHash: `0x${"11".repeat(32)}` },
+    );
+    const second = encodedLog(
+      "BridgeIn",
+      {
+        route: 0,
+        recipient: RECIPIENT,
+        token: TOKEN,
+        amount: 500_000n,
+        sourceChain: "stellar-testnet",
+        sourceNonce: 2n,
+        messageId: MESSAGE,
+      },
+      { blockNumber: 20n, logIndex: 1, txHash: `0x${"22".repeat(32)}` },
+    );
+    const client = new FakeEvmClient({ logs: [second, first], head: 60n });
+    const { watcher, db } = harness({ client, confirmations: 3 });
+
+    await watcher.tick(AbortSignal.timeout(5_000));
+
+    expect(db.matching("INSERT INTO inbound_delivery").map((entry) => entry.params[3])).toEqual([
+      "1",
+      "2",
+    ]);
+  });
+
+  it("rejects two logs that claim the same block and log index", async () => {
+    const first = encodedLog(
+      "BridgeIn",
+      {
+        route: 0,
+        recipient: RECIPIENT,
+        token: TOKEN,
+        amount: 500_000n,
+        sourceChain: "stellar-testnet",
+        sourceNonce: 1n,
+        messageId: MESSAGE,
+      },
+      { blockNumber: 20n, logIndex: 0, txHash: `0x${"11".repeat(32)}` },
+    );
+    const second = { ...first, transactionHash: `0x${"22".repeat(32)}` as const };
+    const client = new FakeEvmClient({ logs: [first, second], head: 60n });
+    const { watcher, db } = harness({ client, confirmations: 3 });
+
+    await expect(watcher.tick(AbortSignal.timeout(5_000))).rejects.toThrow(
+      "conflicting logs share block",
+    );
+    expect(cursorWrites(db)).toEqual([]);
   });
 
   it("normalizes provider enumeration order before pairing a valid arrival", async () => {

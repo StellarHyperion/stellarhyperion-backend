@@ -11,6 +11,7 @@
 import type { Logger } from "pino";
 import { createPublicClient, fallback, http, shouldThrow } from "viem";
 import type { Hex, PublicClient } from "viem";
+import { EvmBlockMetadataError, MAX_EVM_BLOCK_TIMESTAMP_SECONDS } from "./logs.js";
 
 export type DestinationVerificationViemClient = PublicClient;
 
@@ -466,6 +467,23 @@ export function viemClient(
       for (const { blockNumber, block } of results) {
         // Absent means the node no longer has that block, which the watcher reads as a reorg.
         if (block === null) continue;
+        // Inconsistent metadata is rejected rather than accepted under the requested number.
+        if (block.number !== blockNumber)
+          throw new EvmBlockMetadataError(
+            `provider returned block ${block.number.toString()} for requested block ${blockNumber.toString()}`,
+          );
+        if (typeof block.hash !== "string" || !/^0x[0-9a-fA-F]{64}$/.test(block.hash))
+          throw new EvmBlockMetadataError(
+            `provider returned block ${blockNumber.toString()} without a valid canonical hash`,
+          );
+        if (
+          typeof block.timestamp !== "bigint" ||
+          block.timestamp < 0n ||
+          block.timestamp > MAX_EVM_BLOCK_TIMESTAMP_SECONDS
+        )
+          throw new EvmBlockMetadataError(
+            `provider returned block ${blockNumber.toString()} without a valid canonical timestamp`,
+          );
         found.set(blockNumber, { hash: block.hash, timestamp: block.timestamp });
       }
       return found;

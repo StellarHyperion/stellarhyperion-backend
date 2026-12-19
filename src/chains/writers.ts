@@ -23,8 +23,8 @@ import { bounded, safeString } from "../rails/axelar/gmp.js";
  * Conflicts update rather than do nothing. On Stellar a re-read writes identical values, so the
  * difference is invisible. On an EVM chain a re-read can follow a reorg and carry the corrected
  * version of a block, and `DO NOTHING` would keep the orphaned one forever while looking like it
- * had handled the case. `observed_at` is deliberately left out of every update: it records when
- * this indexer first saw the row, and a reorg does not change that.
+ * had handled the case. `observed_at` is the chain timestamp at the row's canonical position, so
+ * a replacement at a corrected block updates it while an identical replay leaves it unchanged.
  */
 import { createHash } from "node:crypto";
 import type { Queryable, Transactional } from "../db/pool.js";
@@ -193,7 +193,8 @@ export async function writeOutbound(db: Queryable, at: Position, row: OutboundRo
            rail_ref = COALESCE(EXCLUDED.rail_ref, outbound_transfer.rail_ref),
            origin_block = EXCLUDED.origin_block,
            origin_tx = EXCLUDED.origin_tx,
-           origin_log_index = EXCLUDED.origin_log_index
+           origin_log_index = EXCLUDED.origin_log_index,
+           observed_at = EXCLUDED.observed_at
      RETURNING id`,
     [
       at.chainKey,
@@ -242,6 +243,7 @@ export async function writeInbound(db: Queryable, at: Position, row: InboundRow)
            destination_block = EXCLUDED.destination_block,
            destination_tx = EXCLUDED.destination_tx,
            destination_log_index = EXCLUDED.destination_log_index,
+           observed_at = EXCLUDED.observed_at,
            cctp_burned_amount_source_units = EXCLUDED.cctp_burned_amount_source_units,
            cctp_forwarding_budget_destination_units = EXCLUDED.cctp_forwarding_budget_destination_units,
            cctp_executed_deduction_destination_units = EXCLUDED.cctp_executed_deduction_destination_units,
@@ -290,7 +292,8 @@ export async function writeClaim(db: Queryable, at: Position, row: ClaimRow): Pr
            route = EXCLUDED.route,
            source_chain = EXCLUDED.source_chain,
            source_nonce = EXCLUDED.source_nonce,
-           created_at = EXCLUDED.created_at`,
+           created_at = EXCLUDED.created_at,
+           observed_at = EXCLUDED.observed_at`,
     [
       at.chainKey,
       row.claimId.toString(),
@@ -356,7 +359,8 @@ export async function writeAction(db: Queryable, at: Position, row: ActionRow): 
            payload = EXCLUDED.payload,
            eta = EXCLUDED.eta,
            expires_at = EXCLUDED.expires_at,
-           queued_at = EXCLUDED.queued_at`,
+           queued_at = EXCLUDED.queued_at,
+           observed_at = EXCLUDED.observed_at`,
     [
       at.chainKey,
       row.actionId.toString(),

@@ -94,18 +94,110 @@ export function isProviderLogRangeLimitError(error: unknown): boolean {
   return false;
 }
 
+/** Upper bound for a chain timestamp representable as a JavaScript Date (year 9999). */
+export const MAX_EVM_BLOCK_TIMESTAMP_SECONDS = 253_402_300_799n;
+
+/** Provider metadata that contradicts canonical block or transaction evidence. */
+export class EvmBlockMetadataError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "EvmBlockMetadataError";
+  }
+}
+
+/** Canonical ordering for EVM logs: block, then log index, then transaction hash. */
+export function compareEvmLogs(a: RawEvmLog, b: RawEvmLog): number {
+  if (a.blockNumber < b.blockNumber) return -1;
+  if (a.blockNumber > b.blockNumber) return 1;
+  if (a.logIndex !== b.logIndex) return a.logIndex - b.logIndex;
+  return a.transactionHash.toLowerCase().localeCompare(b.transactionHash.toLowerCase());
+}
+
 function uniqueSortedLogs(logs: readonly RawEvmLog[]): readonly RawEvmLog[] {
   const unique = new Map<string, RawEvmLog>();
   for (const log of logs) {
-    const key = `${log.blockNumber}|${log.transactionHash.toLowerCase()}|${log.logIndex}`;
-    if (!unique.has(key)) unique.set(key, log);
+    const key = receiptLogKey(log);
+    const existing = unique.get(key);
+    if (existing === undefined) {
+      unique.set(key, log);
+      continue;
+    }
+    if (
+      existing.removed !== log.removed ||
+      (existing.blockHash?.toLowerCase() ?? null) !== (log.blockHash?.toLowerCase() ?? null) ||
+      !sameLog(existing, log)
+    )
+      throw new EvmBlockMetadataError(
+        `conflicting provider logs for block ${log.blockNumber.toString()} transaction ${log.transactionHash} log index ${String(log.logIndex)}`,
+      );
   }
-  return [...unique.values()].sort(
-    (a, b) =>
-      (a.blockNumber < b.blockNumber ? -1 : a.blockNumber > b.blockNumber ? 1 : 0) ||
-      a.logIndex - b.logIndex ||
-      a.transactionHash.localeCompare(b.transactionHash),
+  return [...unique.values()].sort(compareEvmLogs);
+}
+
+/**
+ * Validate block timestamps and log identities used for lifecycle ordering.
+ *
+ * A provider cannot supply an invalid timestamp, a timestamp that moves backwards between
+ * blocks, a log whose block hash disagrees with the canonical block, or two logs at the same
+ * block and log index. Any of those would make ordering or provenance depend on provider noise.
+ */
+export function validateEvmBlockTimestamps(
+  logs: readonly RawEvmLog[],
+  blocks: ReadonlyMap<bigint, BlockStamp>,
+): void {
+  let previous: { readonly block: bigint; readonly timestamp: bigint } | null = null;
+  const orderedBlocks = [...blocks.entries()].sort(([left], [right]) =>
+    left < right ? -1 : left > right ? 1 : 0,
   );
+  for (const [blockNumber, stamp] of orderedBlocks) {
+    if (blockNumber < 0n)
+      throw new EvmBlockMetadataError(`invalid canonical block number ${blockNumber.toString()}`);
+    if (typeof stamp.hash !== "string" || !/^0x[0-9a-fA-F]{64}$/.test(stamp.hash))
+      throw new EvmBlockMetadataError(
+        `block ${blockNumber.toString()} has an invalid canonical hash`,
+      );
+    if (
+      typeof stamp.timestamp !== "bigint" ||
+      stamp.timestamp < 0n ||
+      stamp.timestamp > MAX_EVM_BLOCK_TIMESTAMP_SECONDS
+    )
+      throw new EvmBlockMetadataError(
+        `block ${blockNumber.toString()} has an invalid canonical timestamp`,
+      );
+    if (previous !== null && stamp.timestamp < previous.timestamp)
+      throw new EvmBlockMetadataError(
+        `block ${blockNumber.toString()} timestamp ${stamp.timestamp.toString()} is earlier than block ${previous.block.toString()} timestamp ${previous.timestamp.toString()}`,
+      );
+    previous = { block: blockNumber, timestamp: stamp.timestamp };
+  }
+
+  const positions = new Map<string, RawEvmLog>();
+  for (const log of logs) {
+    const stamp = blocks.get(log.blockNumber);
+    if (
+      stamp !== undefined &&
+      log.blockHash !== undefined &&
+      log.blockHash.toLowerCase() !== stamp.hash.toLowerCase()
+    )
+      throw new EvmBlockMetadataError(
+        `log block hash ${log.blockHash} does not match canonical block ${log.blockNumber.toString()} hash ${stamp.hash}`,
+      );
+    if (log.removed) continue;
+    const position = `${log.blockNumber.toString()}|${String(log.logIndex)}`;
+    const existing = positions.get(position);
+    if (existing !== undefined) {
+      if (
+        existing.transactionHash.toLowerCase() !== log.transactionHash.toLowerCase() ||
+        (existing.blockHash?.toLowerCase() ?? null) !== (log.blockHash?.toLowerCase() ?? null) ||
+        !sameLog(existing, log)
+      )
+        throw new EvmBlockMetadataError(
+          `conflicting logs share block ${log.blockNumber.toString()} log index ${String(log.logIndex)}`,
+        );
+      continue;
+    }
+    positions.set(position, log);
+  }
 }
 
 export type EvmReceiptBackingReason =

@@ -76,6 +76,13 @@ const CAPTURED_BLOCKS = new Map<bigint, BlockStamp>(
 
 const GENESIS_TIME = 1_790_000_000n;
 
+/** Keep synthetic block timestamps after every captured one, so they stay monotonic. */
+const DERIVED_TIME =
+  Object.values(captured.blocks).reduce(
+    (max, stamp) => (BigInt(stamp.timestamp) > max ? BigInt(stamp.timestamp) : max),
+    GENESIS_TIME,
+  ) + 1_000_000n;
+
 export interface FakeEvmClientOptions {
   readonly logs?: readonly RawEvmLog[];
   readonly head?: bigint;
@@ -86,6 +93,8 @@ export interface FakeEvmClientOptions {
   /** Explicit receipts by transaction hash; null marks a missing receipt. */
   readonly receipts?:
     ReadonlyMap<string, EvmReceipt | null> | Readonly<Record<string, EvmReceipt | null>>;
+  /** Seconds added to rewritten blocks per reorg epoch, to model a replacement timestamp. */
+  readonly reorgTimestampDelta?: bigint;
 }
 
 export class FakeEvmClient implements EvmClient {
@@ -103,9 +112,11 @@ export class FakeEvmClient implements EvmClient {
   private reorgFrom: bigint | null = null;
   private epoch = 0;
   private readonly chain: number;
+  private readonly reorgTimestampDelta: bigint;
 
   constructor(options: FakeEvmClientOptions = {}) {
     this.chain = options.chainId ?? captured.chainId;
+    this.reorgTimestampDelta = options.reorgTimestampDelta ?? 0n;
     this.log = [...(options.logs ?? ANVIL_HISTORY)];
     this.head =
       options.head ??
@@ -238,9 +249,11 @@ export class FakeEvmClient implements EvmClient {
     const original = CAPTURED_BLOCKS.get(number);
     if (original !== undefined && !rewritten) return original;
     const suffix = `${number.toString(16)}${rewritten ? `e${String(this.epoch)}` : ""}`;
+    const reusable = DERIVED_TIME + number;
+    const base = original?.timestamp ?? reusable;
     return {
       hash: `0x${suffix.padStart(64, "0")}`,
-      timestamp: original?.timestamp ?? GENESIS_TIME + number,
+      timestamp: rewritten ? base + this.reorgTimestampDelta * BigInt(this.epoch) : base,
     };
   }
 }

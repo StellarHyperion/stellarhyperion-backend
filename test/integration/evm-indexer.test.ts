@@ -504,6 +504,100 @@ suite("binding accepted router logs to canonical transaction receipts", () => {
   });
 });
 
+suite("canonical EVM timestamp provenance", () => {
+  let db: Database;
+  const CHAIN = "evm-timestamp-test";
+  const bridge = ANVIL_HISTORY.find((log) => decodeRouterLog(log)?.name === "BridgeOut");
+  if (!bridge) throw new Error("Captured deployment must include BridgeOut");
+
+  const clean = async (): Promise<void> => {
+    for (const [table, column] of [
+      ["outbound_transfer", "origin_chain"],
+      ["inbound_delivery", "destination_chain"],
+      ["pending_claim", "chain"],
+      ["route_health", "origin_chain"],
+      ["admin_action", "chain"],
+    ] as const)
+      await db.query(`DELETE FROM ${table} WHERE ${column} = $1`, [CHAIN]);
+    for (const table of [
+      "indexer_cursor",
+      "indexer_lease",
+      "evm_scan_provenance",
+      "evm_block_checkpoint",
+      "evm_applied_event",
+      "evm_log_quarantine",
+      "ingestion_rejection",
+      "evm_deployment_revision",
+    ])
+      await db.query(`DELETE FROM ${table} WHERE chain_key = $1`, [CHAIN]);
+  };
+
+  const makeWatcher = (client: FakeEvmClient) =>
+    new EvmWatcher({
+      chainKey: CHAIN,
+      router: ANVIL_ROUTER,
+      chainId: ANVIL_CHAIN_ID,
+      startBlock: bridge.blockNumber,
+      confirmations: 0,
+      reorgDepth: 5,
+      logRange: 2_000,
+      releaseLeaseOnTick: true,
+      client,
+      db,
+      logger: capturingLogger().logger,
+    });
+
+  beforeAll(() => {
+    db = Database.open(CONNECTION ?? "", { applicationName: "hyperion-evm-timestamp-test" });
+  });
+
+  afterAll(async () => {
+    await clean();
+    await db.close();
+  });
+
+  it("writes the replacement block timestamp after a canonical reorg rollback", async () => {
+    await clean();
+    const client = new FakeEvmClient({
+      logs: [bridge],
+      head: bridge.blockNumber,
+      reorgTimestampDelta: 1_000n,
+    });
+    const original = client.stampFor(bridge.blockNumber);
+    await makeWatcher(client).tick(AbortSignal.timeout(5_000));
+
+    const before = await db.query(
+      "SELECT observed_at FROM outbound_transfer WHERE origin_chain = $1",
+      [CHAIN],
+    );
+    expect(before.rows[0]?.observed_at).toEqual(new Date(Number(original.timestamp) * 1000));
+
+    client.reorg(bridge.blockNumber, [bridge]);
+    const replacement = client.stampFor(bridge.blockNumber);
+    expect(replacement.hash).not.toBe(original.hash);
+    expect(replacement.timestamp).not.toBe(original.timestamp);
+
+    const restarted = makeWatcher(client);
+    await restarted.tick(AbortSignal.timeout(5_000));
+    expect(restarted.progress?.reorgs).toBe(1);
+
+    const after = await db.query(
+      "SELECT observed_at FROM outbound_transfer WHERE origin_chain = $1",
+      [CHAIN],
+    );
+    expect(after.rows[0]?.observed_at).toEqual(new Date(Number(replacement.timestamp) * 1000));
+
+    const cursor = await db.query(
+      "SELECT last_processed_hash, last_processed_at FROM indexer_cursor WHERE chain_key = $1",
+      [CHAIN],
+    );
+    expect(cursor.rows[0]?.last_processed_hash).toBe(replacement.hash);
+    expect(cursor.rows[0]?.last_processed_at).toEqual(
+      new Date(Number(replacement.timestamp) * 1000),
+    );
+  });
+});
+
 /** Everything keyed, in a comparable shape. route_health is append only and deliberately absent. */
 async function snapshot(db: Database): Promise<unknown> {
   const actions = await db.query(
