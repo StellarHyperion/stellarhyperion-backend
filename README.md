@@ -505,6 +505,16 @@ one retained failed job with `npm run keeper:requeue -- --job-id <id> --reviewed
 nonterminal outcomes block the retry. Reviews are recorded in `keeper_requeue_audit`. Database
 submission checkpoints are retained independently of BullMQ history.
 
+Before requeueing, `npm run keeper:summary -- --job-id <id>` prints a read-only JSON summary of one
+retained job that is safe to share in an incident channel. It contains the public job kind
+(`ttl-bump`, `claim-settlement` or `unsupported`), the queue state, a fixed terminal category
+(`maintenance_paused`, `spending_cap_reached`, `unresolved_submission`, `transaction_failed`,
+`network_unverified`, `signer_unavailable`, `invalid_payload`, `unsupported_job` or
+`unclassified`), a safe next action and whether the job may be requeued. It never prints the raw
+error, stack trace, payload, job options, queue name or Redis connection. An unknown or expired ID
+prints `"status": "not_found"` and exits with code 3. A job that has not failed reports
+`"status": "not_failed"`. The command only reads Redis and does not need the database.
+
 Configure `KEEPER_STELLAR_SECRETS` as the comma-separated local signer secret sources and
 `KEEPER_STELLAR_ACTIVE_SIGNER` as one configured public key. Startup verifies the account's
 Stellar network and positive balance, then reconciles up to100 old pending public hashes before

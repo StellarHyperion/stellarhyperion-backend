@@ -26,6 +26,7 @@
     "migration:report": "node --env-file-if-exists=.env dist/cli/migration-report.js",
     "rail:requeue": "node --env-file-if-exists=.env dist/rails/requeue-cli.js",
     "keeper:requeue": "node --env-file-if-exists=.env dist/keeper/requeue-cli.js",
+    "keeper:summary": "node --env-file-if-exists=.env dist/keeper/summary-cli.js",
     "typecheck": "tsc -p tsconfig.json --noEmit",
     "test": "vitest run",
     "test:watch": "vitest",
