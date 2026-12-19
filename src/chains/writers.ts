@@ -2241,6 +2241,7 @@ export const INGESTION_ERROR_CLASSES = [
   "unknown_event",
   "unsupported_payload",
   "ordering_conflict",
+  "receipt_mismatch",
 ] as const;
 export type IngestionErrorClass = (typeof INGESTION_ERROR_CLASSES)[number];
 

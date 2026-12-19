@@ -896,6 +896,7 @@ describe("RPC endpoint failover", () => {
       },
       logs: (q) => inner.logs(q),
       blocks: (n) => inner.blocks(n),
+      receipts: (hashes) => inner.receipts(hashes),
     };
 
     const db = new RecordingDb();
