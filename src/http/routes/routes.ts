@@ -129,6 +129,16 @@ export const LATEST_ROUTE_HEALTH_QUERY = `SELECT DISTINCT ON (origin_chain, dest
          FROM route_health
         ORDER BY origin_chain, destination_chain, route, token, id DESC`;
 
+/**
+ * Route health values are observations sampled from the indexer. They can be up to
+ * `ROUTE_HEALTH_SAMPLE_AGE_POLICY.maxSampleAgeMs` milliseconds old; `stale` marks older
+ * samples. `flowAvailable` is observed capacity, and no published capacity is a
+ * transaction guarantee. Disabled lanes report `available: false`; unsampled lanes
+ * have no current health row.
+ */
+export const ROUTE_HEALTH_CAPACITY_NOTE =
+  "Route health values are observations that can be up to 120000 ms old; flowAvailable is observed capacity, and no published capacity is a transaction guarantee.";
+
 export function registerRouteHealthRoutes(app: FastifyInstance, deps: ServerDeps): void {
   const db: Database = deps.db;
 
