@@ -202,6 +202,31 @@ for these public repositories. Existing dependency, secret, workflow and
 contract-specific checks remain required. These tools do not prove that arbitrary
 code is free of malware.
 
+## CI reports and release artifacts
+
+CI run data and uploaded artifacts expire. Record the run URL and commit SHA when
+you need to refer to a result later; check the artifact's expiration in the
+Actions run because maintainers can change repository or organization retention
+settings.
+
+| Report or artifact | Where to find it | Availability |
+| --- | --- | --- |
+| CI run logs and job summaries | GitHub Actions run for `ci.yml` | 90 days by default; repository or organization settings can change this, and a run can be deleted earlier. |
+| CodeQL SARIF findings (`source-security-javascript-typescript` and `source-security-python`) | Artifacts on the `ci.yml` run, uploaded by `source-security.yml` | 14 days, as set by the workflow. |
+| Compiled testnet indexer (`indexer-<commit SHA>`) | Artifact on the `testnet-indexer` run | 1 day; the same run downloads it for the catch-up job. |
+| GitHub release assets | Attached to a GitHub Release | No release artifacts are currently published; tagged releases are not yet supported. Release assets have no automatic expiry and remain until the release or repository is deleted. |
+
+To preserve evidence beyond these periods, first save the run URL, workflow and
+run ID, commit SHA, timestamp, conclusion, artifact name, and expiration date.
+Download only the report needed, inspect and redact it, then use an approved,
+access-controlled evidence store with an owner and a review or deletion date.
+Prefer a concise sanitized summary over copying an entire run log or build
+artifact. For provider-related failures, retain only necessary metadata such as
+the provider and network, time, status, error category, and a non-sensitive
+correlation ID. Do not store raw provider request or response payloads, secrets,
+authorization headers, signed URLs, or unredacted query parameters in CI
+artifacts, issues, or long-term evidence.
+
 For dependency behavior and suspected malware detection, the
 [Socket Security GitHub App](https://github.com/apps/socket-security) offers a
 [free plan for public repositories](https://socket.dev/pricing). It can identify
