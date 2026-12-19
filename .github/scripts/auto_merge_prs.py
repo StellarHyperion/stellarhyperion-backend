@@ -16,7 +16,7 @@ import sys
 import urllib.error
 import urllib.parse
 
-from check_pr_description import DEPENDENCY_BOTS
+from check_pr_description import DEPENDENCY_BOTS, validate_description
 from enforce_pr_assignments import Enforcement, GitHub, text_references
 
 CI_PATH = ".github/workflows/ci.yml"
@@ -113,6 +113,7 @@ class AutoMerge:
     def __init__(self, github, policy, default_branch):
         self.github, self.policy, self.default_branch = github, policy, default_branch
         self.prefix = f"repos/{github.repository}/"
+        self.template = None
 
     def items(self, path, key):
         for page in range(1, 31):
@@ -321,6 +322,11 @@ class AutoMerge:
                       if author not in assignees]
         if unassigned:
             reasons.append("Author is not assigned to every referenced issue: " + ", ".join(unassigned))
+        if self.template is None:
+            self.template = self.content(".github/pull_request_template.md")
+        user = pr["user"]
+        if not (user["type"] == "Bot" and user["login"].lower() in DEPENDENCY_BOTS):
+            reasons.extend(validate_description(pr.get("body"), self.template))
         ci, ci_reasons = self.current_ci(pr)
         reasons.extend(ci_reasons)
         if pr.get("mergeable") is False:
