@@ -31,6 +31,10 @@ import { sanitizeDiagnosticText } from "../../logging/logger.js";
 const LIVENESS_MEANING =
   "This process is running and answering. It says nothing about Postgres or the chains. Use /ready for that.";
 
+/** A passing liveness check is not proof of indexer progress. */
+export const HEALTH_PROBE_DASHBOARD_NOTE =
+  "A passing liveness check is not proof of indexer progress; use /ready and /v1/metrics for that.";
+
 const API_READINESS_MEANING =
   "This API can serve reads: its database and configured Redis answer. Background workers are not started or assessed by this process.";
 
