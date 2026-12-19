@@ -11,6 +11,7 @@ import { randomUUID } from "node:crypto";
 import type { AppConfig } from "../config/config.js";
 import type { Transactional } from "../db/pool.js";
 import type { ReadinessReport, ReadinessSource } from "../runtime/readiness.js";
+import { summarizeKeeperJob, type KeeperJobSummary } from "./job-summary.js";
 import { startKeeperQueue, type KeeperHandle } from "./queue.js";
 import { activateKeeperSigner } from "./signers.js";
 
@@ -115,6 +116,15 @@ export class KeeperWorker implements ReadinessSource {
       .finally(() => {
         this.starting = false;
       });
+  }
+
+  /**
+   * Read-only, shareable summary of one retained keeper job: public kind, terminal category and
+   * safe next action. Queue configuration and raw failure details are never included.
+   */
+  async failedJobSummary(jobId: string): Promise<KeeperJobSummary> {
+    if (this.handle === null) throw new Error("Keeper queue is not running on this replica.");
+    return summarizeKeeperJob(this.handle.queue, jobId);
   }
 
   async stop(): Promise<void> {

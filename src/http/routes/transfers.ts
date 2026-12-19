@@ -36,6 +36,8 @@ import {
   readStreamTransitions,
   latestStreamTransition,
   StreamCursorError,
+  streamRetryDelayMs,
+  streamRetryDirective,
 } from "../stream-cursor.js";
 import { integer, integerOrNull, text, textOrNull, timestampOrNull } from "../../db/rows.js";
 import {
@@ -967,8 +969,12 @@ export function registerTransferRoutes(app: FastifyInstance, deps: ServerDeps): 
         });
       }
     };
+    const intervals = transferStreamIntervals(request.query);
+    const retryDirective = streamRetryDirective(streamRetryDelayMs(intervals.poll));
     let lastSerialized = JSON.stringify(withSchemaMetadata(initial, version));
     try {
+      // Advertise the bounded reconnection delay before any event, in its own id-less block.
+      await write(retryDirective);
       await emitTransitions(replay);
       await event("transfer_update", withSchemaMetadata(initial, version));
       if (isDeliveryFinalized(initial)) {
@@ -984,7 +990,6 @@ export function registerTransferRoutes(app: FastifyInstance, deps: ServerDeps): 
       end();
       return;
     }
-    const intervals = transferStreamIntervals(request.query);
     stream.pollTimer = setInterval(() => {
       if (stream.closed || stream.polling) return;
       stream.polling = true;
@@ -1008,6 +1013,14 @@ export function registerTransferRoutes(app: FastifyInstance, deps: ServerDeps): 
             end();
           }
         } catch (error) {
+          if (!stream.closed) {
+            try {
+              // Re-advertise the delay so the client backs off before it reconnects.
+              await write(retryDirective);
+            } catch {
+              /* Connection already closed. */
+            }
+          }
           if (!stream.closed && error instanceof StreamCursorError) {
             try {
               await event("resync", { error: error.code, message: error.message, resync: true });

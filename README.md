@@ -285,13 +285,30 @@ finishes so a delayed cancellation cannot affect a later request. The statement 
 server-side safeguard. SSE uses opaque, transfer-scoped full-width history cursors. Reconnection with
 `Last-Event-ID` replays committed `rail_transition` events from PostgreSQL, including changes made while
 the client was disconnected, then emits the current `transfer_update` snapshot. Replay is bounded to
-100 transitions and cursors expire after 15 minutes. Invalid, expired or oversized replay windows return
+100 transitions and cursors expire after 15 minutes. Each stream opens with an SSE `retry`
+directive, sent in its own block without an `id`, so it changes no event ID. Its value is the poll interval,
+at least 3 seconds and at most 30 seconds, which keeps every reconnect well inside the cursor TTL. The
+directive is repeated before a `resync` event or before the stream closes after a failed poll. Invalid, expired or oversized replay windows return
 `409 cursor_expired` with `resync=true`; reconnect without the cursor. Slow clients wait for socket drain
 within a bounded budget, and disconnected clients stop polling. See
 [Live event-stream delivery](docs/live-event-stream-delivery.md) for `EventSource` and `fetch`
 client examples, reconnect and cursor-resync handling, and browser credentials assumptions.
 
 `npm run check` runs formatting, lint, type checking and tests. Schema/API regressions execute repository migrations in embedded PostgreSQL (PGlite). The full PostgreSQL integration suite requires `TEST_DATABASE_URL`; it is skipped when unset. Use `npm run build` for emitted production code.
+
+### Offline fixture smoke
+
+`npm run smoke:offline` is a quick check that needs no PostgreSQL, Redis or public network. It runs
+one read API request (`GET /v1/transfers/:id`) against fixture database rows and one Stellar
+watcher scan against a fake RPC and a recording database. The test fails if anything opens a
+socket or calls `fetch`, so a change that starts contacting a dependency is caught. It is part of
+`npm test`, and it finishes in a few seconds on a fresh clone after `npm ci`.
+
+It is not the integration gate. `ci.yml` runs the full suite against a real PostgreSQL service
+(`TEST_DATABASE_URL`), executing migrations, real SQL, transaction and lease behaviour, and
+database-backed restart and replay. The smoke never runs SQL. Its fakes only record queries, so it
+cannot catch schema drift, constraint violations, query mistakes or concurrency bugs. Use it to
+confirm a checkout wires up before running `npm run check` or the integration suite.
 
 RPC event retention is finite. A fresh deployment record may predate the public RPC's retained history; initialize `STELLAR_START_LEDGER` within retained history only if you accept that older events are unavailable, or use a historical provider. Check readiness and logs rather than treating an empty database as complete history.
 
@@ -515,6 +532,16 @@ one retained failed job with `npm run keeper:requeue -- --job-id <id> --reviewed
 --reason "<reason>"`. Recovery first reconciles every pending public Stellar hash; unknown or
 nonterminal outcomes block the retry. Reviews are recorded in `keeper_requeue_audit`. Database
 submission checkpoints are retained independently of BullMQ history.
+
+Before requeueing, `npm run keeper:summary -- --job-id <id>` prints a read-only JSON summary of one
+retained job that is safe to share in an incident channel. It contains the public job kind
+(`ttl-bump`, `claim-settlement` or `unsupported`), the queue state, a fixed terminal category
+(`maintenance_paused`, `spending_cap_reached`, `unresolved_submission`, `transaction_failed`,
+`network_unverified`, `signer_unavailable`, `invalid_payload`, `unsupported_job` or
+`unclassified`), a safe next action and whether the job may be requeued. It never prints the raw
+error, stack trace, payload, job options, queue name or Redis connection. An unknown or expired ID
+prints `"status": "not_found"` and exits with code 3. A job that has not failed reports
+`"status": "not_failed"`. The command only reads Redis and does not need the database.
 
 Configure `KEEPER_STELLAR_SECRETS` as the comma-separated local signer secret sources and
 `KEEPER_STELLAR_ACTIVE_SIGNER` as one configured public key. Startup verifies the account's
