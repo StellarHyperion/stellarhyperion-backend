@@ -539,7 +539,7 @@ describe("REST API endpoints", () => {
     expect(res.statusCode).toBe(200);
     expect(res.headers["content-type"]).toBe("text/event-stream");
     expect(res.headers["cache-control"]).toBe("no-cache");
-    expect(res.payload).toMatch(/^id: [A-Za-z0-9_-]+\nevent: transfer_update/);
+    expect(res.payload).toMatch(/^retry: 3000\n\nid: [A-Za-z0-9_-]+\nevent: transfer_update/);
     expect(res.payload).toContain("event: transfer_update\ndata: ");
     expect(res.payload).toContain("event: complete\ndata: ");
     expect(res.payload).toContain('"stage":"delivered"');
@@ -582,7 +582,7 @@ describe("REST API endpoints", () => {
 
     const first = await app.inject("/v1/transfers/resume-1/stream");
     expect(first.statusCode).toBe(200);
-    const cursor = first.payload.split("\n")[0]?.slice(4) ?? "";
+    const cursor = /^id: (.+)$/m.exec(first.payload)?.[1] ?? "";
     expect(cursor).toMatch(/^[A-Za-z0-9_-]+$/);
 
     const resumed = await app.inject({
@@ -591,7 +591,7 @@ describe("REST API endpoints", () => {
       headers: { "last-event-id": cursor },
     });
     expect(resumed.statusCode).toBe(200);
-    expect(resumed.payload).toMatch(/^id: [A-Za-z0-9_-]+\nevent: transfer_update/);
+    expect(resumed.payload).toMatch(/^retry: 3000\n\nid: [A-Za-z0-9_-]+\nevent: transfer_update/);
   });
 
   it("rejects malformed SSE cursors with a client error", async () => {

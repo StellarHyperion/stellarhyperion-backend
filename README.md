@@ -271,7 +271,10 @@ finishes so a delayed cancellation cannot affect a later request. The statement 
 server-side safeguard. SSE uses opaque, transfer-scoped full-width history cursors. Reconnection with
 `Last-Event-ID` replays committed `rail_transition` events from PostgreSQL, including changes made while
 the client was disconnected, then emits the current `transfer_update` snapshot. Replay is bounded to
-100 transitions and cursors expire after 15 minutes. Invalid, expired or oversized replay windows return
+100 transitions and cursors expire after 15 minutes. Each stream opens with an SSE `retry`
+directive, sent in its own block without an `id`, so it changes no event ID. Its value is the poll interval,
+at least 3 seconds and at most 30 seconds, which keeps every reconnect well inside the cursor TTL. The
+directive is repeated before a `resync` event or a server-side close. Invalid, expired or oversized replay windows return
 `409 cursor_expired` with `resync=true`; reconnect without the cursor. Slow clients wait for socket drain
 within a bounded budget, and disconnected clients stop polling.
 

@@ -192,7 +192,7 @@
         "operationId": "streamTransfer",
         "tags": ["Transfers"],
         "summary": "Stream replayable transfer and rail-transition updates",
-        "description": "Server-sent events are replayable using Last-Event-ID. Provider status and evidence references are sanitized candidate diagnostics; only independently verified destination records establish delivery.",
+        "description": "Server-sent events are replayable using Last-Event-ID. The stream opens with an id-less retry directive (the reconnection delay in milliseconds: the poll interval, at least 3000 and at most 30000) and repeats it before a resync event or a server-side close. Provider status and evidence references are sanitized candidate diagnostics; only independently verified destination records establish delivery.",
         "parameters": [
           { "$ref": "#/components/parameters/TransferId" },
           {
@@ -244,7 +244,7 @@
             "content": {
               "text/event-stream": {
                 "schema": { "type": "string" },
-                "example": "event: transfer_update\ndata: {\"id\":\"123\",\"stage\":\"attesting\"}\n\n"
+                "example": "retry: 3000\n\nevent: transfer_update\ndata: {\"id\":\"123\",\"stage\":\"attesting\"}\n\n"
               }
             }
           },
