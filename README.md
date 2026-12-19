@@ -274,7 +274,9 @@ for a seeded history.
   also include an opaque `nextCursor`; pass it back with the same filters for stable keyset
   pagination. Cursors are scoped to the descending transfer-id order and reject mismatched filters.
   Observed-time windows use `observedAfter` (inclusive) and `observedBefore` (exclusive) UTC bounds.
-- `GET /v1/transfers/by-tx/:txHash`, `GET /v1/transfers/:originChain/:nonce`
+- `GET /v1/transfers/by-tx/:txHash`, `GET /v1/transfers/by-tx/:originChain/:txHash`,
+  `GET /v1/transfers/by-tx/:originChain/:originRouter/:txHash`, `GET /v1/transfers/:originChain/:nonce`
+  An unscoped transaction lookup reports ambiguity; scope it to a deployment to select one transfer.
 - `GET /v1/transfers/by-destination-tx/:destinationChain/:txHash` returns up to 100 distinct transfers backed by verified destination proof records; `truncated` indicates additional matches
 - `GET /v1/claims`, `GET /v1/claims/:chain/:claimId`
 - `GET /v1/routes/health`, `GET /v1/metrics`

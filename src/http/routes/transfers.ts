@@ -756,45 +756,77 @@ export function registerTransferRoutes(app: FastifyInstance, deps: ServerDeps): 
   );
 
   // 2. Look up by transaction hash
-  app.get(
-    "/v1/transfers/by-tx/:txHash",
-    async (request: FastifyRequest<{ Params: { txHash: string } }>, reply: FastifyReply) => {
-      const version = negotiateSchemaVersion(request, reply);
-      if (version === null) return;
+  const handleByTx = async (
+    request: FastifyRequest<{
+      Params: { txHash: string; originChain?: string; originRouter?: string };
+      Querystring: { originChain?: string; originRouter?: string };
+    }>,
+    reply: FastifyReply,
+  ): Promise<unknown> => {
+    const version = negotiateSchemaVersion(request, reply);
+    if (version === null) return;
 
-      const { txHash } = request.params;
-      const { rows } = await requestQuery(
-        request,
-        db,
-        `${TRANSFER_QUERY} WHERE t.origin_tx = $1 OR d.destination_tx = $1 LIMIT 2`,
-        [txHash],
-      );
+    const txHash = request.params.txHash;
+    const originChain = request.params.originChain ?? request.query.originChain;
+    const originRouter = request.params.originRouter ?? request.query.originRouter;
 
-      if (rows.length > 1) {
-        return reply.code(409).send({
-          error: "ambiguous_transfer",
-          message: "Multiple indexed records match this transaction. Look up the transfer by id.",
-        });
-      }
-      const row = rows[0];
-      if (row === undefined) {
-        return reply.code(404).send({
-          error: "not_found",
-          message: `no transfer found with transaction hash ${txHash}`,
-        });
-      }
+    const conditions: string[] = ["(t.origin_tx = $1 OR d.destination_tx = $1)"];
+    const params: unknown[] = [txHash];
+    if (originChain !== undefined && originChain !== "") {
+      params.push(originChain);
+      conditions.push(`t.origin_chain = $${String(params.length)}`);
+    }
+    if (originRouter !== undefined && originRouter !== "") {
+      params.push(originRouter);
+      conditions.push(`t.origin_router = $${String(params.length)}`);
+    }
 
-      const revision = buildTransferRevision(row, deps.config);
-      return sendConditionalDetailResponse(
-        request,
-        reply,
-        withSchemaMetadata(revision.transfer, version),
-        version === "1.0"
-          ? revision.etag
-          : computeCanonicalETag("transfer-v1.1", { base: revision.etag }),
-      );
-    },
-  );
+    const { rows } = await requestQuery(
+      request,
+      db,
+      `${TRANSFER_QUERY} WHERE ${conditions.join(" AND ")} LIMIT 2`,
+      params,
+    );
+
+    if (rows.length > 1) {
+      return reply.code(409).send({
+        error: "ambiguous_transfer",
+        message: "Multiple indexed records match this transaction. Look up the transfer by id or scope it to a deployment.",
+        count: rows.length,
+        ambiguous: true,
+        matches: rows.map((row) => ({
+          id: text(row, "id"),
+          originChain: text(row, "origin_chain"),
+          originRouter: text(row, "origin_router"),
+          nonce: text(row, "nonce"),
+        })),
+      });
+    }
+    const row = rows[0];
+    if (row === undefined) {
+      return reply.code(404).send({
+        error: "not_found",
+        message: `no transfer found with transaction hash ${txHash}`,
+      });
+    }
+
+    const revision = buildTransferRevision(row, deps.config);
+    return sendConditionalDetailResponse(
+      request,
+      reply,
+      withSchemaMetadata(revision.transfer, version),
+      version === "1.0"
+        ? revision.etag
+        : computeCanonicalETag("transfer-v1.1", { base: revision.etag }),
+    );
+  };
+
+  app.get("/v1/transfers/by-tx/:txHash", handleByTx);
+  app.get("/v1/transfers/by-tx/:originChain/:txHash", handleByTx);
+  app.get("/v1/transfers/by-tx/:originChain/:originRouter/:txHash", handleByTx);
+  app.get("/api/v1/transfers/by-tx/:txHash", handleByTx);
+  app.get("/api/v1/transfers/by-tx/:originChain/:txHash", handleByTx);
+  app.get("/api/v1/transfers/by-tx/:originChain/:originRouter/:txHash", handleByTx);
 
   const DESTINATION_TX_LOOKUP_LIMIT = 50;
 
