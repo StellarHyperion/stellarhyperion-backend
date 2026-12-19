@@ -247,6 +247,9 @@ for a seeded history.
 ## API and checks
 
 - `GET /health`, `GET /ready`
+  [Readiness rotation decisions](docs/readiness-rotation.md) lists when a 503 removes a
+  replica from rotation for timeouts, degraded watchers, required Redis, and stale worker
+  heartbeats, with continuous and API-only examples.
   `GET /health` reports hosting environment, database role, a stable public configuration digest
   (`configDigest`) and effective-setting provenance (`configProvenance`). The report uses selected
   deployment routers and per-chain commits, with safe names for conflicting overrides.
