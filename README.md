@@ -273,6 +273,7 @@ for a seeded history.
 - `GET /v1/transfers`, with sender/recipient/chain/route/search/limit/offset filters. Responses
   also include an opaque `nextCursor`; pass it back with the same filters for stable keyset
   pagination. Cursors are scoped to the descending transfer-id order and reject mismatched filters.
+  Observed-time windows use `observedAfter` (inclusive) and `observedBefore` (exclusive) UTC bounds.
 - `GET /v1/transfers/by-tx/:txHash`, `GET /v1/transfers/:originChain/:nonce`
 - `GET /v1/transfers/by-destination-tx/:destinationChain/:txHash` returns up to 100 distinct transfers backed by verified destination proof records; `truncated` indicates additional matches
 - `GET /v1/claims`, `GET /v1/claims/:chain/:claimId`

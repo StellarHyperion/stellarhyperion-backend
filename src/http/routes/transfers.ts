@@ -1104,6 +1104,7 @@ export function registerTransferRoutes(app: FastifyInstance, deps: ServerDeps): 
           limit?: string;
           offset?: string;
           cursor?: string;
+          [key: string]: string | undefined;
         };
       }>,
       reply: FastifyReply,
@@ -1122,6 +1123,67 @@ export function registerTransferRoutes(app: FastifyInstance, deps: ServerDeps): 
         cursor,
       } = request.query;
 
+      const resolveTimeBound = (names: readonly string[]): string | undefined => {
+        for (const name of names) {
+          const value = request.query[name];
+          if (value !== undefined && value !== "") return value;
+        }
+        return undefined;
+      };
+
+      const observedAfterRaw = resolveTimeBound([
+        "observedAfter",
+        "observedSince",
+        "observedFrom",
+        "observedAtOrAfter",
+        "observedAtGte",
+        "observedAtGe",
+        "from",
+        "startTime",
+        "start",
+      ]);
+      const observedBeforeRaw = resolveTimeBound([
+        "observedBefore",
+        "observedUntil",
+        "observedTo",
+        "observedAtOrBefore",
+        "observedAtLte",
+        "observedAtLe",
+        "to",
+        "endTime",
+        "end",
+      ]);
+
+      const parseTimeBound = (value: string | undefined, name: string): Date | undefined => {
+        if (value === undefined) return undefined;
+        const parsed = new Date(value);
+        if (!Number.isFinite(parsed.getTime()))
+          throw invalidFilter(`${name} must be a valid UTC timestamp`);
+        return parsed;
+      };
+
+      let observedAfterDate: Date | undefined;
+      let observedBeforeDate: Date | undefined;
+      try {
+        observedAfterDate = parseTimeBound(observedAfterRaw, "observedAfter");
+        observedBeforeDate = parseTimeBound(observedBeforeRaw, "observedBefore");
+      } catch (error) {
+        return reply.code(400).send({
+          error: "invalid_filter",
+          message: error instanceof Error ? error.message : "invalid time bound",
+        });
+      }
+      if (
+        observedAfterDate !== undefined &&
+        observedBeforeDate !== undefined &&
+        observedAfterDate.getTime() > observedBeforeDate.getTime()
+      ) {
+        return reply.code(400).send({
+          error: "invalid_filter",
+          message: "observedAfter must not be later than observedBefore",
+        });
+      }
+
       const scope: CursorScope = {
         ...(originChain === undefined ? {} : { originChain }),
         ...(destinationChain === undefined ? {} : { destinationChain }),
@@ -1129,6 +1191,8 @@ export function registerTransferRoutes(app: FastifyInstance, deps: ServerDeps): 
         ...(sender === undefined ? {} : { sender }),
         ...(recipient === undefined ? {} : { recipient }),
         ...(search?.trim() ? { search: search.trim() } : {}),
+        ...(observedAfterRaw ? { observedAfter: observedAfterRaw } : {}),
+        ...(observedBeforeRaw ? { observedBefore: observedBeforeRaw } : {}),
       };
       if (cursor !== undefined && offset !== undefined && Number(offset) !== 0) {
         return reply.code(400).send({
@@ -1201,6 +1265,15 @@ export function registerTransferRoutes(app: FastifyInstance, deps: ServerDeps): 
         conditions.push(
           `(t.origin_tx ILIKE ${parameter} OR d.destination_tx ILIKE ${parameter} OR t.sender ILIKE ${parameter} OR t.destination ILIKE ${parameter} OR t.nonce::text ILIKE ${parameter})`,
         );
+      }
+
+      if (observedAfterDate !== undefined) {
+        params.push(observedAfterDate.toISOString());
+        conditions.push(`t.observed_at >= $${String(params.length)}`);
+      }
+      if (observedBeforeDate !== undefined) {
+        params.push(observedBeforeDate.toISOString());
+        conditions.push(`t.observed_at < $${String(params.length)}`);
       }
 
       const parsedLimit = Math.min(Math.max(Number(limit) || 20, 1), 100);
