@@ -139,6 +139,9 @@ jobs:
       - name: Replay README curl examples against fixture responses
         run: npm run docs:examples
 
+      - name: Run the offline fixture smoke (no PostgreSQL, Redis or network)
+        run: npm run smoke:offline
+
   gate:
     name: dev gate
     runs-on: ubuntu-latest

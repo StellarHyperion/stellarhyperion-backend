@@ -277,6 +277,20 @@ within a bounded budget, and disconnected clients stop polling.
 
 `npm run check` runs formatting, lint, type checking and tests. Schema/API regressions execute repository migrations in embedded PostgreSQL (PGlite). The full PostgreSQL integration suite requires `TEST_DATABASE_URL`; it is skipped when unset. Use `npm run build` for emitted production code.
 
+### Offline fixture smoke
+
+`npm run smoke:offline` is a quick check that needs no PostgreSQL, Redis or public network. It runs
+one read API request (`GET /v1/transfers/:id`) against fixture database rows and one Stellar
+watcher scan against a fake RPC and a recording database. The test fails if anything opens a
+socket or calls `fetch`, so a change that starts contacting a dependency is caught. Dev CI runs it
+inside a network-blocked job, and it finishes in a few seconds on a fresh clone after `npm ci`.
+
+It is not the integration gate. `ci.yml` runs the full suite against a real PostgreSQL service
+(`TEST_DATABASE_URL`), executing migrations, real SQL, transaction and lease behaviour, and
+database-backed restart and replay. The smoke never runs SQL. Its fakes only record queries, so it
+cannot catch schema drift, constraint violations, query mistakes or concurrency bugs. Use it to
+confirm a checkout wires up before running `npm run check` or the integration suite.
+
 RPC event retention is finite. A fresh deployment record may predate the public RPC's retained history; initialize `STELLAR_START_LEDGER` within retained history only if you accept that older events are unavailable, or use a historical provider. Check readiness and logs rather than treating an empty database as complete history.
 
 ## Verified testnet status
