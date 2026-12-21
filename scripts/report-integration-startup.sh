@@ -6,7 +6,7 @@ mkdir -p "${artifact_dir}"
 
 report="${artifact_dir}/integration-startup.txt"
 start="$(date +%s%3N)"
-docker compose up -d postgres redis
+docker compose up -d --wait postgres redis
 postgres_ready="$(( $(date +%s%3N) - start ))"
 
 start="$(date +%s%3N)"
