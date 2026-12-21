@@ -59,10 +59,22 @@ jobs:
           fetch-depth: 0
           ref: ${{ github.event.pull_request.base.sha || github.sha }}
       - run: python3 -B .github/scripts/check_pr_description.py
+  docker-metadata:
+    name: Docker image metadata
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Build and inspect PR image
+        env:
+          GITHUB_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: bash scripts/check-docker-metadata.sh
   ci:
     name: CI
     if: always()
-    needs: [security, pr-description]
+    needs: [security, pr-description, docker-metadata]
     runs-on: ubuntu-24.04
     timeout-minutes: 2
     steps:
@@ -70,6 +82,8 @@ jobs:
         env:
           SECURITY: ${{ needs.security.result }}
           DESCRIPTION: ${{ needs.pr-description.result }}
+          DOCKER_METADATA: ${{ needs.docker-metadata.result }}
         run: |
           test "$SECURITY" = success
           test "$DESCRIPTION" = success
+          test "$DOCKER_METADATA" = success

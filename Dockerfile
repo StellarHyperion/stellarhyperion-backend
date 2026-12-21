@@ -1,4 +1,8 @@
+ARG SOURCE_REVISION=unknown
+
 FROM node:22.22.1-bookworm-slim AS build
+ARG SOURCE_REVISION
+LABEL org.opencontainers.image.revision="${SOURCE_REVISION}"
 WORKDIR /app
 COPY package.json package-lock.json hyperion-protocol-0.1.0.tgz ./
 RUN npm ci
@@ -7,6 +11,10 @@ COPY src ./src
 RUN npm run build && npm prune --omit=dev
 
 FROM node:22.22.1-bookworm-slim
+ARG SOURCE_REVISION
+LABEL org.opencontainers.image.revision="${SOURCE_REVISION}" \
+      org.opencontainers.image.title="stellarhyperion-backend" \
+      org.opencontainers.image.description="Hyperion backend service"
 WORKDIR /app
 # Credentials are runtime-only and never baked into the image. This image runs writers, so it
 # takes DATABASE_URL (read-write) plus, to give the HTTP API its own least-privilege role,
