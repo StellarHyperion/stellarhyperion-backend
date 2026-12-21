@@ -26,6 +26,7 @@ function makeCandidate(overrides: Partial<BacklogCandidate> = {}): BacklogCandid
     railReference: null,
     attestedAt: null,
     lastCheckedAt: "2026-12-17T09:05:00.000Z",
+    verificationDiagnostics: [],
     checkFailures: 1,
     retryAttempts: 1,
     retryClass: "transient",
