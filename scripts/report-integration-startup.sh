@@ -10,10 +10,22 @@ docker compose up -d postgres redis
 postgres_ready="$(( $(date +%s%3N) - start ))"
 
 start="$(date +%s%3N)"
-docker compose exec -T postgres pg_isready -U postgres
+for _ in {1..30}; do
+  if docker compose exec -T postgres pg_isready -U hyperion -d hyperion >/dev/null 2>&1; then
+    break
+  fi
+  sleep 1
+done
+docker compose exec -T postgres pg_isready -U hyperion -d hyperion
 postgres_check="$(( $(date +%s%3N) - start ))"
 
 start="$(date +%s%3N)"
+for _ in {1..30}; do
+  if docker compose exec -T redis redis-cli ping >/dev/null 2>&1; then
+    break
+  fi
+  sleep 1
+done
 docker compose exec -T redis redis-cli ping
 redis_check="$(( $(date +%s%3N) - start ))"
 
