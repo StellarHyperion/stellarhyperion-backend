@@ -24,6 +24,9 @@ fi
 
 docker run --rm \
   -e NODE_ENV=production \
+  -e DATABASE_URL=postgres://offline:offline@127.0.0.1:1/offline \
+  -e HYPERION_NETWORK=testnet \
+  -e HYPERION_DEPLOYMENTS_FILE=./deployments/testnet.json \
   "${image}" \
   node dist/main.js --help >/tmp/hyperion-docker-help.txt
 
