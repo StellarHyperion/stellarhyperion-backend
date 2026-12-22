@@ -40,6 +40,7 @@
     "test:unit": "vitest run test/unit",
     "test:integration": "vitest run test/integration",
     "docs:examples": "vitest run test/unit/readme-examples.test.ts",
+    "db:connection-budget": "node --experimental-strip-types src/cli/connection-budget.ts",
     "smoke:offline": "vitest run test/smoke",
     "rails:reconcile": "node --experimental-strip-types src/rails/axelar/reconcile-cli.ts",
     "lint": "eslint .",
