@@ -67,9 +67,21 @@ export async function checkSchemaCompatibility(
     throw new SchemaIncompatibleError(expectedVersion, null);
   }
   const applied = rows.map((row) => String(row.name));
-  if (
-    applied.length !== REQUIRED_MIGRATIONS.length ||
-    REQUIRED_MIGRATIONS.some((name, index) => name !== applied[index])
-  )
-    throw new SchemaIncompatibleError(expectedVersion, null);
+  const required = new Set(REQUIRED_MIGRATIONS);
+  const appliedSet = new Set(applied);
+  const missing = REQUIRED_MIGRATIONS.filter((name) => !appliedSet.has(name));
+  const unexpected = applied.filter((name) => !required.has(name));
+  if (missing.length > 0 || unexpected.length > 0) {
+    const reasons: string[] = [];
+    if (missing.length > 0) reasons.push(`missing required migrations: ${missing.join(", ")}`);
+    if (unexpected.length > 0)
+      reasons.push(`newer or foreign migrations: ${unexpected.join(", ")}`);
+    throw new SchemaIncompatibleError(expectedVersion, applied.at(-1) ?? null, reasons.join("; "));
+  }
+  if (REQUIRED_MIGRATIONS.some((name, index) => name !== applied[index]))
+    throw new SchemaIncompatibleError(
+      expectedVersion,
+      applied.at(-1) ?? null,
+      "migration history order differs from this build",
+    );
 }
