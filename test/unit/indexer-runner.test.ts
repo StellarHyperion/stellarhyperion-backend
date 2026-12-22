@@ -68,6 +68,16 @@ describe("what the runner builds", () => {
     expect(byName.keeper?.detail).toMatch(/disabled by configuration/);
   });
 
+  it("does not build keeper operations for an API-only process", () => {
+    const { indexer } = build({
+      DEPLOYMENT_MODE: "api-only",
+      INDEXER_ENABLED: "false",
+      RAILS_ENABLED: "false",
+      KEEPER_ENABLED: "false",
+    });
+    expect(indexer.workers.find((w) => w.name === "keeper")).toBeUndefined();
+  });
+
   it("runs the rail pollers even when no chain is being watched", () => {
     // A transfer indexed by a previous run is still waiting on its rail whether or not this
     // replica watches the chain it left.

@@ -2,6 +2,13 @@
   "name": "@hyperion/backend",
   "version": "0.1.0",
   "private": true,
+  "files": [
+    "dist",
+    "migrations",
+    "migrations-manifest.json",
+    "bin",
+    "deployments"
+  ],
   "description": "Hyperion's off-chain half: the chain watchers that answer where a transfer is, and the keeper that moves it along",
   "license": "MIT",
   "author": "dotmantissa",

@@ -25,6 +25,7 @@ import { buildServer } from "./http/server.js";
 import { createApiRedis } from "./http/rate-limit-redis.js";
 import { createLogger } from "./logging/logger.js";
 import { Shutdown, installSignalHandlers } from "./runtime/shutdown.js";
+import { keeperConfigurationMode } from "./keeper/worker.js";
 
 export interface ContinuousApplication {
   readonly server: FastifyInstance;
@@ -182,6 +183,7 @@ export async function startContinuousApplication(): Promise<ContinuousApplicatio
       watchingStellar: config.indexer.stellar?.chain ?? null,
       watchingEvm: config.indexer.evm.map((entry) => entry.chain),
       workers: indexer.workers.map((worker) => worker.name),
+      keeperMode: keeperConfigurationMode(config),
     },
     "hyperion backend listening",
   );

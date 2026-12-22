@@ -15,6 +15,14 @@ import { summarizeKeeperJob, type KeeperJobSummary } from "./job-summary.js";
 import { startKeeperQueue, type KeeperHandle } from "./queue.js";
 import { activateKeeperSigner } from "./signers.js";
 
+export type KeeperConfigurationMode = "disabled" | "dry-run" | "signing-enabled";
+
+export function keeperConfigurationMode(config: AppConfig): KeeperConfigurationMode {
+  if (!config.keeper.enabled) return "disabled";
+  if (config.keeper.stellarSecrets.length === 0) return "dry-run";
+  return "signing-enabled";
+}
+
 export class KeeperWorker implements ReadinessSource {
   readonly name = "keeper";
   private handle: KeeperHandle | null = null;
@@ -73,6 +81,10 @@ export class KeeperWorker implements ReadinessSource {
       return;
     }
     this.starting = true;
+    this.logger.info(
+      { keeperMode: keeperConfigurationMode(this.config) },
+      "keeper configuration initialized",
+    );
 
     this.startPromise = Promise.resolve()
       .then(async () => {
