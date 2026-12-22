@@ -75,6 +75,7 @@ export interface EvmBackfillPlanPreview {
   readonly pageCount: number;
   readonly finality: EvmBackfillPlanManifest["finality"];
   readonly executes: false;
+  readonly pressure: "small" | "moderate" | "high";
 }
 
 /** Bounded read-only neighborhood lookup around one transaction, without scanning logs. */
@@ -95,6 +96,13 @@ export interface BackfillPreviewPlan {
   readonly to: string;
   readonly blockCount: string;
   readonly executed: false;
+  readonly noOp: boolean;
+  readonly exclusions: readonly {
+    readonly reason: "deployment_birth" | "confirmed_head" | "deployment_retirement";
+    readonly from: string;
+    readonly to: string;
+  }[];
+  readonly pressure: "small" | "moderate" | "high";
 }
 
 const DEFAULT_NEIGHBORHOOD_RADIUS = 10n;
@@ -354,6 +362,7 @@ export function previewEvmBackfillPlanManifest(
     pageCount: Number((blockCount + logRange - 1n) / logRange),
     finality: manifest.finality,
     executes: false,
+    pressure: blockCount <= logRange ? "small" : blockCount <= logRange * 10n ? "moderate" : "high",
   };
 }
 
@@ -550,19 +559,43 @@ export class EvmBackfillManager {
 
     const rawFrom = receipt.blockNumber > radius ? receipt.blockNumber - radius : 0n;
     const rawTo = receipt.blockNumber + radius;
-    if (rawTo < config.startBlock) {
-      throw new Error("transaction neighborhood precedes deployment activation");
-    }
-
     const head = await client.blockNumber(options.signal);
     const confirmations = BigInt(config.confirmations);
     const confirmedHead = head >= confirmations ? head - confirmations : 0n;
     const from = rawFrom < config.startBlock ? config.startBlock : rawFrom;
     const to = rawTo < confirmedHead ? rawTo : confirmedHead;
-    if (to < from) {
-      throw new Error(
-        "transaction neighborhood has no confirmed blocks within deployment activation",
-      );
+    const exclusions: BackfillPreviewPlan["exclusions"] = [];
+    if (rawTo < config.startBlock) {
+      exclusions.push({
+        reason: "deployment_birth",
+        from: rawFrom.toString(),
+        to: rawTo.toString(),
+      });
+    }
+    if (rawTo > confirmedHead) {
+      exclusions.push({
+        reason: "confirmed_head",
+        from: (confirmedHead + 1n).toString(),
+        to: rawTo.toString(),
+      });
+    }
+    if (rawTo < config.startBlock || to < from) {
+      return {
+        mode: "read_only_preview",
+        chain: config.chain,
+        routerAddress: config.routerAddress,
+        txHash: receipt.transactionHash,
+        receiptBlock: receipt.blockNumber.toString(),
+        deploymentStartBlock: config.startBlock.toString(),
+        radius: radius.toString(),
+        from: rawTo < config.startBlock ? config.startBlock.toString() : from.toString(),
+        to: rawTo < config.startBlock ? rawTo.toString() : to.toString(),
+        blockCount: "0",
+        executed: false,
+        noOp: true,
+        exclusions,
+        pressure: "small",
+      };
     }
     const blockCount = to - from + 1n;
     if (blockCount > MAX_BACKFILL_BLOCKS || to > (1n << 64n) - 2n) {
@@ -581,6 +614,14 @@ export class EvmBackfillManager {
       to: to.toString(),
       blockCount: blockCount.toString(),
       executed: false,
+      noOp: false,
+      exclusions,
+      pressure:
+        blockCount <= BigInt(config.logRange)
+          ? "small"
+          : blockCount <= BigInt(config.logRange) * 10n
+            ? "moderate"
+            : "high",
     };
   }
   async cancel(id: string, owner: string): Promise<BackfillProgress> {

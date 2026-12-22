@@ -64,6 +64,9 @@ describe("read-only EVM backfill preview from transaction neighborhood", () => {
       to: (sample!.blockNumber + 20n).toString(),
       blockCount: (sample!.blockNumber + 20n - ANVIL_START_BLOCK + 1n).toString(),
       executed: false,
+      noOp: false,
+      exclusions: [],
+      pressure: "small",
     });
     expect(client.logQueries).toEqual([]);
     expect(client.blockQueries).toEqual([]);
@@ -87,10 +90,12 @@ describe("read-only EVM backfill preview from transaction neighborhood", () => {
     expect(plan.from).toBe(ANVIL_START_BLOCK.toString());
     expect(plan.to).toBe((sample.blockNumber + 3n).toString());
     expect(plan.executed).toBe(false);
+    expect(plan.noOp).toBe(false);
+    expect(plan.pressure).toBe("small");
     expect(client.logQueries).toEqual([]);
   });
 
-  it("rejects neighborhoods that precede deployment activation or exceed the backfill bound", async () => {
+  it("reports neighborhoods that precede deployment activation or exceed the backfill bound", async () => {
     const preActivationTx = ("0x" + "11".repeat(32)) as Hex;
     const client = new FakeEvmClient({
       head: 50n,
@@ -103,9 +108,13 @@ describe("read-only EVM backfill preview from transaction neighborhood", () => {
       () => client,
     );
 
-    await expect(
-      manager.previewFromTransaction(CONFIG.chain, preActivationTx, { radius: 5n }),
-    ).rejects.toThrow("precedes deployment activation");
+    const preActivation = await manager.previewFromTransaction(CONFIG.chain, preActivationTx, {
+      radius: 5n,
+    });
+    expect(preActivation.noOp).toBe(true);
+    expect(preActivation.exclusions).toContainEqual(
+      expect.objectContaining({ reason: "deployment_birth" }),
+    );
 
     await expect(
       manager.previewFromTransaction(CONFIG.chain, ANVIL_HISTORY[0]!.transactionHash, {
