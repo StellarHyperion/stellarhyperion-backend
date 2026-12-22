@@ -253,6 +253,8 @@ export interface IrisOptions {
   readonly timeoutMs?: number;
   /** Injected so the unit suite can answer without a network. */
   readonly fetch?: typeof globalThis.fetch;
+  /** Injected clock for deterministic Retry-After scheduling. */
+  readonly now?: () => number;
   readonly page?: number;
   readonly pageSize?: number;
   readonly providerId?: string;
@@ -262,6 +264,7 @@ export class IrisClient implements RailClient {
   readonly rail = "cctp";
   private readonly baseUrl: string;
   private readonly request: typeof globalThis.fetch;
+  private readonly now: () => number;
 
   constructor(
     network: NetworkMode,
@@ -271,6 +274,7 @@ export class IrisClient implements RailClient {
     // Circle lives and the backend is not allowed its own opinion about it.
     this.baseUrl = (options.baseUrl ?? IRIS_API[network]).replace(/\/+$/, "");
     this.request = options.fetch ?? globalThis.fetch;
+    this.now = options.now ?? Date.now;
   }
 
   get providerId(): string | undefined {
@@ -291,11 +295,22 @@ export class IrisClient implements RailClient {
 
     if (response.status === 404) return { kind: "missing" };
     if (response.status === 429) {
+      const retryAfter = response.headers.get("retry-after");
+      let retryAfterMs = RATE_LIMIT_COOLDOWN_MS;
+      if (retryAfter !== null) {
+        const seconds = Number(retryAfter);
+        if (Number.isFinite(seconds) && seconds >= 0) {
+          retryAfterMs = Math.max(0, seconds * 1000);
+        } else {
+          const dateMs = Date.parse(retryAfter);
+          if (Number.isFinite(dateMs)) retryAfterMs = Math.max(0, dateMs - this.now());
+        }
+      }
       throw new RailError(
         this.rail,
         "rateLimited",
         "rate limited, and Circle blocks every request for five minutes after one",
-        RATE_LIMIT_COOLDOWN_MS,
+        retryAfterMs,
       );
     }
     if (!response.ok) {
