@@ -165,6 +165,35 @@ describe("Circle's Iris", () => {
     );
   });
 
+  it("uses numeric and HTTP-date Retry-After values with an injected clock", async () => {
+    const now = Date.parse("2026-01-01T00:00:00Z");
+    const secondsFetch = (() =>
+      Promise.resolve(
+        new Response(JSON.stringify({ error: "rate limit exceeded" }), {
+          status: 429,
+          headers: { "retry-after": "42" },
+        }),
+      )) as typeof globalThis.fetch;
+    await expect(
+      new IrisClient("testnet", { fetch: secondsFetch, now: () => now }).look(TRANSFER),
+    ).rejects.toSatisfy(
+      (error: unknown) => error instanceof RailError && error.retryAfterMs === 42_000,
+    );
+
+    const dateFetch = (() =>
+      Promise.resolve(
+        new Response(JSON.stringify({ error: "rate limit exceeded" }), {
+          status: 429,
+          headers: { "retry-after": "Thu, 01 Jan 2026 00:01:30 GMT" },
+        }),
+      )) as typeof globalThis.fetch;
+    await expect(
+      new IrisClient("testnet", { fetch: dateFetch, now: () => now }).look(TRANSFER),
+    ).rejects.toSatisfy(
+      (error: unknown) => error instanceof RailError && error.retryAfterMs === 90_000,
+    );
+  });
+
   it("reads both error body shapes, because both are real", async () => {
     // The API reference documents {code, message}; the live sandbox returns {error}. A client that
     // understands only the documented one says "unparseable" for every error it ever sees.
