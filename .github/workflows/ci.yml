@@ -66,22 +66,6 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 2
     steps:
-      - name: Publish backend CI gate summary
-        if: always()
-        env:
-          SECURITY: ${{ needs.security.result }}
-          DESCRIPTION: ${{ needs.pr-description.result }}
-          RUN_ID: ${{ github.run_id }}
-          REVISION: ${{ github.sha }}
-        run: |
-          {
-            printf '## Backend CI gate summary\n\n'
-            printf '| Gate | Result |\n| --- | --- |\n'
-            printf '| Security and dependency gates | %s |\n' "$SECURITY"
-            printf '| PR description | %s |\n' "$DESCRIPTION"
-            printf '| Formatting, lint, types, unit, integration, and coverage | See linked dev-ci checks |\n\n'
-            printf 'Revision: `%s` (run %s)\n' "$REVISION" "$RUN_ID"
-          } >> "$GITHUB_STEP_SUMMARY"
       - name: Require security and PR description checks
         env:
           SECURITY: ${{ needs.security.result }}
