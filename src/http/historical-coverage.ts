@@ -30,8 +30,10 @@ export async function readHistoricalCoverage(db: Queryable, expected: readonly C
           GREATEST(start_ledger,COALESCE(replayed_through+1,start_ledger)) AS first_missing,
           end_ledger AS last_missing FROM stellar_history_gap WHERE status IN ('open','reconciling')
         UNION ALL
-        SELECT chain_key,'evm',next_block,to_block FROM evm_backfill_job
-          WHERE state <> 'completed' AND next_block <= to_block
+        SELECT j.chain_key,'evm',j.next_block,j.to_block FROM evm_backfill_job j
+          JOIN configured e ON e.chain = j.chain_key AND e.family = 'evm'
+            AND lower(e.contract) = lower(j.contract)
+          WHERE j.state <> 'completed' AND j.next_block <= j.to_block
       ), sources AS (
         SELECT chain,family FROM configured UNION SELECT chain_key,family FROM indexer_cursor
         UNION SELECT chain,family FROM gaps
@@ -49,14 +51,14 @@ export async function readHistoricalCoverage(db: Queryable, expected: readonly C
             AND first_missing<=last_missing ORDER BY first_missing,last_missing LIMIT 1),
           'observed', EXISTS (SELECT 1 FROM indexer_cursor c WHERE c.chain_key=s.chain AND c.family=s.family)
             AND NOT EXISTS (SELECT 1 FROM configured e WHERE e.chain=s.chain AND e.family=s.family
-              AND NOT EXISTS (SELECT 1 FROM indexer_cursor c WHERE c.chain_key=e.chain AND c.family=e.family AND c.contract=e.contract))
+              AND NOT EXISTS (SELECT 1 FROM indexer_cursor c WHERE c.chain_key=e.chain AND c.family=e.family AND lower(c.contract)=lower(e.contract)))
             AND NOT EXISTS (SELECT 1 FROM indexer_cursor c WHERE c.chain_key=s.chain AND c.family=s.family AND
               CASE WHEN s.family='stellar' THEN NOT EXISTS (SELECT 1 FROM stellar_scan_journal j
                 WHERE j.chain_key=c.chain_key AND j.contract=c.contract
                   AND CASE WHEN j.journal->'committedRange'->>'from' ~ '^[0-9]{1,20}$'
                     AND j.journal->'committedRange'->>'to' ~ '^[0-9]{1,20}$'
                     THEN (j.journal->'committedRange'->>'from')::numeric <= (j.journal->'committedRange'->>'to')::numeric ELSE false END)
-              ELSE NOT EXISTS (SELECT 1 FROM evm_scan_provenance p WHERE p.chain_key=c.chain_key AND p.contract=c.contract) END)
+              ELSE NOT EXISTS (SELECT 1 FROM evm_scan_provenance p WHERE p.chain_key=c.chain_key AND lower(p.contract)=lower(c.contract)) END)
           ) ORDER BY s.chain,s.family) FROM sources s),'[]'::jsonb)) AS snapshot`,
       [JSON.stringify(expected)],
     );
