@@ -16,6 +16,8 @@
   "scripts": {
     "dev": "node --watch --experimental-strip-types src/main.ts",
     "diagnostics": "node dist/cli/diagnostics.js",
+    "db:storage-estimates": "node --env-file-if-exists=.env dist/cli/storage-estimates.js",
+    "keeper:calendar": "node --env-file-if-exists=.env dist/cli/keeper-calendar.js",
     "rehearsal": "node --env-file-if-exists=.env dist/cli/rehearsal.js",
     "build": "tsc -p tsconfig.build.json",
     "start": "node dist/main.js",
