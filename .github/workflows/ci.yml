@@ -64,7 +64,20 @@ jobs:
     if: always()
     needs: [security, pr-description]
     runs-on: ubuntu-24.04
-    timeout-minutes: 2
+    timeout-minutes: 15
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: hyperion
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres -d hyperion"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
     steps:
       - name: Require security and PR description checks
         env:
@@ -73,3 +86,42 @@ jobs:
         run: |
           test "$SECURITY" = success
           test "$DESCRIPTION" = success
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 1
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 22.22.1
+      - name: Install dependencies
+        run: npm ci --ignore-scripts
+      - name: Build runtime
+        run: npm run build
+      - name: Exercise migrations in an isolated PostgreSQL schema
+        env:
+          TEST_DATABASE_URL: postgresql://postgres:postgres@127.0.0.1:5432/hyperion
+          MIGRATION_DATABASE_URL: postgresql://postgres:postgres@127.0.0.1:5432/hyperion
+          HYPERION_DATABASE_SCHEMA: hyperion_ci
+          HYPERION_MIGRATION_SCHEMA: hyperion_ci
+          PGOPTIONS: -c search_path=hyperion_ci
+        run: |
+          psql "$TEST_DATABASE_URL" -v ON_ERROR_STOP=1 \
+            -c 'CREATE SCHEMA hyperion_ci' \
+            -c 'CREATE TABLE public.pgmigrations (id integer PRIMARY KEY, name text, run_on timestamp)' \
+            -c "INSERT INTO public.pgmigrations VALUES (999, 'decoy-migration-not-in-the-isolated-schema', now())"
+          npm run migrate:up
+          node --input-type=module -e '
+            const { Database } = await import('./dist/db/pool.js');
+            const { checkSchemaCompatibility } = await import('./dist/db/schema.js');
+            const db = Database.open(process.env.TEST_DATABASE_URL, { applicationName: 'hyperion-ci-schema-check' });
+            try {
+              await checkSchemaCompatibility(db);
+              const { rows } = await db.query(
+                "SELECT name FROM pgmigrations WHERE tableoid = to_regclass(format('%I.pgmigrations', current_schema())) ORDER BY name"
+              );
+              if (rows.some((row) => String(row.name).startsWith('decoy-'))) throw new Error('decoy migration table was read');
+              console.log(`startup migration history checked: ${rows.length} migrations`);
+            } finally {
+              await db.close();
+            }
+          '

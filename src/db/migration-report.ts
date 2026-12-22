@@ -84,9 +84,12 @@ async function readMigrationPreflight(
   db: Queryable,
   options: MigrationPreflightOptions,
 ): Promise<MigrationPreflightReport> {
-  const applied = (await db.query("SELECT name FROM pgmigrations ORDER BY id")).rows.map((row) =>
-    text(row, "name"),
-  );
+  const applied = (
+    await db.query(
+      "SELECT name FROM pgmigrations " +
+        "WHERE tableoid = to_regclass(format('%I.pgmigrations', current_schema())) ORDER BY id",
+    )
+  ).rows.map((row) => text(row, "name"));
   const missing = options.expectedMigrations.filter((name) => !applied.includes(name));
   const unexpected = applied.filter((name) => !options.expectedMigrations.includes(name));
   const rowCounts: Record<string, number> = {};

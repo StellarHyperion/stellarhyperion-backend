@@ -18,6 +18,9 @@ const REQUIRED_MIGRATIONS = listMigrationFiles(MIGRATIONS_DIRECTORY).map((file) 
   file.slice(0, -4),
 );
 export const EXPECTED_SCHEMA_VERSION = REQUIRED_MIGRATIONS.at(-1) ?? "unavailable";
+const MIGRATION_HISTORY_FOR_CURRENT_SCHEMA =
+  "SELECT name FROM pgmigrations " +
+  "WHERE tableoid = to_regclass(format('%I.pgmigrations', current_schema()))";
 
 /** Returns null when the packaged SQL files match the reviewed checksum manifest, else the diff. */
 export function packagedMigrationManifestProblem(
@@ -62,7 +65,9 @@ export async function checkSchemaCompatibility(
     throw new SchemaIncompatibleError(EXPECTED_SCHEMA_VERSION, null);
   let rows;
   try {
-    rows = (await db.query("SELECT name FROM pgmigrations ORDER BY name")).rows;
+    rows = (
+      await db.query(`${MIGRATION_HISTORY_FOR_CURRENT_SCHEMA} ORDER BY name`)
+    ).rows;
   } catch {
     throw new SchemaIncompatibleError(expectedVersion, null);
   }

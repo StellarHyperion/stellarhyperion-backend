@@ -107,7 +107,13 @@ const quoteIdent = (name: string) => {
 async function schemaVersion(db: Queryable): Promise<string> {
   let rows;
   try {
-    rows = (await db.query("SELECT name FROM pgmigrations ORDER BY name DESC LIMIT 1")).rows;
+    rows = (
+      await db.query(
+        "SELECT name FROM pgmigrations " +
+          "WHERE tableoid = to_regclass(format('%I.pgmigrations', current_schema())) " +
+          "ORDER BY name DESC LIMIT 1",
+      )
+    ).rows;
   } catch {
     throw new RehearsalError("The database has no migration history; apply migrations first.");
   }
