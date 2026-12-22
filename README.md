@@ -12,6 +12,7 @@ Indexes Hyperion contract events, serves public transfer/claim history, polls ra
 - Corrected transfer, claim, health and metrics queries against the migrated schema, plus Stellar RPC retention/error handling. Regression tests run the actual migrations in embedded PostgreSQL.
 - Added independent destination-receipt verification for paid ITS and CCTP, including recipient, token identity, amount, finality and confirmations. API history exposes the actual destination payout and its precision.
 - Published the API with persistent managed PostgreSQL and a scheduled catch-up indexer, and added signer-backed Stellar maintenance for optional keeper deployments. Compatible dependency patches resolved the reported HTTP redirect and test-tooling advisories.
+- [EVM backfill resource sizing](docs/evm-backfill-resource-sizing.md) describes density-based bandwidth/write estimates, safe batch sizing, progress indicators and exit-state interpretation.
 
 ## Run
 
