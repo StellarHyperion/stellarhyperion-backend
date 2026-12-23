@@ -17,7 +17,6 @@ import {
   isEvmChain,
   toHex,
   toEvmAddress,
-  type ChainKey,
 } from "@hyperion/protocol";
 import { stringToHex } from "viem";
 import type { Logger } from "pino";
@@ -205,31 +204,17 @@ function canonicalityClient(url: string, signal?: AbortSignal): AxelarCanonicali
   return destinationVerificationViemClient(url, signal);
 }
 
-const AXELAR_CHAIN_ALIASES: Readonly<Partial<Record<ChainKey, readonly string[]>>> = {
-  "stellar-testnet": ["stellar-testnet", "stellar"],
-  sepolia: ["ethereum-sepolia", "sepolia"],
-  "base-sepolia": ["base-sepolia"],
-  "arc-testnet": ["arc-8", "arc-testnet"],
-  stellar: ["stellar"],
-  ethereum: ["ethereum"],
-  base: ["base"],
-  arc: ["arc"],
-  local: ["local"],
-};
-
 function normalizeAxelarChainAlias(value: string): string {
   return value.trim().toLowerCase();
 }
 
-export function resolveAxelarChainKey(
-  value: string,
-  network: AppConfig["network"],
-): ChainKey | null {
+export function resolveAxelarChainKey(value: string, network: AppConfig["network"]) {
   const normalized = normalizeAxelarChainAlias(value);
   if (normalized.length === 0) return null;
   for (const chain of chainsFor(network)) {
-    const aliases = AXELAR_CHAIN_ALIASES[chain.key] ?? [chain.axelarName ?? chain.key, chain.key];
-    if (aliases.some((alias) => normalizeAxelarChainAlias(alias) === normalized)) return chain.key;
+    const aliases = [chain.key, chain.axelarName];
+    if (aliases.some((alias) => alias && normalizeAxelarChainAlias(alias) === normalized))
+      return chain.key;
   }
   // Unknown aliases are unsupported; never fall back to another configured route/network.
   return null;

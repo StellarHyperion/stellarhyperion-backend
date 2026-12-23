@@ -32,9 +32,9 @@ describe("Axelar chain alias normalization for evidence queries", () => {
     const seen: string[] = [];
     const makeDb = (destinationChain: string) =>
       ({
-        async query(sql: string) {
+        query(sql: string) {
           if (sql.startsWith("SELECT id, transfer_id")) {
-            return {
+            return Promise.resolve({
               rowCount: 1,
               rows: [
                 {
@@ -46,17 +46,18 @@ describe("Axelar chain alias normalization for evidence queries", () => {
                   receipt_block_hash: `0x${"cd".repeat(32)}`,
                 },
               ],
-            };
+            });
           }
-          return { rowCount: 1, rows: [{ id: "1" }] };
+          return Promise.resolve({ rowCount: 1, rows: [{ id: "1" }] });
         },
-        async transaction<T>(fn: (tx: { query: (sql: string) => Promise<unknown> }) => Promise<T>) {
+        transaction<T>(fn: (tx: { query: (sql: string) => Promise<unknown> }) => Promise<T>) {
           return fn({
-            query: async (sql: string) => {
+            query: (sql: string) => {
               if (sql.includes("FOR UPDATE SKIP LOCKED"))
-                return { rowCount: 1, rows: [{ id: "1" }] };
-              if (sql.includes("UPDATE axelar_delivery_evidence")) return { rowCount: 0, rows: [] };
-              return { rowCount: 1, rows: [] };
+                return Promise.resolve({ rowCount: 1, rows: [{ id: "1" }] });
+              if (sql.includes("UPDATE axelar_delivery_evidence"))
+                return Promise.resolve({ rowCount: 0, rows: [] });
+              return Promise.resolve({ rowCount: 1, rows: [] });
             },
           });
         },
@@ -66,19 +67,24 @@ describe("Axelar chain alias normalization for evidence queries", () => {
       clientForChain: (chainKey: string) => {
         seen.push(chainKey);
         return {
-          async getChainId() {
-            return 11155111;
+          getChainId() {
+            return Promise.resolve(11155111);
           },
-          async getBlock() {
-            return { hash: `0x${"cd".repeat(32)}` as `0x${string}` };
+          getBlock(): Promise<{ readonly hash: `0x${string}` }> {
+            return Promise.resolve({ hash: `0x${"cd".repeat(32)}` });
           },
-          async getTransactionReceipt() {
-            return {
-              status: "success" as const,
+          getTransactionReceipt(): Promise<{
+            readonly status: "success";
+            readonly blockNumber: bigint;
+            readonly blockHash: `0x${string}`;
+            readonly transactionHash: `0x${string}`;
+          }> {
+            return Promise.resolve({
+              status: "success",
               blockNumber: 10n,
-              blockHash: `0x${"cd".repeat(32)}` as `0x${string}`,
-              transactionHash: `0x${"ab".repeat(32)}` as `0x${string}`,
-            };
+              blockHash: `0x${"cd".repeat(32)}`,
+              transactionHash: `0x${"ab".repeat(32)}`,
+            });
           },
         };
       },
@@ -93,9 +99,9 @@ describe("Axelar chain alias normalization for evidence queries", () => {
   it("does not fall back to another network when an evidence query names an unrecognized alias", async () => {
     const config = loadConfig({ env: completeEnv() });
     const db = {
-      async query(sql: string) {
+      query(sql: string) {
         if (sql.startsWith("SELECT id, transfer_id")) {
-          return {
+          return Promise.resolve({
             rowCount: 1,
             rows: [
               {
@@ -107,11 +113,11 @@ describe("Axelar chain alias normalization for evidence queries", () => {
                 receipt_block_hash: `0x${"cd".repeat(32)}`,
               },
             ],
-          };
+          });
         }
-        return { rowCount: 1, rows: [] };
+        return Promise.resolve({ rowCount: 1, rows: [] });
       },
-      async transaction() {
+      transaction() {
         throw new Error("should not open transaction for unsupported chain");
       },
     } as never;
