@@ -85,6 +85,40 @@ suite("durable bounded EVM historical jobs", () => {
       next: (ANVIL_START_BLOCK + 4n).toString(),
     });
   });
+  it("cancels before the next page and resumes at its uncompleted block", async () => {
+    const pageConfig = { ...config, logRange: 10 };
+    const client = new FakeEvmClient({ head: ANVIL_HEAD });
+    const original = client.logs.bind(client);
+    const controller = new AbortController();
+    client.logs = async (query) => {
+      const logs = await original(query);
+      if (query.fromBlock === 20n) controller.abort();
+      return logs;
+    };
+    const first = manager(client, pageConfig);
+    const job = await first.start("operator", config.chain, 10n, 20n);
+
+    const cancelled = await first.run(job.id, "operator", controller.signal);
+
+    expect(cancelled).toMatchObject({
+      state: "cancelled",
+      next: "20",
+    });
+    expect(BigInt(cancelled.written)).toBeGreaterThan(0n);
+    expect(client.logQueries.map(({ fromBlock, toBlock }) => [fromBlock, toBlock])).toEqual([
+      [10n, 19n],
+      [20n, 20n],
+    ]);
+
+    const restartedClient = new FakeEvmClient({ head: ANVIL_HEAD });
+    const restarted = manager(restartedClient, pageConfig);
+    const resumed = await restarted.resume(job.id, "operator", new AbortController().signal);
+
+    expect(resumed).toMatchObject({ state: "completed", next: "21" });
+    expect(restartedClient.logQueries.map(({ fromBlock, toBlock }) => [fromBlock, toBlock])).toEqual([
+      [20n, 20n],
+    ]);
+  });
   it("refuses unconfirmed history without advancing its progress", async () => {
     const worker = manager(new FakeEvmClient({ head: ANVIL_START_BLOCK + 5n, logs: [] }), {
       ...config,
