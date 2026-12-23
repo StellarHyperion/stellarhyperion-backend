@@ -7,9 +7,7 @@
 import type { AttestationStatus } from "./types.js";
 
 export type RailPollingOutcome =
-  | "provider_found"
-  | "provider_empty_response"
-  | "provider_failed_request";
+  "provider_found" | "provider_empty_response" | "provider_failed_request";
 
 export type RailPollingCounters = {
   batchQueries: number;
@@ -91,5 +89,11 @@ export function resetRailPollingMetricsForTests(): void {
 }
 
 // Compile-time guard: outcome classes stay broad/public and never include tx-hash-shaped labels.
-export type _RailPollingOutcomeIsBroad = Exclude<RailPollingOutcome, "provider_found" | "provider_empty_response" | "provider_failed_request"> extends never ? true : never;
+export type _RailPollingOutcomeIsBroad =
+  Exclude<
+    RailPollingOutcome,
+    "provider_found" | "provider_empty_response" | "provider_failed_request"
+  > extends never
+    ? true
+    : never;
 export type _AttestationStatusStillKnown = AttestationStatus;
