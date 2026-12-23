@@ -53,7 +53,8 @@ describe("Axelar chain alias normalization for evidence queries", () => {
         async transaction<T>(fn: (tx: { query: (sql: string) => Promise<unknown> }) => Promise<T>) {
           return fn({
             query: async (sql: string) => {
-              if (sql.includes("FOR UPDATE SKIP LOCKED")) return { rowCount: 1, rows: [{ id: "1" }] };
+              if (sql.includes("FOR UPDATE SKIP LOCKED"))
+                return { rowCount: 1, rows: [{ id: "1" }] };
               if (sql.includes("UPDATE axelar_delivery_evidence")) return { rowCount: 0, rows: [] };
               return { rowCount: 1, rows: [] };
             },
