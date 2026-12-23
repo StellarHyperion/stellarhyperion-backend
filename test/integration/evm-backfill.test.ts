@@ -1,10 +1,12 @@
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import { Database, type Transactional } from "../../src/db/pool.js";
 import { EvmBackfillManager } from "../../src/chains/evm/backfill.js";
+import { decodeRouterLog } from "../../src/chains/evm/logs.js";
 import { EvmWatcher } from "../../src/chains/evm/watcher.js";
 import type { EvmWatchConfig } from "../../src/config/config.js";
 import {
   ANVIL_CHAIN_ID,
+  ANVIL_HISTORY,
   ANVIL_ROUTER,
   ANVIL_START_BLOCK,
   ANVIL_HEAD,
@@ -19,6 +21,9 @@ const connection = process.env.TEST_DATABASE_URL;
 const suite = connection ? describe : describe.skip;
 suite("durable bounded EVM historical jobs", () => {
   let db: Database;
+  const secondRevisionRouter: `0x${string}` =
+    "0x0000000000000000000000000000000000000042";
+  const secondRevisionHash: `0x${string}` = `0x${"42".repeat(32)}`;
   const config: EvmWatchConfig = {
     chain: "arc-testnet",
     chainId: ANVIL_CHAIN_ID,
@@ -30,20 +35,29 @@ suite("durable bounded EVM historical jobs", () => {
     reorgDepth: 5,
     logRange: 2000,
     pollIntervalMs: 1000,
+    deploymentRevision: 1,
+  };
+  const secondRevisionConfig: EvmWatchConfig = {
+    ...config,
+    chain: "arc-testnet-revision-2",
+    routerAddress: secondRevisionRouter,
+    deploymentRevision: 2,
   };
   const logger = capturingLogger().logger;
   const manager = (client = new FakeEvmClient({ head: 1000n }), options = config) =>
     new EvmBackfillManager([options], db, logger, () => client);
   const clean = async () => {
-    await db.query("DELETE FROM evm_backfill_job WHERE chain_key = $1", [config.chain]);
-    await db.query("DELETE FROM evm_applied_event WHERE chain_key = $1", [config.chain]);
-    await db.query("DELETE FROM outbound_transfer WHERE origin_chain = $1", [config.chain]);
-    await db.query("DELETE FROM route_health WHERE origin_chain = $1", [config.chain]);
-    await db.query("DELETE FROM admin_action WHERE chain = $1", [config.chain]);
-    await db.query("DELETE FROM pending_claim WHERE chain = $1", [config.chain]);
-    await db.query("DELETE FROM inbound_delivery WHERE destination_chain = $1", [config.chain]);
-    await db.query("DELETE FROM indexer_cursor WHERE chain_key = $1", [config.chain]);
-    await db.query("DELETE FROM evm_block_checkpoint WHERE chain_key = $1", [config.chain]);
+    for (const chain of [config.chain, secondRevisionConfig.chain]) {
+      await db.query("DELETE FROM evm_backfill_job WHERE chain_key = $1", [chain]);
+      await db.query("DELETE FROM evm_applied_event WHERE chain_key = $1", [chain]);
+      await db.query("DELETE FROM outbound_transfer WHERE origin_chain = $1", [chain]);
+      await db.query("DELETE FROM route_health WHERE origin_chain = $1", [chain]);
+      await db.query("DELETE FROM admin_action WHERE chain = $1", [chain]);
+      await db.query("DELETE FROM pending_claim WHERE chain = $1", [chain]);
+      await db.query("DELETE FROM inbound_delivery WHERE destination_chain = $1", [chain]);
+      await db.query("DELETE FROM indexer_cursor WHERE chain_key = $1", [chain]);
+      await db.query("DELETE FROM evm_block_checkpoint WHERE chain_key = $1", [chain]);
+    }
   };
   beforeAll(() => {
     db = Database.open(connection ?? "");
@@ -117,6 +131,81 @@ suite("durable bounded EVM historical jobs", () => {
     expect(resumed).toMatchObject({ state: "completed", next: "21" });
     expect(restartedClient.logQueries.map(({ fromBlock, toBlock }) => [fromBlock, toBlock])).toEqual([
       [20n, 20n],
+    ]);
+  });
+  it("accounts for same-block events and cursors independently across router revisions", async () => {
+    const firstRevisionLog = ANVIL_HISTORY.find(
+      (log) => decodeRouterLog(log)?.name === "BridgeOut",
+    );
+    if (firstRevisionLog === undefined) throw new Error("missing captured BridgeOut log");
+    const secondRevisionLog = {
+      ...firstRevisionLog,
+      address: secondRevisionRouter,
+      transactionHash: secondRevisionHash,
+    };
+    const block = firstRevisionLog.blockNumber;
+    const client = new FakeEvmClient({
+      head: block,
+      logs: [firstRevisionLog, secondRevisionLog],
+    });
+    const firstManager = manager(client);
+    const secondManager = manager(client, secondRevisionConfig);
+    const firstJob = await firstManager.start("operator", config.chain, block, block);
+    const secondJob = await secondManager.start(
+      "operator",
+      secondRevisionConfig.chain,
+      block,
+      block,
+    );
+
+    const firstResult = await firstManager.run(
+      firstJob.id,
+      "operator",
+      new AbortController().signal,
+    );
+    expect(firstResult).toMatchObject({
+      written: "1",
+      ignored: "0",
+      next: (block + 1n).toString(),
+    });
+    expect(
+      await secondManager.run(secondJob.id, "operator", new AbortController().signal),
+    ).toMatchObject({
+      written: "1",
+      ignored: "0",
+      next: (block + 1n).toString(),
+    });
+
+    const makeWatcher = (options: EvmWatchConfig) =>
+      new EvmWatcher({
+        chainKey: options.chain,
+        router: options.routerAddress,
+        chainId: options.chainId,
+        startBlock: options.startBlock,
+        confirmations: 0,
+        reorgDepth: options.reorgDepth,
+        logRange: options.logRange,
+        ...(options.deploymentRevision === undefined
+          ? {}
+          : { deploymentRevision: options.deploymentRevision }),
+        client,
+        db,
+        logger,
+      });
+    await makeWatcher(config).tick(new AbortController().signal);
+    await makeWatcher(secondRevisionConfig).tick(new AbortController().signal);
+    const { rows } = await db.query(
+      `SELECT chain_key, deployment_revision, last_processed FROM indexer_cursor
+       WHERE chain_key = ANY($1::text[]) ORDER BY chain_key`,
+      [[config.chain, secondRevisionConfig.chain]],
+    );
+    expect(rows).toEqual([
+      { chain_key: config.chain, deployment_revision: 1, last_processed: block.toString() },
+      {
+        chain_key: secondRevisionConfig.chain,
+        deployment_revision: 2,
+        last_processed: block.toString(),
+      },
     ]);
   });
   it("refuses unconfirmed history without advancing its progress", async () => {
