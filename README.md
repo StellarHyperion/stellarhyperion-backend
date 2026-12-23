@@ -164,6 +164,10 @@ decimal strings, and clients should ignore unknown metadata and error fields.
 
 Stellar router events establish source transfers and claim changes. The EVM watcher indexes configured Hyperion routers with confirmation and reorg checks. The default record does not deploy an EVM Hyperion router.
 
+For Stellar RPC failover and retention-floor decisions, see the
+[provider continuity guide](docs/stellar-provider-switch.md). Supported router tags and deployed
+record schemas are listed in the [Stellar event compatibility matrix](docs/stellar-event-compatibility.md).
+
 For direct Stellar ITS transfers, Axelar's status API supplies a candidate destination transaction. Delivery is recorded only after the destination RPC confirms a successful receipt, sufficient confirmations, the matching ITS command/token/source/recipient/amount event and a matching token payment. The received asset is the ITS representation of Stellar USDC, with seven decimals. A rail API `executed` status alone is not delivery.
 
 See [Axelar receipt evidence examples](docs/axelar-receipt-evidence.md) for sanitized examples of unrelated token transfers, a qualifying payment, and a provider-only candidate.
