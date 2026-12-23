@@ -14,15 +14,11 @@
  * considers settled, so the ordinary case needs no re-reading at all.
  *
  * The cursor's block hash catches the case confirmations were supposed to prevent. Every pass
- * re-reads the hash of the block the cursor sits on, and a hash that no longer matches means the
- * chain reorganised past a block this indexer already believed. That is reported loudly and the
- * cursor is wound back by the reorg depth, so the corrected blocks are read again and the writers
- * overwrite what the orphaned ones said.
- *
- * What it will not do is delete. A transfer orphaned out of existence, rather than changed, leaves
- * a row nothing overwrites, and the only honest fix is a person deciding. A watcher that silently
- * deleted money records to tidy up after a reorg deeper than the chain's own stated finality would
- * be a worse failure than the one it was cleaning up. So that case is reported and left.
+ * re-reads the hash of the block the cursor sits on; a mismatch rewinds to the latest retained
+ * checkpoint that still matches and removes materialized events from the replay range in the same
+ * transaction. Automatic recovery is capped at a fixed block range. If no bounded canonical range
+ * is available, readiness stays down until an operator handles the recovery rather than serving
+ * unverified materialized state.
  */
 import { randomUUID } from "node:crypto";
 import type { Logger } from "pino";
@@ -55,8 +51,20 @@ import {
   type EvmFinalityPolicyChange,
 } from "./store.js";
 import { decodeRouterLog, fetchEvmLogsAdaptive, LogShapeError, signatureOf } from "./logs.js";
+import type { EvmLogFetchTimingOptions } from "./logs.js";
 import type { EvmClient, RawEvmLog } from "./client.js";
-import { readEvmBlockCheckpointHash, recordEvmBlockCheckpoint } from "./checkpoints.js";
+import {
+  readEvmBlockCheckpointHash,
+  readRecentEvmBlockCheckpoints,
+  recordEvmBlockCheckpoint,
+} from "./checkpoints.js";
+import {
+  EvmReadTelemetry,
+  instrumentEvmClient,
+  observeEvmRead,
+  type EvmProviderCategory,
+  type EvmProviderReadTelemetrySnapshot,
+} from "./telemetry.js";
 
 /**
  * How far behind the confirmation line still counts as current.
@@ -70,6 +78,8 @@ const CURRENT_WITHIN_BLOCKS = 2;
 const DEFAULT_LEASE_TTL_MS = 30_000;
 const MAX_POLICY_CHANGES_CACHED = 50;
 const MAX_QUARANTINED_LOGS_PER_PASS = 100;
+/** Bounds both the replay cost and the time readiness remains down during automatic recovery. */
+const MAX_AUTOMATIC_REORG_RECOVERY_BLOCKS = 10_000n;
 
 export interface EvmWatcherOptions {
   readonly chainKey: string;
@@ -85,13 +95,21 @@ export interface EvmWatcherOptions {
   readonly finalityMode?: "confirmations" | "finalized";
   /** Only this explicit configuration permits falling back from finalized evidence to depth. */
   readonly allowFinalityFallback?: boolean;
-  /** How far back to wind the cursor when a reorg is found below that depth. */
+  /** Expected shallow-reorg depth, included in diagnostic logs. */
   readonly reorgDepth: number;
   /** Blocks per `getLogs` call. Public endpoints reject wide ranges. */
   readonly logRange: number;
   readonly client: EvmClient;
   readonly db: Transactional;
   readonly logger: Logger;
+  /** Optional bounded collector for independently timed checkpoint and log reads. */
+  readonly telemetry?: EvmReadTelemetry;
+  readonly readTelemetry?: EvmReadTelemetry;
+  readonly provider?: EvmProviderCategory;
+  readonly providerCategory?: EvmProviderCategory;
+  readonly now?: () => number;
+  readonly clock?: () => number;
+  readonly nowMs?: () => number;
   /** Unique worker identity for expiring database lease ownership (#46). */
   readonly ownerId?: string;
   /** Lease TTL in milliseconds (#46). Defaults to 30_000. */
@@ -118,6 +136,9 @@ export class EvmWatcher {
   private activeDeploymentRevision = 1;
   private reorgs = 0;
   private pendingReorgRecovery = false;
+  private reorgRecoveryFrom: bigint | null = null;
+  private reorgRecoveryTarget: bigint | null = null;
+  private reorgRecoveryDetail: string | null = null;
   /** Set once the node has confirmed which chain it is. */
   private chainConfirmed = false;
   /** Signatures seen once and logged once. A router ahead of this build is not a log flood. */
@@ -125,6 +146,11 @@ export class EvmWatcher {
   private readonly ownerId: string;
   private readonly leaseTtlMs: number;
   private readonly recentPolicyChanges: EvmFinalityPolicyChange[] = [];
+  private readonly latencyTelemetry: EvmReadTelemetry;
+  private readonly client: EvmClient;
+  private readonly providerOption: EvmProviderCategory | undefined;
+  private readonly clock: (() => number) | undefined;
+  private readonly nowMs: (() => number) | undefined;
 
   constructor(private readonly options: EvmWatcherOptions) {
     this.ownerId = options.ownerId ?? randomUUID();
@@ -145,6 +171,17 @@ export class EvmWatcher {
       (!Number.isSafeInteger(options.deploymentRevision) || options.deploymentRevision < 1)
     )
       throw new RangeError("invalid EVM deployment revision");
+    const telemetry = options.telemetry ?? options.readTelemetry ?? new EvmReadTelemetry();
+    this.latencyTelemetry = telemetry;
+    this.providerOption = options.provider ?? options.providerCategory;
+    this.clock = options.now ?? options.clock;
+    this.nowMs = options.nowMs;
+    this.client = instrumentEvmClient(options.client, {
+      telemetry,
+      ...(this.providerOption === undefined ? {} : { provider: this.providerOption }),
+      ...(this.clock === undefined ? {} : { now: this.clock }),
+      ...(this.nowMs === undefined ? {} : { nowMs: this.nowMs }),
+    });
   }
 
   get name(): string {
@@ -157,6 +194,22 @@ export class EvmWatcher {
 
   get recoveryPending(): boolean {
     return this.pendingReorgRecovery;
+  }
+
+  get telemetry(): EvmReadTelemetry {
+    return this.latencyTelemetry;
+  }
+
+  get readTelemetry(): EvmReadTelemetry {
+    return this.latencyTelemetry;
+  }
+
+  telemetrySnapshot(): EvmProviderReadTelemetrySnapshot {
+    return this.latencyTelemetry.snapshot();
+  }
+
+  readTelemetrySnapshot(): EvmProviderReadTelemetrySnapshot {
+    return this.latencyTelemetry.snapshot();
   }
 
   get policy(): EvmFinalityPolicy {
@@ -186,7 +239,8 @@ export class EvmWatcher {
     limit = 100,
   ): Promise<{ written: number; ignored: number }> {
     throwIfAborted(signal);
-    const { db, client, chainKey, router } = this.options;
+    const { db, chainKey, router } = this.options;
+    const client = this.client;
     await this.confirmChain(signal);
     const evidence = await readQuarantinedEvmLogs(db, chainKey, router, limit);
     const head = await client.blockNumber(signal);
@@ -295,7 +349,8 @@ export class EvmWatcher {
     )
       throw new Error("backfill range exceeds the configured deployment or page bound");
     throwIfAborted(signal);
-    const { router, client, db, chainKey } = this.options;
+    const { router, db, chainKey } = this.options;
+    const client = this.client;
     await this.confirmChain(signal);
     const head = await client.blockNumber(signal);
     if (to > (await this.scanLimit(head, signal)).boundary)
@@ -304,6 +359,7 @@ export class EvmWatcher {
       client,
       { address: router, fromBlock: from, toBlock: to },
       signal,
+      this.logTiming(),
     );
     if (
       fetched.some(
@@ -379,16 +435,16 @@ export class EvmWatcher {
   /**
    * Readiness from cached state, never from a network call.
    *
-   * Degraded at worst and never down, the same ceiling the Stellar watcher has and for the same
-   * reason: `/ready` takes the worst report in the process, and one unreachable chain is not a
-   * reason to stop answering about the chains that are reachable.
+   * A pending reorg recovery is down because its materialized state is not safe to serve.
    */
   readiness(): ReadinessReport {
     if (this.pendingReorgRecovery)
       return {
         name: this.name,
-        state: "degraded",
-        detail: "reorg recovery has not committed; indexed progress is unverified",
+        state: "down",
+        detail:
+          this.reorgRecoveryDetail ??
+          "reorg recovery has not committed; indexed progress is unverified",
       };
     const progress = this.lastProgress;
     if (progress === null) {
@@ -422,8 +478,8 @@ export class EvmWatcher {
    * a watcher starting from a deployment block months back catches up without sleeping per range.
    */
   async tick(signal: AbortSignal): Promise<boolean> {
-    const { chainKey, chainId, router, db, logger, client, confirmations, reorgDepth } =
-      this.options;
+    const { chainKey, chainId, router, db, logger, confirmations, reorgDepth } = this.options;
+    const client = this.client;
     const leaseContract = router.toLowerCase();
 
     const lease = await acquireLease(db, {
@@ -457,14 +513,25 @@ export class EvmWatcher {
 
       let from = base + 1n;
       let reorgDetected = false;
-      const checkpointHash =
-        !fresh && stored !== null && stored.hash === null
-          ? await readEvmBlockCheckpointHash(
+      let checkpointHash: string | null = null;
+      if (!fresh && stored !== null && stored.hash === null) {
+        const position = stored.position;
+        checkpointHash = await observeEvmRead(
+          {
+            telemetry: this.latencyTelemetry,
+            kind: "checkpoint",
+            provider: "database",
+            ...(this.clock === undefined ? {} : { now: this.clock }),
+            ...(this.nowMs === undefined ? {} : { nowMs: this.nowMs }),
+          },
+          () =>
+            readEvmBlockCheckpointHash(
               db,
               { chainKey, contract: router, deploymentRevision: revision },
-              stored.position,
-            )
-          : null;
+              position,
+            ),
+        );
+      }
       const expectedHash = stored?.hash ?? checkpointHash;
       if (!fresh && stored !== null && expectedHash !== null) {
         const rewound = await this.checkForReorg(stored.position, expectedHash, signal);
@@ -489,11 +556,16 @@ export class EvmWatcher {
         return false;
       }
 
-      const to = min(from + BigInt(this.options.logRange) - 1n, confirmed);
+      const rangeEnd = min(from + BigInt(this.options.logRange) - 1n, confirmed);
+      const to =
+        this.reorgRecoveryTarget !== null && rangeEnd > this.reorgRecoveryTarget
+          ? this.reorgRecoveryTarget
+          : rangeEnd;
       const fetched = await fetchEvmLogsAdaptive(
         client,
         { address: router, fromBlock: from, toBlock: to },
         signal,
+        this.logTiming(),
       );
       if (
         fetched.some(
@@ -666,7 +738,17 @@ export class EvmWatcher {
       });
 
       if (reorgDetected) this.reorgs += 1;
-      this.pendingReorgRecovery = false;
+      if (this.reorgRecoveryTarget !== null && to < this.reorgRecoveryTarget) {
+        this.pendingReorgRecovery = true;
+        this.reorgRecoveryDetail =
+          `reorg recovery replayed through block ${to.toString()} of ` +
+          `${this.reorgRecoveryTarget.toString()} from ${this.reorgRecoveryFrom?.toString() ?? "unknown"}`;
+      } else {
+        this.pendingReorgRecovery = false;
+        this.reorgRecoveryFrom = null;
+        this.reorgRecoveryTarget = null;
+        this.reorgRecoveryDetail = null;
+      }
       if (policyChange !== null) {
         this.recentPolicyChanges.push(policyChange);
         if (this.recentPolicyChanges.length > MAX_POLICY_CHANGES_CACHED) {
@@ -718,6 +800,15 @@ export class EvmWatcher {
         await this.release().catch(() => undefined);
       }
     }
+  }
+
+  private logTiming(): EvmLogFetchTimingOptions {
+    return {
+      telemetry: this.latencyTelemetry,
+      ...(this.providerOption === undefined ? {} : { provider: this.providerOption }),
+      ...(this.clock === undefined ? {} : { now: this.clock }),
+      ...(this.nowMs === undefined ? {} : { nowMs: this.nowMs }),
+    };
   }
 
   private resolveDeployment(stored: Awaited<ReturnType<typeof readCursor>>): {
@@ -811,9 +902,9 @@ export class EvmWatcher {
       return { boundary: depth, kind: "confirmations", finalized: null };
     let finalized: { number: bigint; hash: Hex };
     try {
-      if (!this.options.client.finalizedBlock)
-        throw new Error("finalized block tags are unsupported");
-      finalized = await this.options.client.finalizedBlock(signal);
+      const finalizedBlock = this.client.finalizedBlock?.bind(this.client);
+      if (finalizedBlock === undefined) throw new Error("finalized block tags are unsupported");
+      finalized = await finalizedBlock(signal);
     } catch {
       throwIfAborted(signal);
       if (!this.options.allowFinalityFallback)
@@ -844,7 +935,7 @@ export class EvmWatcher {
    */
   private async confirmChain(signal: AbortSignal): Promise<void> {
     if (this.chainConfirmed) return;
-    const actual = await this.options.client.chainId(signal);
+    const actual = await this.client.chainId(signal);
     if (actual !== this.options.chainId) {
       throw new Error(
         `the endpoint for ${this.options.chainKey} reports chain id ${String(actual)} and the deployment record says ${String(this.options.chainId)}. ` +
@@ -857,10 +948,8 @@ export class EvmWatcher {
   /**
    * Confirm the cursor still sits on the block it was written for.
    *
-   * Returns the block to resume from when it does not, and null when nothing has changed. A
-   * mismatch here is not an ordinary reorg: it is one that reached past the confirmation depth
-   * this chain's registry entry claims is enough, which is worth saying out loud at error level
-   * rather than handling quietly.
+   * Returns the block to resume from when it does not, and null when nothing has changed. The
+   * retained checkpoints bound how far the watcher can verify and replay automatically.
    */
   private async checkForReorg(
     position: bigint,
@@ -868,14 +957,64 @@ export class EvmWatcher {
     signal: AbortSignal,
   ): Promise<bigint | null> {
     const { chainKey, logger, reorgDepth, confirmations } = this.options;
-    const blocks = await this.options.client.blocks([position], signal);
+    const blocks = await this.client.blocks([position], signal);
     const actual = blocks.get(position)?.hash ?? null;
 
     if (actual !== null && actual.toLowerCase() === expected.toLowerCase()) return null;
 
     this.pendingReorgRecovery = true;
-    const rewound = position - BigInt(reorgDepth) + 1n;
-    const from = rewound < this.options.startBlock ? this.options.startBlock : rewound;
+    this.reorgRecoveryTarget = position;
+    this.reorgRecoveryDetail =
+      `reorg detected at block ${position.toString()}; checking the bounded canonical history`;
+
+    const checkpoints = await readRecentEvmBlockCheckpoints(
+      this.options.db,
+      {
+        chainKey,
+        contract: this.options.router,
+        deploymentRevision: this.activeDeploymentRevision,
+      },
+      position,
+    );
+    const candidates = checkpoints.filter(
+      (checkpoint) => checkpoint.block >= this.options.startBlock,
+    );
+    const observed = candidates.length > 0
+      ? await this.client.blocks(candidates.map((checkpoint) => checkpoint.block), signal)
+      : new Map<bigint, { readonly hash: string }>();
+    const commonAncestor = candidates.find(
+      (checkpoint) =>
+        observed
+          .get(checkpoint.block)
+          ?.hash.toLowerCase() === checkpoint.hash.toLowerCase(),
+    );
+    const from = commonAncestor === undefined ? this.options.startBlock : commonAncestor.block + 1n;
+    const recoveryBlocks = position >= from ? position - from + 1n : 0n;
+
+    this.reorgRecoveryFrom = from;
+    if (recoveryBlocks > MAX_AUTOMATIC_REORG_RECOVERY_BLOCKS) {
+      this.reorgRecoveryDetail =
+        `reorg recovery range ${from.toString()}-${position.toString()} exceeds the ` +
+        `${MAX_AUTOMATIC_REORG_RECOVERY_BLOCKS.toString()}-block automatic limit; operator recovery required`;
+      logger.error(
+        {
+          chain: chainKey,
+          block: position.toString(),
+          expected,
+          actual,
+          recoveryFrom: from.toString(),
+          recoveryTo: position.toString(),
+          recoveryBlocks: recoveryBlocks.toString(),
+          maxAutomaticRecoveryBlocks: MAX_AUTOMATIC_REORG_RECOVERY_BLOCKS.toString(),
+        },
+        "deep EVM reorg exceeds bounded automatic recovery",
+      );
+      throw new Error(this.reorgRecoveryDetail);
+    }
+
+    this.reorgRecoveryDetail =
+      `reorg recovery replaying blocks ${from.toString()}-${position.toString()} ` +
+      `(${recoveryBlocks.toString()} blocks; limit ${MAX_AUTOMATIC_REORG_RECOVERY_BLOCKS.toString()})`;
     logger.error(
       {
         chain: chainKey,
@@ -883,11 +1022,13 @@ export class EvmWatcher {
         expected,
         actual,
         confirmations,
-        resumingFrom: from.toString(),
+        reorgDepth,
+        recoveryFrom: from.toString(),
+        recoveryTo: position.toString(),
+        recoveryBlocks: recoveryBlocks.toString(),
+        maxAutomaticRecoveryBlocks: MAX_AUTOMATIC_REORG_RECOVERY_BLOCKS.toString(),
       },
-      actual === null
-        ? "the block at the cursor is gone from this node, which is a reorg past the confirmation depth; winding back"
-        : "the block at the cursor has a different hash, which is a reorg past the confirmation depth; winding back",
+      "EVM reorg detected; replaying the bounded range from the last verified checkpoint",
     );
     return from;
   }

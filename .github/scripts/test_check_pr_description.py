@@ -43,6 +43,11 @@ class DescriptionTests(unittest.TestCase):
         self.assertTrue(checker.validate_description(VALID.replace("Preserve queued work after retries.", "TODO: explain change"), TEMPLATE))
         self.assertEqual(checker.validate_description(VALID.replace("Preserve queued work after retries.", "Remove the TODO marker after implementing durable retries."), TEMPLATE), [])
 
+    def test_issue_links_only_description_fails_even_when_issue_is_closed(self):
+        template = (Path(__file__).resolve().parents[1] / "pull_request_template.md").read_text()
+        body = "closes #410\ncloses #482\ncloses #496\ncloses #493\n"
+        self.assertTrue(checker.validate_description(body, template))
+
     def test_actual_repository_template_requires_contributor_answers(self):
         template = (Path(__file__).resolve().parents[1] / "pull_request_template.md").read_text()
         self.assertTrue(checker.validate_description(template, template))

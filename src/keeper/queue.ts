@@ -14,6 +14,7 @@ import type { Transactional } from "../db/pool.js";
 import { processClaimSettlement } from "./jobs/claims.js";
 import { processTtlBump } from "./jobs/ttl.js";
 import { reconcileKeeperCheckpointsBeforeRetry } from "./stellar.js";
+import { measureKeeperJob } from "./telemetry.js";
 import type { KeeperContext, KeeperJobName, KeeperJobResult } from "./types.js";
 
 export const KEEPER_QUEUE_NAME = "hyperion-keeper";
@@ -43,84 +44,121 @@ export async function startKeeperQueue(
 ): Promise<KeeperHandle> {
   const { config, logger } = ctx;
   const redis = createKeeperRedis(redisUrl);
-  await redis.connect();
+  let queue: Queue | undefined;
+  let worker: Worker<unknown, KeeperJobResult> | undefined;
+  let unsubscribePolicy: (() => void) | undefined;
 
-  const queue = new Queue(KEEPER_QUEUE_NAME, {
-    connection: redis,
-    defaultJobOptions: {
-      attempts: 1,
-      removeOnComplete: KEEPER_JOB_RETENTION.completed,
-      removeOnFail: KEEPER_JOB_RETENTION.failed,
-    },
-  });
+  try {
+    await redis.connect();
 
-  const worker = new Worker<unknown, KeeperJobResult, string>(
-    KEEPER_QUEUE_NAME,
-    async (job) => {
-      const processAtVersion = async (): Promise<KeeperJobResult> => {
-        const jobContext =
-          ctx.workerPolicy === undefined
-            ? ctx
-            : {
-                ...ctx,
-                config: ctx.workerPolicy.configuration(),
-              };
-        logger.info({ jobName: job.name, jobId: job.id }, "processing keeper job");
-        switch (job.name as KeeperJobName) {
-          case "ttl-bump": {
-            const result = await processTtlBump(jobContext, job.data as object);
-            return { kind: "ttl-bump", result };
+    // BullMQ shares this connection with the queue and duplicates it internally for the
+    // worker's blocking fetch. Keeping one caller-owned client makes shutdown release every
+    // Redis connection exactly once.
+    queue = new Queue(KEEPER_QUEUE_NAME, {
+      connection: redis,
+      defaultJobOptions: {
+        attempts: 1,
+        removeOnComplete: KEEPER_JOB_RETENTION.completed,
+        removeOnFail: KEEPER_JOB_RETENTION.failed,
+      },
+    });
+
+    worker = new Worker(
+      KEEPER_QUEUE_NAME,
+      async (job) => {
+        const processAtVersion = async (): Promise<KeeperJobResult> => {
+          const jobContext =
+            ctx.workerPolicy === undefined
+              ? ctx
+              : {
+                  ...ctx,
+                  config: ctx.workerPolicy.configuration(),
+                };
+          logger.info({ jobName: job.name, jobId: job.id }, "processing keeper job");
+          switch (job.name as KeeperJobName) {
+            case "ttl-bump": {
+              const result = await processTtlBump(jobContext, job.data as object);
+              return { kind: "ttl-bump", result };
+            }
+            case "claim-settlement": {
+              const result = await processClaimSettlement(jobContext, job.data as object);
+              return { kind: "claim-settlement", result };
+            }
+            default:
+              throw new Error(`unknown keeper job name: ${job.name}`);
           }
-          case "claim-settlement": {
-            const result = await processClaimSettlement(jobContext, job.data as object);
-            return { kind: "claim-settlement", result };
-          }
-          default:
-            throw new Error(`unknown keeper job name: ${job.name}`);
-        }
-      };
-      return ctx.workerPolicy?.run(processAtVersion) ?? processAtVersion();
-    },
-    {
-      connection: createKeeperRedis(redisUrl),
-      concurrency: config.keeper.concurrency,
-    },
-  );
-  const unsubscribePolicy = ctx.workerPolicy?.subscribe((policy) => {
-    worker.concurrency = policy.keeper.concurrency;
-  });
-
-  worker.on("completed", (job, result) => {
-    logger.info({ jobName: job.name, jobId: job.id, kind: result.kind }, "keeper job completed");
-  });
-
-  worker.on("failed", (job) => {
-    logger.error(
-      { jobName: job?.name, jobId: job?.id },
-      "keeper job failed; details omitted to protect configured credentials",
+        };
+        return measureKeeperJob(
+          job.name,
+          job.timestamp,
+          () => ctx.workerPolicy?.run(processAtVersion) ?? processAtVersion(),
+        );
+      },
+      {
+        connection: redis,
+        concurrency: config.keeper.concurrency,
+      },
     );
-  });
+    const currentWorker = worker;
+    unsubscribePolicy = ctx.workerPolicy?.subscribe((policy) => {
+      currentWorker.concurrency = policy.keeper.concurrency;
+    });
 
-  // Schedule repeatable jobs for the two Stellar tasks
-  const every = config.keeper.pollIntervalMs;
-  await queue.upsertJobScheduler("repeat:ttl-bump", { every }, { name: "ttl-bump" });
-  await queue.upsertJobScheduler(
-    "repeat:claim-settlement",
-    { every },
-    { name: "claim-settlement" },
-  );
-  await queue.removeJobScheduler("repeat:rail-second-step");
-  await queue.removeJobScheduler("repeat:gas-topup");
+    currentWorker.on("completed", (job, result) => {
+      logger.info({ jobName: job.name, jobId: job.id, kind: result.kind }, "keeper job completed");
+    });
 
+    currentWorker.on("failed", (job) => {
+      logger.error(
+        { jobName: job?.name, jobId: job?.id },
+        "keeper job failed; details omitted to protect configured credentials",
+      );
+    });
+
+    // Schedule repeatable jobs for the two Stellar tasks
+    const every = config.keeper.pollIntervalMs;
+    await queue.upsertJobScheduler("repeat:ttl-bump", { every }, { name: "ttl-bump" });
+    await queue.upsertJobScheduler(
+      "repeat:claim-settlement",
+      { every },
+      { name: "claim-settlement" },
+    );
+    await queue.removeJobScheduler("repeat:rail-second-step");
+    await queue.removeJobScheduler("repeat:gas-topup");
+  } catch (error) {
+    unsubscribePolicy?.();
+    await worker?.close().catch(() => undefined);
+    await queue?.close().catch(() => undefined);
+    redis.disconnect();
+    throw error;
+  }
+
+  const activeQueue = queue;
+  const activeWorker = worker;
+  let closing: Promise<void> | null = null;
   return {
-    queue,
-    worker,
+    queue: activeQueue,
+    worker: activeWorker,
     redis,
-    close: async () => {
-      unsubscribePolicy?.();
-      await worker.close();
-      await queue.close();
-      redis.disconnect();
+    close: () => {
+      closing ??= (async () => {
+        unsubscribePolicy?.();
+        let firstError: unknown;
+        for (const release of [() => activeWorker.close(), () => activeQueue.close()]) {
+          try {
+            await release();
+          } catch (error) {
+            firstError ??= error;
+          }
+        }
+        redis.disconnect();
+        if (firstError !== undefined) {
+          throw firstError instanceof Error
+            ? firstError
+            : new Error("keeper resource cleanup failed");
+        }
+      })();
+      return closing;
     },
   };
 }

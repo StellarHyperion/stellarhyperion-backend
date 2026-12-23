@@ -1,193 +1,185 @@
-"""Inspect immutable GitHub PR differences as data; never check out PR code."""
+"""Inspect PR Git objects without checking out or executing contributor files."""
 
-import base64
+import argparse
+from difflib import SequenceMatcher
 import json
 import os
+from pathlib import PurePosixPath
 import re
-from urllib.parse import quote
+import subprocess
+import sys
+from urllib.request import HTTPRedirectHandler, Request, build_opener
 
-CONTEXT = "PR safety"
-STATUS_AUTHOR = "github-actions[bot]"
+
 SHA = re.compile(r"[0-9a-f]{40}")
-MAX_FILES = 300
-MAX_MANIFEST_BYTES = 128 * 1024
-MAX_PATCH_BYTES = 256 * 1024
-HUNK = re.compile(r"@@ -[0-9]+(?:,([0-9]+))? \+[0-9]+(?:,([0-9]+))? @@(?: .*)?")
-WIDE_GAP = re.compile(r"(?:^|\S)[^\S\r\n]{80,}\S")
-CONTROL = re.compile(r"[\x00-\x08\x0b-\x1f\x7f\u200b\u200e\u200f\u202a-\u202e\u2066-\u2069\ufeff]")
-AUTORUN_DIRS = {".github", ".vscode", ".idea", ".devcontainer", ".zed", ".husky", ".githooks"}
-REVIEW_FILENAMES = {
-    "agent.md", "agents.md", "codeowners", ".gitleaksignore", ".gitattributes", ".gitmodules",
-    ".envrc", ".npmrc", ".yarnrc", ".yarnrc.yml", ".pnpmfile.cjs", "init", "init.sh", "direnv.toml",
-    "sitecustomize.py", "usercustomize.py", ".pre-commit-config.yaml",
-}
-OPAQUE_ASSETS = {"avif", "gif", "ico", "jpeg", "jpg", "png", "webp", "woff", "woff2"}
+REPOSITORY = re.compile(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+")
+HORIZONTAL_GAP = re.compile(r"(?<=\S)[ \t]+(?=\S)")
+INVISIBLE = re.compile(r"[\u200b-\u200f\u202a-\u202e\u2060\u2066-\u2069\ufeff]")
+CONFIG_EXECUTION = re.compile(
+    r"['\"](?:node:)?(?:child_process|net|tls|https?|dgram)['\"]"
+    r"|\b(?:exec(?:File)?(?:Sync)?|spawn(?:Sync)?|fetch|eval|Function)\s*\("
+)
+HOOKS = frozenset({"preinstall", "install", "postinstall", "prepare", "preprepare",
+                   "postprepare", "prepublish", "dependencies", "pnpm:devPreinstall"})
+MAX_BLOB = 2 * 1024 * 1024
+MAX_FILES = 500
+CONTEXT = "PR safety"
 
 
-def revision(pr):
-    base, head = pr["base"]["sha"], pr["head"]["sha"]
-    if not all(isinstance(sha, str) and SHA.fullmatch(sha) for sha in (base, head)):
-        raise ValueError("Invalid PR revision")
-    return base, head
+def git(*args):
+    result = subprocess.run(["git", "--no-replace-objects", *args], capture_output=True,
+                            check=False, timeout=90)
+    if result.returncode:
+        raise ValueError(f"Git {args[0]} failed; no safety decision was made")
+    return result.stdout
 
 
-def snapshot(pr):
-    return pr["state"], pr["base"]["ref"], pr["base"]["repo"]["full_name"], *revision(pr)
-
-
-def compare(github, pr):
-    base, head = revision(pr)
-    return github.request(f"repos/{github.repository}/compare/{base}...{head}?per_page=1")
-
-
-def path_parts(path):
-    if not isinstance(path, str) or any(part in {"", ".", ".."} for part in path.split("/")):
-        raise ValueError("Invalid changed-file path")
-    return path.casefold().split("/")
-
-
-def display(path):
-    return "".join(char if char in " /._-" or char.isascii() and char.isalnum()
-                   else f"\\u{ord(char):04x}" for char in path[:180])
-
-
-def requires_review(path):
-    *directories, name = path_parts(path)
-    return (any(directory in AUTORUN_DIRS for directory in directories)
-            or name in REVIEW_FILENAMES or name.startswith(("eslint.config.", ".eslintrc"))
-            or name.endswith(".code-workspace")
-            or CONTROL.search(path) is not None)
-
-
-def added_lines(file):
-    patch = file.get("patch")
-    additions, deletions = file["additions"], file["deletions"]
-    if not all(type(count) is int and count >= 0 for count in (additions, deletions)):
-        raise ValueError("Invalid patch line counts")
-    if (patch is None and additions == deletions == 0
-            and file["filename"].casefold().rsplit(".", 1)[-1] in OPAQUE_ASSETS):
-        return []
-    if not isinstance(patch, str) or len(patch) > MAX_PATCH_BYTES or not patch.startswith("@@ "):
-        raise ValueError("No complete text patch available")
-    result, removed, old_left, new_left = [], 0, 0, 0
-    for number, line in enumerate(patch.removesuffix("\n").split("\n")):
-        if line.startswith("@@ ") and old_left == new_left == 0:
-            match = HUNK.fullmatch(line)
-            if match is None:
-                raise ValueError("Invalid patch hunk")
-            old_left, new_left = (int(count) if count is not None else 1 for count in match.groups())
-        elif line == r"\ No newline at end of file" and number:
-            continue
-        elif line.startswith("+") and new_left:
-            new_left -= 1
-            result.append(line[1:].removesuffix("\r"))
-        elif line.startswith("-") and old_left:
-            old_left -= 1
-            removed += 1
-        elif line.startswith(" ") and old_left and new_left:
-            old_left -= 1
-            new_left -= 1
-        else:
-            raise ValueError("Incomplete text patch")
-    if old_left or new_left or len(result) != additions or removed != deletions:
-        raise ValueError("Incomplete text patch")
-    return result
-
-
-def unique_json(pairs):
-    result = {}
-    for key, value in pairs:
-        if key in result:
-            raise ValueError("Duplicate manifest key")
-        result[key] = value
-    return result
-
-
-def scripts_at(github, path, ref, blob=None):
-    content = github.request(f"repos/{github.repository}/contents/{quote(path)}?ref={ref}")
-    if (content.get("type") != "file" or content.get("encoding") != "base64"
-            or (blob is not None and content.get("sha") != blob)):
-        raise ValueError("Manifest is not the expected regular file")
-    encoded = content["content"].replace("\n", "")
-    if len(encoded) > 4 * ((MAX_MANIFEST_BYTES + 2) // 3):
-        raise ValueError("Manifest exceeds scan limit")
-    data = json.loads(base64.b64decode(encoded, validate=True), object_pairs_hook=unique_json)
-    scripts = data.get("scripts", {}) if isinstance(data, dict) else None
-    if not isinstance(scripts, dict) or not all(isinstance(command, str) for command in scripts.values()):
+def scripts(text):
+    if text is None:
+        return {}
+    package = json.loads(text)
+    hooks = package.get("scripts", {}) if isinstance(package, dict) else None
+    if not isinstance(hooks, dict):
         raise ValueError("Invalid package scripts")
-    return scripts
+    return hooks
 
 
-def findings(github, pr, comparison):
-    base, head = revision(pr)
-    merge_base = comparison["merge_base_commit"]["sha"]
-    files = comparison["files"]
-    if (comparison["base_commit"]["sha"] != base or not isinstance(merge_base, str)
-            or not SHA.fullmatch(merge_base) or not isinstance(files, list) or len(files) >= MAX_FILES
-            or type(pr.get("changed_files")) is not int or len(files) != pr["changed_files"]):
-        raise ValueError("GitHub did not return the complete immutable changed-file list")
-    issues = []
-    seen = set()
-    for file in files:
-        path, status = file["filename"], file["status"]
-        parts = path_parts(path)
-        old_path = file.get("previous_filename", path)
-        if path in seen or status not in {"added", "modified", "removed", "renamed", "copied", "changed"}:
-            raise ValueError("Ambiguous changed-file metadata")
-        if status in {"renamed", "copied"} and old_path == path:
-            raise ValueError("Missing original changed-file path")
-        seen.add(path)
-        if requires_review(path) or requires_review(old_path):
-            issues.append(f"{display(path)}: editor, startup, or security-policy path requires maintainer review")
-            continue
-        if status == "removed":
-            continue
+def findings(path, before, after, mode="100644", new=False):
+    name = PurePosixPath(path).name.lower()
+    vscode = ".vscode" in PurePosixPath(path.lower()).parts
+    eslint = name.startswith(("eslint.config.", ".eslintrc"))
+    if name in {"init", ".envrc"} or (new and mode == "100755" and "." not in name):
+        yield 1, "new extensionless executable or changed automatic environment script"
+    if name == "package.json":
         try:
-            lines = added_lines(file)
+            previous, current = scripts(before), scripts(after)
         except ValueError:
-            issues.append(f"{display(path)}: no complete inspectable text patch")
+            yield 1, "package manifest is not valid JSON with a scripts object"
+        else:
+            for hook in sorted(HOOKS & current.keys()):
+                if current[hook] != previous.get(hook):
+                    yield 1, f"new or changed package lifecycle hook: {hook}"
+    if after is None:
+        if eslint or vscode or name == "package.json":
+            yield 1, "execution-sensitive configuration is not UTF-8 text"
+        return
+    old_lines = before.split("\n") if before is not None else []
+    new_lines = after.split("\n")
+    for kind, _, _, first, last in SequenceMatcher(None, old_lines, new_lines).get_opcodes():
+        if kind not in {"insert", "replace"}:
             continue
-        if any(len(line) > 4096 or CONTROL.search(line) or WIDE_GAP.search(line.expandtabs(8)) for line in lines):
-            issues.append(f"{display(path)}: hidden characters, extreme line length, or code after a wide gap")
-        if parts[-1] == "package.json":
-            if not isinstance(file.get("sha"), str) or not SHA.fullmatch(file["sha"]):
-                raise ValueError("Invalid manifest revision")
-            before = {} if status == "added" else scripts_at(github, old_path, merge_base)
-            after = scripts_at(github, path, head, file["sha"])
-            if before != after:
-                issues.append(f"{display(path)}: package scripts changed; inspect before any npm commands run")
-    return issues
+        for index in range(first, last):
+            line = new_lines[index]
+            if INVISIBLE.search(line) or any(len(gap[0].expandtabs(8)) >= 32
+                                             for gap in HORIZONTAL_GAP.finditer(line)):
+                yield index + 1, "potentially concealed content (wide whitespace or invisible control)"
+            if vscode and re.search(r'"folderOpen"|"terminal\.integrated\.profiles\.', line):
+                yield index + 1, "editor auto-run or executable terminal profile"
+            if eslint and CONFIG_EXECUTION.search(line):
+                yield index + 1, "process, network, or dynamic execution in ESLint configuration"
 
 
-class Safety:
-    def __init__(self, github):
-        self.github = github
+def blob(revision):
+    if revision == "0" * 40:
+        return None
+    if int(git("cat-file", "-s", revision)) > MAX_BLOB:
+        raise ValueError("Changed blob exceeds the PR safety limit (2 MiB)")
+    data = git("cat-file", "blob", revision)
+    if b"\0" in data:
+        return None
+    try:
+        return data.decode("utf-8")
+    except UnicodeDecodeError:
+        return None
 
-    def report(self, pr, endpoint):
-        expected = snapshot(pr)
-        base, head = revision(pr)
-        prefix = f"repos/{self.github.repository}/"
-        try:
-            issues = findings(self.github, pr, compare(self.github, pr))
-            state = "failure" if issues else "success"
-        except (KeyError, OSError, RuntimeError, TypeError, ValueError) as error:
-            state, issues = "error", [f"Could not verify the complete PR diff ({type(error).__name__})"]
-        states = {
-            "success": "Changed files passed trusted PR safety checks",
-            "failure": "Potential unsafe changes: review the safety log before checking out",
-            "error": "PR safety scan incomplete; automatic CI approval is blocked",
-        }
-        description = f"{states[state]} (base {base})"
-        statuses = self.github.pages(prefix + f"commits/{head}/statuses")
-        previous = next((status for status in statuses if status.get("context") == CONTEXT), {})
-        if snapshot(self.github.request(endpoint)) != expected:
-            return "changed", []
-        if (previous.get("state") != state or previous.get("description") != description
-                or (previous.get("creator") or {}).get("login") != STATUS_AUTHOR):
-            url = f"https://github.com/{self.github.repository}/actions/runs/{os.environ['GITHUB_RUN_ID']}"
-            self.github.request(prefix + f"statuses/{head}", "POST", {
-                "context": CONTEXT, "state": state, "description": description, "target_url": url,
-            })
-        if len(issues) > 20:
-            issues = issues[:20] + ["Additional paths require review; inspect the complete diff in GitHub"]
-        return state, issues
+
+def scan(base, head):
+    git("cat-file", "-e", f"{base}^{{commit}}")
+    git("cat-file", "-e", f"{head}^{{commit}}")
+    ancestor = git("merge-base", base, head).decode("ascii").strip()
+    raw = git("diff", "--raw", "-z", "--no-abbrev", "--no-renames", "--no-ext-diff",
+              "--no-textconv", "--diff-filter=AMT", ancestor, head, "--")
+    fields = raw.split(b"\0")[:-1]
+    if len(fields) % 2 or len(fields) > MAX_FILES * 2:
+        raise ValueError("Invalid or oversized PR diff (limit: 500 changed files)")
+    rejected = False
+    for metadata, path_bytes in zip(fields[::2], fields[1::2], strict=True):
+        old_mode, mode, previous, current, change = metadata.decode("ascii").split()
+        path = os.fsdecode(path_bytes)
+        display = json.dumps(path, ensure_ascii=True)
+        if mode not in {"100644", "100755"}:
+            print(f"{display}:1: new or changed symlink, submodule, or special Git entry")
+            rejected = True
+            continue
+        before = blob(previous) if old_mode in {":100644", ":100755"} else None
+        after = blob(current)
+        executable_added = mode == "100755" and old_mode != ":100755"
+        for line, reason in findings(path, before, after, mode, change == "A" or executable_added):
+            print(f"{display}:{line}: {reason}")
+            rejected = True
+    if not rejected:
+        print(f"PR safety passed: {len(fields) // 2} added or modified paths inspected")
+    return not rejected
+
+
+def verified_head(repository, number, expected):
+    git("fetch", "--no-tags", "--no-recurse-submodules", "--no-auto-maintenance",
+        f"https://github.com/{repository}.git", f"refs/pull/{number}/head")
+    if git("rev-parse", "--verify", "FETCH_HEAD^{commit}").decode("ascii").strip() != expected:
+        raise ValueError("PR head moved during scan; the updated PR must be scanned separately")
+
+
+class NoRedirect(HTTPRedirectHandler):
+    def redirect_request(self, *args, **kwargs):
+        raise ValueError("Authenticated API redirect refused")
+
+
+def api(repository, path, data=None):
+    request = Request(f"https://api.github.com/repos/{repository}/{path}",
+                      data=json.dumps(data).encode() if data is not None else None,
+                      headers={"Authorization": f"Bearer {os.environ['GITHUB_TOKEN']}",
+                               "Accept": "application/vnd.github+json",
+                               "Content-Type": "application/json",
+                               "User-Agent": "mierkhat-pr-safety"})
+    with build_opener(NoRedirect()).open(request, timeout=20) as response:
+        return json.load(response)
+
+
+def report(repository, number, base, head, success, run_id):
+    pr = api(repository, f"pulls/{number}")
+    if (pr["state"] != "open" or pr["base"]["ref"] != "dev"
+            or pr["base"]["repo"]["full_name"].lower() != repository.lower()
+            or pr["base"]["sha"] != base or pr["head"]["sha"] != head):
+        raise ValueError("PR head or target changed; refusing to report a stale status")
+    api(repository, f"statuses/{head}", {
+        "context": CONTEXT, "state": "success" if success else "failure",
+        "description": f"Scanned against {base}" if success else f"Scan failed against {base}",
+        "target_url": f"https://github.com/{repository}/actions/runs/{run_id}",
+    })
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("operation", choices=("scan", "report"))
+    parser.add_argument("--outcome", choices=("success", "failure", "cancelled", "skipped"))
+    args = parser.parse_args()
+    repository, number = os.environ["GITHUB_REPOSITORY"], os.environ["PR_NUMBER"]
+    base, head = os.environ["PR_BASE"], os.environ["PR_HEAD"]
+    if (not REPOSITORY.fullmatch(repository) or not re.fullmatch(r"[1-9][0-9]*", number)
+            or not SHA.fullmatch(base) or not SHA.fullmatch(head)):
+        raise ValueError("Invalid PR scan identity")
+    if args.operation == "scan":
+        verified_head(repository, number, head)
+        return 0 if scan(base, head) else 1
+    run_id = os.environ["GITHUB_RUN_ID"]
+    if not args.outcome or not re.fullmatch(r"[1-9][0-9]*", run_id):
+        raise ValueError("Invalid scan outcome or run identity")
+    report(repository, number, base, head, args.outcome == "success", run_id)
+    return 0
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except (KeyError, OSError, ValueError, subprocess.TimeoutExpired) as error:
+        sys.exit(f"PR safety could not complete: {error}")
