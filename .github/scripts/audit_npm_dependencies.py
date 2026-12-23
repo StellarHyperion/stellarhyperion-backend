@@ -16,7 +16,7 @@ import urllib.request
 from pathlib import Path
 
 
-SEVERITIES = {"info": 0, "low": 1, "moderate": 2, "high": 3, "critical": 4}
+SEVERITIES = {"info": 0, "low": 1, "moderate": 2, "medium": 2, "high": 3, "critical": 4}
 ADVISORY_URL = re.compile(r"https://github\.com/advisories/(GHSA-[a-z0-9]{4}-[a-z0-9]{4}-[a-z0-9]{4})")
 
 
