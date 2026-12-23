@@ -810,11 +810,8 @@ export function registerTransferRoutes(app: FastifyInstance, deps: ServerDeps): 
     let closed = false;
     let polling = false;
     let disconnectReason:
-      | "ordinary_close"
-      | "planned_shutdown"
-      | "backpressure_timeout"
-      | "invalid_cursor"
-      | null = null;
+      "ordinary_close" | "planned_shutdown" | "backpressure_timeout" | "invalid_cursor" | null =
+      null;
     let pollTimer: ReturnType<typeof setInterval> | null = null;
     let heartbeatTimer: ReturnType<typeof setInterval> | null = null;
     let unregisterActive: (() => void) | null = null;
