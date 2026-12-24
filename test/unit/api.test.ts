@@ -147,6 +147,32 @@ describe("REST API endpoints", () => {
     await app.close();
   });
 
+  it("#408 admits Last-Event-ID in cross-origin stream preflights so SSE clients can resume", async () => {
+    const app = buildServer({
+      config,
+      logger,
+      db: new MockDb({}) as unknown as Database,
+      readiness: [],
+    });
+
+    const preflight = await app.inject({
+      method: "OPTIONS",
+      url: "/v1/transfers/1/stream",
+      headers: {
+        origin: "https://consumer.example",
+        "access-control-request-method": "GET",
+        "access-control-request-headers": "last-event-id",
+      },
+    });
+    expect(preflight.statusCode).toBe(204);
+    expect(preflight.headers["access-control-allow-origin"]).toBe("*");
+    expect(preflight.headers["access-control-allow-headers"]).toMatch(
+      /(?:^|,\s*)Last-Event-ID(?:,|$)/i,
+    );
+
+    await app.close();
+  });
+
   it("preserves legacy route error and adds the stable validation category", async () => {
     const app = buildServer({
       config,
