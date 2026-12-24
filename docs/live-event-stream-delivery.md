@@ -20,8 +20,10 @@ From `src/http/server.ts`:
 
 - `Access-Control-Allow-Origin: *` is returned on all responses, with no
   `Access-Control-Allow-Credentials: true` header.
-- `Access-Control-Allow-Headers` permits `Accept`, `Content-Type`, `If-None-Match`, and
-  `X-API-Schema-Version`.
+- `Access-Control-Allow-Headers` permits `Accept`, `Content-Type`, `If-None-Match`,
+  `X-API-Schema-Version`, and `Last-Event-ID`. The last one lets a cross-origin `fetch` client
+  resume a stream after reconnecting: the browser preflights the request, and without this header
+  the reconnect fails before the stream opens.
 - `Access-Control-Expose-Headers` exposes `ETag`, `Cache-Control`, `X-API-Schema-Version`, and
   `Retry-After`.
 
