@@ -880,6 +880,97 @@ describe("REST API endpoints", () => {
     expect(apiRes.json().id).toBe("10");
   });
 
+  it("#405 evaluates multi-value If-None-Match on transfer details per the validator contract", async () => {
+    const db = new MockDb({
+      outbound_transfer: [
+        {
+          id: "10",
+          origin_chain: "sepolia",
+          route: 0,
+          nonce: "42",
+          sender: "0x1111",
+          token: "0x2222",
+          gross_amount: "1000",
+          fee: "10",
+          net_amount: "990",
+          destination_chain: "stellar-testnet",
+          destination: "GBB...",
+          rail_ref: null,
+          origin_block: "100",
+          origin_tx: "0xabc",
+          observed_at: new Date("2026-10-07T12:00:00Z"),
+          attestation_status: "attested",
+          rail_status: "complete",
+          rail_reference: "iris-42",
+          attested_at: new Date("2026-10-07T12:01:00Z"),
+          last_error: null,
+          inbound_delivered: false,
+          destination_block: null,
+          destination_tx: null,
+          delivered_at: null,
+          claim_id: null,
+          claim_settled: false,
+        },
+      ],
+    });
+    const app = buildServer({
+      config,
+      logger,
+      db: db as unknown as Database,
+      readiness: [],
+    });
+    const url = "/v1/transfers/10";
+
+    const initial = await app.inject({ method: "GET", url });
+    expect(initial.statusCode).toBe(200);
+    const etag = initial.headers.etag!;
+    expect(etag).toMatch(/^"transfer-v1(\.1)?-/);
+
+    // Nonmatching entries only: the full representation is returned with its validators.
+    const nonMatching = await app.inject({
+      method: "GET",
+      url,
+      headers: { "if-none-match": `"stale-one", W/"stale-two"` },
+    });
+    expect(nonMatching.statusCode).toBe(200);
+    expect(nonMatching.json().id).toBe("10");
+    expect(nonMatching.headers.etag).toBe(etag);
+
+    // A matching entry later in a multi-value list yields 304 with validators and no body.
+    const matchingInList = await app.inject({
+      method: "GET",
+      url,
+      headers: { "if-none-match": `"stale-one", ${etag}` },
+    });
+    expect(matchingInList.statusCode).toBe(304);
+    expect(matchingInList.payload).toBe("");
+    expect(matchingInList.headers.etag).toBe(etag);
+    expect(matchingInList.headers["cache-control"]).toBe(
+      "private, no-cache, max-age=0, must-revalidate",
+    );
+
+    // A weak-prefixed match in a list also counts as a match.
+    const weakMatch = await app.inject({
+      method: "GET",
+      url,
+      headers: { "if-none-match": `W/${etag}, "other"` },
+    });
+    expect(weakMatch.statusCode).toBe(304);
+    expect(weakMatch.payload).toBe("");
+
+    // The wildcard matches any current representation.
+    const wildcard = await app.inject({
+      method: "GET",
+      url,
+      headers: { "if-none-match": "*" },
+    });
+    expect(wildcard.statusCode).toBe(304);
+    expect(wildcard.payload).toBe("");
+    expect(wildcard.headers.etag).toBe(etag);
+
+    await app.close();
+  });
+
   it("serves standard SSE formatted stream and completes for finalized transfer", async () => {
     const db = new MockDb({
       outbound_transfer: [
