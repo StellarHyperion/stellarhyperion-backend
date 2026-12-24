@@ -9,12 +9,12 @@ that can signal a change, and its resync rules.
 
 ## Endpoints involved
 
-| Endpoint                                | Cache behavior                                                                 | Used for                                        |
-| --------------------------------------- | ------------------------------------------------------------------------------ | ----------------------------------------------- |
-| `GET /v1/transfers/:id`                 | `Cache-Control: private, no-cache, max-age=0, must-revalidate`, with an `ETag` | Canonical state of one transfer                 |
-| `GET /v1/transfers/:originChain/:nonce` | Same as above                                                                  | Canonical state when you know the nonce         |
-| `GET /v1/transfers?…` (list)            | `Cache-Control: no-store`                                                      | Browsing; rows may lag the detail               |
-| `GET /v1/transfers/:id/stream`          | Server-sent events                                                             | Change notifications while a transfer is active |
+| Endpoint | Cache behavior | Used for |
+| --- | --- | --- |
+| `GET /v1/transfers/:id` | `Cache-Control: private, no-cache, max-age=0, must-revalidate`, with an `ETag` | Canonical state of one transfer |
+| `GET /v1/transfers/:originChain/:nonce` | Same as above | Canonical state when you know the nonce |
+| `GET /v1/transfers?…` (list) | `Cache-Control: no-store` | Browsing; rows may lag the detail |
+| `GET /v1/transfers/:id/stream` | Server-sent events | Change notifications while a transfer is active |
 
 The detail response is revalidated on every use because it is marked `no-cache`. A client that sends
 `If-None-Match` with the stored `ETag` receives either `200` with a new body and `ETag`, or `304`
