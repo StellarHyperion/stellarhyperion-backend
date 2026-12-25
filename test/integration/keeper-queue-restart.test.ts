@@ -38,14 +38,23 @@ describeRedis("keeper queue lifecycle on Redis", () => {
     const db = new RecordingDb();
     const { logger } = capturingLogger();
     const first = await startKeeperQueue({ config, db, logger }, redisUrl ?? "");
-    const delayedId = (await first.queue.getDelayed())[0]?.id;
-    expect(delayedId).toBeDefined();
-    await first.close();
-
-    const second = await startKeeperQueue({ config, db, logger }, redisUrl ?? "");
+    let delayedId: string | undefined;
     try {
-      const delayed = await second.queue.getDelayed();
-      expect(delayed.map((job) => job.id)).toContain(delayedId);
+      await expect
+        .poll(async () => {
+          const delayed = await first.queue.getDelayed();
+          delayedId = delayed.find((job) => job.name === "ttl-bump")?.id;
+          return delayedId;
+        })
+        .toBeDefined();
+    } finally {
+      await first.close();
+    }
+
+    const restartedDb = new RecordingDb();
+    const restartedLogger = capturingLogger().logger;
+    const second = await startKeeperQueue({ config, db: restartedDb, logger: restartedLogger }, redisUrl ?? "");
+    try {
       const schedulers = await second.queue.getJobSchedulers();
       expect(schedulers.map((scheduler) => scheduler.key)).toEqual(
         expect.arrayContaining(["repeat:ttl-bump", "repeat:claim-settlement"]),
@@ -53,7 +62,7 @@ describeRedis("keeper queue lifecycle on Redis", () => {
 
       const pending = await second.queue.getJob(delayedId ?? "");
       if (pending === undefined) throw new Error("delayed keeper job missing after restart");
-      await second.queue.promote(pending.id ?? "");
+      await pending.promote();
       await second.worker.waitUntilReady();
       await expect
         .poll(async () => (await second.queue.getJob(pending.id ?? ""))?.getState())
@@ -62,7 +71,7 @@ describeRedis("keeper queue lifecycle on Redis", () => {
       const completed = await second.queue.getCompleted();
       expect(completed.filter((job) => job.id === pending.id)).toHaveLength(1);
       expect(
-        db.keeperSubmissions.filter((submission) => submission.jobName === "ttl-bump"),
+        restartedDb.keeperSubmissions.filter((submission) => submission.jobName === "ttl-bump"),
       ).toHaveLength(1);
       expect(await second.queue.getFailedCount()).toBe(0);
     } finally {
