@@ -13,6 +13,7 @@ Indexes Hyperion contract events, serves public transfer/claim history, polls ra
 - Added independent destination-receipt verification for paid ITS and CCTP, including recipient, token identity, amount, finality and confirmations. API history exposes the actual destination payout and its precision.
 - Published the API with persistent managed PostgreSQL and a scheduled catch-up indexer, and added signer-backed Stellar maintenance for optional keeper deployments. Compatible dependency patches resolved the reported HTTP redirect and test-tooling advisories.
 - [EVM backfill resource sizing](docs/evm-backfill-resource-sizing.md) describes density-based bandwidth/write estimates, safe batch sizing, progress indicators and exit-state interpretation.
+- [PostgreSQL maintenance windows and rollback decisions](docs/postgresql-maintenance.md) provides an operator template and a completed statistics-only example.
 
 ## Run
 
@@ -153,6 +154,23 @@ Each warm invocation pings the database before handing off its HTTP request. Ini
 The cache belongs to one execution environment; separate serverless instances each have their own two-connection budget. `closeApp()` provides an explicit restart boundary for the harness and drains pending initialization before disposal. No platform shutdown callback is assumed. Run `npm run test -- test/unit/serverless-lifecycle.test.ts` for overlap/failure fixtures and, after migrating a dedicated local `TEST_DATABASE_URL`, `npm run test -- test/integration/serverless-lifecycle.test.ts` for repeated restart, pool limits, real read-only grants and terminated-idle-connection recovery.
 
 Background processes must be disabled in serverless functions: `INDEXER_ENABLED=false`, `RAILS_ENABLED=false`, and `KEEPER_ENABLED=false`. Furthermore, database credentials must use `HYPERION_DATABASE_ROLE=read-only`. Configure the function with `API_DATABASE_URL` (see [Separate database credentials](#separate-database-credentials)); it then needs no `DATABASE_URL` at all.
+
+### PostgreSQL connection-budget sizing
+
+Postgres capacity is sized from maximum pools, not observed idle connections. The
+checked-in fixture in `test/fixtures/connection-budgets.json` publishes executable
+examples for serverless and continuous deployments:
+
+- **Serverless:** 10 function instances, each with one API pool capped at 2 open
+  connections, gives a maximum of `10 x 2 = 20`. Its stated database budget is 20.
+- **Continuous:** one process with separate 10-connection writer and API pools gives
+  a maximum of `10 + 10 = 20`. Its stated database budget is 20.
+
+Run `npm run db:connection-budget` to derive and print those maximums. It exits
+nonzero if an example exceeds its stated budget or if it exceeds the fixture's total
+database budget. CI executes the same fixture check, so changes to pool counts,
+instance counts or published limits cannot silently widen the database connection
+budget.
 
 ## What establishes status
 
