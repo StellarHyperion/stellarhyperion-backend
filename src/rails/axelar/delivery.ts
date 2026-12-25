@@ -12,6 +12,7 @@ import {
   CHAINS,
   RAIL_CONTRACTS,
   RouteKind,
+  chainsFor,
   isChainKey,
   isEvmChain,
   toHex,
@@ -106,8 +107,10 @@ export async function revalidateItsDeliveryProofs(
   let orphaned = 0;
   for (const row of rows) {
     options.signal?.throwIfAborted();
-    const chain = text(row, "destination_chain");
+    const rawChain = text(row, "destination_chain");
+    const chain = resolveAxelarChainKey(rawChain, config.network);
     if (
+      chain === null ||
       !isChainKey(chain) ||
       !isDestinationVerificationChain(chain) ||
       !isEvmChain(CHAINS[chain]) ||
@@ -201,6 +204,22 @@ export async function revalidateItsDeliveryProofs(
 
 function canonicalityClient(url: string, signal?: AbortSignal): AxelarCanonicalityClient {
   return destinationVerificationViemClient(url, signal);
+}
+
+function normalizeAxelarChainAlias(value: string): string {
+  return value.trim().toLowerCase();
+}
+
+export function resolveAxelarChainKey(value: string, network: AppConfig["network"]) {
+  const normalized = normalizeAxelarChainAlias(value);
+  if (normalized.length === 0) return null;
+  for (const chain of chainsFor(network)) {
+    const aliases = [chain.key, chain.axelarName];
+    if (aliases.some((alias) => alias && normalizeAxelarChainAlias(alias) === normalized))
+      return chain.key;
+  }
+  // Unknown aliases are unsupported; never fall back to another configured route/network.
+  return null;
 }
 
 // The rail API supplies a candidate receipt. Only matching confirmed chain events establish delivery.
