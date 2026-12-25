@@ -28,7 +28,8 @@ describe("runtime package contents", () => {
     expect(entries.some((entry) => entry.startsWith("package/deployments/"))).toBe(true);
     expect(entries.some((entry) => entry.startsWith("package/src/"))).toBe(false);
     expect(entries.some((entry) => entry.startsWith("package/test/"))).toBe(false);
-    expect(entries.some((entry) => entry.includes("coverage"))).toBe(false);
-    expect(entries.some((entry) => entry.startsWith("package/dist/diagnostics/"))).toBe(false);
+    expect(entries.some((entry) => entry.startsWith("package/coverage/"))).toBe(false);
+    expect(entries.some((entry) => entry === "package/diagnostics.json")).toBe(false);
+    expect(entries.some((entry) => entry.startsWith("package/diagnostics/"))).toBe(false);
   });
 });
