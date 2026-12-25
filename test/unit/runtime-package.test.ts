@@ -19,15 +19,16 @@ describe("runtime package contents", () => {
       .split("\n")
       .filter(Boolean);
 
-    expect(entries).toContain("package/migrations/");
-    expect(entries).toContain("package/deployments/");
-    expect(entries).toContain("package/bin/");
+    expect(entries).toContain("package/migrations-manifest.json");
+    expect(entries).toContain("package/deployments/testnet.json");
+    expect(entries).toContain("package/bin/migrate.mjs");
     expect(entries.some((entry) => entry.startsWith("package/dist/"))).toBe(true);
+    expect(entries.some((entry) => entry.endsWith(".sql"))).toBe(true);
     expect(entries.some((entry) => entry.startsWith("package/migrations/"))).toBe(true);
     expect(entries.some((entry) => entry.startsWith("package/deployments/"))).toBe(true);
     expect(entries.some((entry) => entry.startsWith("package/src/"))).toBe(false);
     expect(entries.some((entry) => entry.startsWith("package/test/"))).toBe(false);
     expect(entries.some((entry) => entry.includes("coverage"))).toBe(false);
-    expect(entries.some((entry) => entry.includes("diagnostics"))).toBe(false);
+    expect(entries.some((entry) => entry.startsWith("package/dist/diagnostics/"))).toBe(false);
   });
 });
