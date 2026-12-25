@@ -23,6 +23,15 @@ export function keeperConfigurationMode(config: AppConfig): KeeperConfigurationM
   return "signing-enabled";
 }
 
+export function logKeeperConfigurationMode(
+  config: AppConfig,
+  logger: Logger,
+): KeeperConfigurationMode {
+  const keeperMode = keeperConfigurationMode(config);
+  logger.info({ keeperMode }, "keeper configuration initialized");
+  return keeperMode;
+}
+
 export class KeeperWorker implements ReadinessSource {
   readonly name = "keeper";
   private handle: KeeperHandle | null = null;
@@ -81,10 +90,6 @@ export class KeeperWorker implements ReadinessSource {
       return;
     }
     this.starting = true;
-    this.logger.info(
-      { keeperMode: keeperConfigurationMode(this.config) },
-      "keeper configuration initialized",
-    );
 
     this.startPromise = Promise.resolve()
       .then(async () => {

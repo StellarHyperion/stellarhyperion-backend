@@ -913,6 +913,7 @@ function asText(value: unknown, fallback = ""): string {
 export interface CapturedLog {
   readonly level: string;
   readonly message: string;
+  readonly [key: string]: unknown;
 }
 
 export function capturingLogger(): { logger: Logger; lines: CapturedLog[] } {
@@ -921,8 +922,11 @@ export function capturingLogger(): { logger: Logger; lines: CapturedLog[] } {
     { level: "trace" },
     {
       write(line: string) {
-        const parsed = JSON.parse(line) as { level: number; msg: string };
-        lines.push({ level: String(parsed.level), message: parsed.msg });
+        const parsed = JSON.parse(line) as Record<string, unknown> & {
+          level: number;
+          msg: string;
+        };
+        lines.push({ ...parsed, level: String(parsed.level), message: parsed.msg });
       },
     },
   );
