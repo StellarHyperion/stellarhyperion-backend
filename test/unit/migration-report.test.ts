@@ -3,7 +3,7 @@ import { PG_MIGRATE_LOCK_ID } from "node-pg-migrate";
 import { migrationPreflight, migrationRollbackReport } from "../../src/db/migration-report.js";
 import type { Queryable, QueryResultRows } from "../../src/db/pool.js";
 
-function fixture(lockAvailable = true) {
+function fixture(lockAvailable = true, migrationNames: readonly string[] = ["initial"]) {
   const queries: { sql: string; params: readonly unknown[] }[] = [];
   let inTransaction = false;
   const tx: Queryable = {
@@ -12,7 +12,8 @@ function fixture(lockAvailable = true) {
       queries.push({ sql, params });
       let rows: Record<string, unknown>[] = [];
       if (sql.includes("pg_try_advisory")) rows = [{ available: lockAvailable }];
-      else if (sql.includes("FROM pgmigrations")) rows = [{ name: "initial" }];
+      else if (sql.includes("FROM pgmigrations"))
+        rows = migrationNames.map((name) => ({ name }));
       else if (sql.includes("count(*)")) rows = [{ count: "3000000000" }];
       else if (sql.includes("FROM migration_backup_boundary"))
         rows = [{ backup_id: "backup", migration_name: "initial", verified_at: new Date(0) }];
@@ -59,7 +60,17 @@ describe("migration preflight safety", () => {
     const report = await migrationPreflight(db, { expectedMigrations: ["initial", "upgrade"] });
     expect(report.safe).toBe(false);
     expect(report.schema.missing).toEqual(["upgrade"]);
+    expect(report.schema.unexpected).toEqual([]);
     expect(report.failures).toContain("missing expected migrations: upgrade");
+  });
+
+  it("distinguishes newer or foreign migrations from missing expected migrations", async () => {
+    const { db } = fixture(true, ["initial", "1799999999999_foreign"]);
+    const report = await migrationPreflight(db, { expectedMigrations: ["initial"] });
+    expect(report.safe).toBe(false);
+    expect(report.schema.missing).toEqual([]);
+    expect(report.schema.unexpected).toEqual(["1799999999999_foreign"]);
+    expect(report.failures).toContain("newer or foreign migrations: 1799999999999_foreign");
   });
 
   it("requires a transaction instead of claiming an inconsistent preflight is safe", async () => {

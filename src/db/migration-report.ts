@@ -19,7 +19,11 @@ export interface MigrationPreflightOptions {
 
 export interface MigrationPreflightReport {
   readonly safe: boolean;
-  readonly schema: { readonly applied: readonly string[]; readonly missing: readonly string[] };
+  readonly schema: {
+    readonly applied: readonly string[];
+    readonly missing: readonly string[];
+    readonly unexpected: readonly string[];
+  };
   readonly migrationLockAvailable: boolean;
   readonly rowCounts: Readonly<Record<string, number>>;
   readonly invalidConstraints: readonly string[];
@@ -49,7 +53,7 @@ export async function migrationPreflight(
 ): Promise<MigrationPreflightReport> {
   const unavailable = (failure: string): MigrationPreflightReport => ({
     safe: false,
-    schema: { applied: [], missing: [...options.expectedMigrations] },
+    schema: { applied: [], missing: [...options.expectedMigrations], unexpected: [] },
     migrationLockAvailable: false,
     rowCounts: {},
     invalidConstraints: [],
@@ -84,6 +88,7 @@ async function readMigrationPreflight(
     text(row, "name"),
   );
   const missing = options.expectedMigrations.filter((name) => !applied.includes(name));
+  const unexpected = applied.filter((name) => !options.expectedMigrations.includes(name));
   const rowCounts: Record<string, number> = {};
   for (const table of MIGRATION_REPORT_TABLES) {
     const result = await db.query(`SELECT count(*)::text AS count FROM ${table}`);
@@ -117,6 +122,9 @@ async function readMigrationPreflight(
     : null;
   const failures = [
     ...(missing.length > 0 ? [`missing expected migrations: ${missing.join(", ")}`] : []),
+    ...(unexpected.length > 0
+      ? [`newer or foreign migrations: ${unexpected.join(", ")}`]
+      : []),
     ...(invalidConstraints.length > 0
       ? [`unvalidated constraints: ${invalidConstraints.join(", ")}`]
       : []),
@@ -124,7 +132,7 @@ async function readMigrationPreflight(
   ];
   return {
     safe: failures.length === 0,
-    schema: { applied, missing },
+    schema: { applied, missing, unexpected },
     migrationLockAvailable: true,
     rowCounts,
     invalidConstraints,
