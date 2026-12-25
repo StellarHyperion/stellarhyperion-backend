@@ -316,7 +316,10 @@ export class RecordingDb implements Transactional {
         .map(({ block_number, block_hash }) => ({ block_number, block_hash }));
       return Promise.resolve({ rows: checkpoints, rowCount: checkpoints.length });
     }
-    if (text.includes("DELETE FROM evm_block_checkpoint") && text.includes("block_number >= $4")) {
+    if (
+      text.includes("DELETE FROM evm_block_checkpoint") &&
+      text.includes("block_number >= $4")
+    ) {
       const previousLength = this.evmBlockCheckpoints.length;
       const retained = this.evmBlockCheckpoints.filter(
         (entry) =>
@@ -897,7 +900,11 @@ export class RecordingDb implements Transactional {
       this.identities = identities;
       this.conflicts = conflicts;
       this.journals = journals;
-      this.evmBlockCheckpoints.splice(0, this.evmBlockCheckpoints.length, ...evmBlockCheckpoints);
+      this.evmBlockCheckpoints.splice(
+        0,
+        this.evmBlockCheckpoints.length,
+        ...evmBlockCheckpoints,
+      );
       this.cursorRow = cursorRow;
       this.sourceEvents = sourceEvents;
       this.rollbacks.push(id);
