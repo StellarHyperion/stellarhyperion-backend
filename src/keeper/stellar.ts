@@ -185,40 +185,47 @@ export async function submitStellar(
       await validateKeeperSigner(config, selectedSigner, client);
       await assertKeeperSignerOwnership(lock, config, selectedSigner);
 
-      const reconcile = async (hash: string): Promise<"confirmed" | "failed" | null> => {
-        for (let attempt = 0; attempt < attempts; attempt++) {
+      const reconcile = async (hash: string): Promise<"confirmed" | "failed"> => {
+        if (!/^[0-9a-f]{64}$/.test(hash))
+          throw new Error("Keeper checkpoint contains an invalid public hash.");
+        for (let attempt = 0; attempt < attempts; attempt += 1) {
           let result;
           try {
             result = await client.getTransaction(hash);
           } catch {
             throw new Error(
-              "Keeper transaction outcome is unknown; reconcile the saved public hash before retry.",
+              "Keeper transaction outcome is unknown; saved checkpoint must be reconciled before retry.",
             );
           }
-          const state =
-            result.status === rpc.Api.GetTransactionStatus.SUCCESS
-              ? "confirmed"
-              : result.status === rpc.Api.GetTransactionStatus.FAILED
-                ? "failed"
-                : null;
-          if (state !== null) {
+          if (result.status === rpc.Api.GetTransactionStatus.SUCCESS) {
             await db.query(
-              `UPDATE keeper_checkpoint SET state=$2,
-              confirmed_at=CASE WHEN $2='confirmed' THEN now() ELSE NULL END,
-              detail='reconciled from Stellar RPC'
-              WHERE hash=$1 AND state='submitted'`,
-              [hash, state],
+              "UPDATE keeper_checkpoint SET state = 'confirmed', confirmed_at = now(), detail = 'confirmed on chain' WHERE hash = $1 AND state = 'submitted'",
+              [hash],
             );
             await db.query(
-              "UPDATE keeper_submission SET stage=$2,error_detail=NULL,updated_at=now() WHERE transaction_hash=$1 AND stage IN ('submitted','pending')",
-              [hash, state],
+              "UPDATE keeper_submission SET stage='confirmed',error_detail=NULL,updated_at=now() WHERE transaction_hash=$1 AND stage IN ('submitted','pending')",
+              [hash],
             );
-            return state;
+            return "confirmed";
           }
-          if (attempt + 1 < attempts) await sleep(1000);
+          if (result.status === rpc.Api.GetTransactionStatus.FAILED) {
+            await db.query(
+              "UPDATE keeper_checkpoint SET state = 'failed', detail = 'failed on chain' WHERE hash = $1 AND state = 'submitted'",
+              [hash],
+            );
+            await db.query(
+              "UPDATE keeper_submission SET stage='failed',error_detail='failed on chain',updated_at=now() WHERE transaction_hash=$1 AND stage IN ('submitted','pending')",
+              [hash],
+            );
+            return "failed";
+          }
+          if (attempt + 1 < attempts) await sleep(2000);
         }
-        return null;
+        throw new Error(
+          "Keeper transaction outcome remains unknown; its saved checkpoint blocks new submission.",
+        );
       };
+
       const { rows } = await db.query(
         "SELECT hash, intent_key, phase FROM keeper_checkpoint WHERE chain_key = $1 AND signer = $2 AND state = 'submitted' ORDER BY created_at, hash LIMIT 2",
         [chainKey, signer],
@@ -232,10 +239,6 @@ export async function submitStellar(
           return String(pending.hash);
         if (outcome === "failed" && pending.intent_key === intent)
           throw new Error("Previous keeper transaction failed on chain.");
-        if (outcome === null)
-          throw new Error(
-            "Keeper transaction outcome remains unknown; its saved checkpoint blocks new submission.",
-          );
       }
       // Confirmed claim settlement waits for indexing; recurring keep_alive must renew TTL again.
       const known = await db.query(
@@ -270,6 +273,9 @@ export async function submitStellar(
           if (spending.paused) throw new KeeperMaintenancePausedError(spending.detail);
           throw new KeeperSpendingCapReachedError(spending.detail);
         }
+        // Renew and lock the lease row immediately before signing. Takeover cannot
+        // complete until this transaction finishes, including checkpoint and broadcast.
+        // Never update this row through db while lock holds it: that self-deadlocks.
         await assertKeeperSignerLease(lock, config, leaseOwnerId);
         prepared.sign(key);
         const hash = Buffer.from(prepared.hash()).toString("hex");
@@ -315,12 +321,9 @@ export async function submitStellar(
           );
           throw new Error("Keeper submission rejected by RPC.");
         }
-        const outcome = await reconcile(hash);
-        if (outcome === null)
-          throw new Error(
-            "Keeper transaction outcome remains unknown; its saved checkpoint blocks new submission.",
-          );
-        if (outcome === "failed") {
+        // TRY_AGAIN_LATER is ambiguous: keep the committed checkpoint and never prepare a second
+        // envelope until getTransaction proves a terminal result for this exact signed hash.
+        if ((await reconcile(hash)) === "failed") {
           if (submissionId !== null && options.db !== undefined)
             await updateKeeperSubmission(options.db, submissionId, {
               stage: "failed",
@@ -333,6 +336,8 @@ export async function submitStellar(
         return hash;
       };
       const prepare = options.prepareWithRestore ?? prepareWithRestore;
+      // Provider validation or old-checkpoint reconciliation may have consumed time.
+      // Renew on the committed connection before preparation acquires the signing fence.
       await assertKeeperSignerLease(db, config, leaseOwnerId);
       let prepared: Transaction;
       try {
@@ -349,14 +354,13 @@ export async function submitStellar(
           "SELECT hash FROM keeper_checkpoint WHERE chain_key=$1 AND signer=$2 AND state='submitted' LIMIT 1",
           [chainKey, signer],
         );
-        if (!unresolved.rows.length && options.db !== undefined && options.jobName !== undefined) {
+        if (!unresolved.rows.length && options.db !== undefined && options.jobName !== undefined)
           await recordKeeperSubmission(options.db, {
             jobName: options.jobName,
             signerPublicKey: signer,
             stage: "failed",
             errorDetail: "maintenance simulation or restore failed",
           });
-        }
         throw new Error(
           "Keeper preparation outcome is unknown or failed; reconcile any saved hash before retry.",
         );
