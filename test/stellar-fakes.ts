@@ -184,6 +184,13 @@ export interface RecordedQuery {
  */
 export class RecordingDb implements Transactional {
   readonly queries: RecordedQuery[] = [];
+  readonly keeperSubmissions: {
+    jobName: string;
+    signerPublicKey: string;
+    transactionHash: string | null;
+    stage: string;
+    errorDetail: string | null;
+  }[] = [];
   readonly commits: number[] = [];
   readonly rollbacks: number[] = [];
   cursorRow: Record<string, unknown> | null = null;
@@ -309,10 +316,7 @@ export class RecordingDb implements Transactional {
         .map(({ block_number, block_hash }) => ({ block_number, block_hash }));
       return Promise.resolve({ rows: checkpoints, rowCount: checkpoints.length });
     }
-    if (
-      text.includes("DELETE FROM evm_block_checkpoint") &&
-      text.includes("block_number >= $4")
-    ) {
+    if (text.includes("DELETE FROM evm_block_checkpoint") && text.includes("block_number >= $4")) {
       const previousLength = this.evmBlockCheckpoints.length;
       const retained = this.evmBlockCheckpoints.filter(
         (entry) =>
@@ -326,6 +330,20 @@ export class RecordingDb implements Transactional {
     }
     if (text.includes("INSERT INTO evm_deployment_revision"))
       return Promise.resolve({ rows: [{ chain_key: params[0] }], rowCount: 1 });
+    if (text.includes("INSERT INTO keeper_submission")) {
+      const submission = {
+        jobName: String(params[0]),
+        signerPublicKey: String(params[1]),
+        transactionHash: params[2] === null || params[2] === undefined ? null : asText(params[2]),
+        stage: String(params[3]),
+        errorDetail: params[4] === null || params[4] === undefined ? null : asText(params[4]),
+      };
+      this.keeperSubmissions.push(submission);
+      return Promise.resolve({
+        rows: [{ id: String(this.keeperSubmissions.length) }],
+        rowCount: 1,
+      });
+    }
     if (/INSERT INTO source_event\s*\(/.test(text)) {
       if (this.crashAt === "before-source-write") {
         this.crashAt = null;
@@ -879,11 +897,7 @@ export class RecordingDb implements Transactional {
       this.identities = identities;
       this.conflicts = conflicts;
       this.journals = journals;
-      this.evmBlockCheckpoints.splice(
-        0,
-        this.evmBlockCheckpoints.length,
-        ...evmBlockCheckpoints,
-      );
+      this.evmBlockCheckpoints.splice(0, this.evmBlockCheckpoints.length, ...evmBlockCheckpoints);
       this.cursorRow = cursorRow;
       this.sourceEvents = sourceEvents;
       this.rollbacks.push(id);
