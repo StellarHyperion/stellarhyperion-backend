@@ -219,6 +219,8 @@ export interface RawEvmLog {
   readonly address: Hex;
   readonly blockNumber: bigint;
   readonly transactionHash: Hex;
+  /** Canonical block identity reported by the node with the log, when available. */
+  readonly blockHash?: Hex;
   readonly logIndex: number;
   readonly data: Hex;
   /**
@@ -231,6 +233,19 @@ export interface RawEvmLog {
   readonly topics: [] | [Hex, ...Hex[]];
   /** Set by the node when the log is from a block that is no longer canonical. */
   readonly removed: boolean;
+}
+
+export interface RawEvmReceiptLog extends RawEvmLog {
+  /** Receipt logs carry the block identity they were executed in. */
+  readonly blockHash?: Hex;
+}
+
+export interface EvmReceipt {
+  readonly transactionHash: Hex;
+  readonly blockNumber: bigint;
+  readonly blockHash: Hex;
+  readonly status: "success" | "reverted";
+  readonly logs: readonly RawEvmReceiptLog[];
 }
 
 export interface BlockStamp {
