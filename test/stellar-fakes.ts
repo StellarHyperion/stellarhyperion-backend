@@ -184,6 +184,13 @@ export interface RecordedQuery {
  */
 export class RecordingDb implements Transactional {
   readonly queries: RecordedQuery[] = [];
+  readonly keeperSubmissions: {
+    jobName: string;
+    signerPublicKey: string;
+    transactionHash: string | null;
+    stage: string;
+    errorDetail: string | null;
+  }[] = [];
   readonly commits: number[] = [];
   readonly rollbacks: number[] = [];
   cursorRow: Record<string, unknown> | null = null;
@@ -326,6 +333,20 @@ export class RecordingDb implements Transactional {
     }
     if (text.includes("INSERT INTO evm_deployment_revision"))
       return Promise.resolve({ rows: [{ chain_key: params[0] }], rowCount: 1 });
+    if (text.includes("INSERT INTO keeper_submission")) {
+      const submission = {
+        jobName: String(params[0]),
+        signerPublicKey: String(params[1]),
+        transactionHash: params[2] === null || params[2] === undefined ? null : asText(params[2]),
+        stage: String(params[3]),
+        errorDetail: params[4] === null || params[4] === undefined ? null : asText(params[4]),
+      };
+      this.keeperSubmissions.push(submission);
+      return Promise.resolve({
+        rows: [{ id: String(this.keeperSubmissions.length) }],
+        rowCount: 1,
+      });
+    }
     if (/INSERT INTO source_event\s*\(/.test(text)) {
       if (this.crashAt === "before-source-write") {
         this.crashAt = null;
@@ -913,6 +934,7 @@ function asText(value: unknown, fallback = ""): string {
 export interface CapturedLog {
   readonly level: string;
   readonly message: string;
+  readonly [key: string]: unknown;
 }
 
 export function capturingLogger(): { logger: Logger; lines: CapturedLog[] } {
@@ -921,8 +943,11 @@ export function capturingLogger(): { logger: Logger; lines: CapturedLog[] } {
     { level: "trace" },
     {
       write(line: string) {
-        const parsed = JSON.parse(line) as { level: number; msg: string };
-        lines.push({ level: String(parsed.level), message: parsed.msg });
+        const parsed = JSON.parse(line) as Record<string, unknown> & {
+          level: number;
+          msg: string;
+        };
+        lines.push({ ...parsed, level: String(parsed.level), message: parsed.msg });
       },
     },
   );

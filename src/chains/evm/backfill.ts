@@ -564,7 +564,7 @@ export class EvmBackfillManager {
     const confirmedHead = head >= confirmations ? head - confirmations : 0n;
     const from = rawFrom < config.startBlock ? config.startBlock : rawFrom;
     const to = rawTo < confirmedHead ? rawTo : confirmedHead;
-    const exclusions: BackfillPreviewPlan["exclusions"] = [];
+    const exclusions: Array<BackfillPreviewPlan["exclusions"][number]> = [];
     if (rawTo < config.startBlock) {
       exclusions.push({
         reason: "deployment_birth",

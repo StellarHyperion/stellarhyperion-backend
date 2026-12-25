@@ -1,4 +1,4 @@
-import { describe, expect, it, vi } from "vitest";
+import { beforeEach, describe, expect, it, vi } from "vitest";
 import { loadConfig } from "../../src/config/config.js";
 import { startKeeperQueue } from "../../src/keeper/queue.js";
 import { processTtlBump } from "../../src/keeper/jobs/ttl.js";
@@ -43,6 +43,26 @@ vi.mock("ioredis", () => ({
 vi.mock("../../src/keeper/jobs/ttl.js", () => ({ processTtlBump: vi.fn() }));
 
 describe("keeper queue worker policy", () => {
+  beforeEach(() => {
+    harness.processors.length = 0;
+    harness.concurrency.length = 0;
+    harness.schedules.mockReset();
+  });
+
+  it("upserts repeatable jobs again after a worker restart", async () => {
+    const config = loadConfig({ env: completeEnv({ KEEPER_ENABLED: "true" }) });
+    const { logger } = capturingLogger();
+    const db = new RecordingDb();
+    for (let restart = 0; restart < 2; restart += 1) {
+      const handle = await startKeeperQueue(
+        { config, db, logger },
+        "redis://127.0.0.1:6379",
+      );
+      await handle.close();
+    }
+    expect(harness.schedules).toHaveBeenCalledTimes(4);
+  });
+
   it("updates BullMQ concurrency while started jobs retain their version through awaits", async () => {
     const first = loadConfig({ env: completeEnv({ KEEPER_CONCURRENCY: "1" }) });
     const second = loadConfig({ env: completeEnv({ KEEPER_CONCURRENCY: "3" }) });
