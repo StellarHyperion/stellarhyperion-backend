@@ -1,5 +1,7 @@
 import { Account, Keypair, SorobanDataBuilder, rpc, xdr } from "@stellar/stellar-sdk";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { readdir } from "node:fs/promises";
+import { resolve } from "node:path";
 import { Database } from "../../src/db/pool.js";
 import { checkSchemaCompatibility } from "../../src/db/schema.js";
 import { loadConfig } from "../../src/config/config.js";
@@ -33,6 +35,36 @@ const connection = process.env.TEST_DATABASE_URL;
     });
     it("admits the complete shipped schema without applying migrations at startup", async () => {
       await checkSchemaCompatibility(db, config.schemaVersion);
+    });
+    it("refuses a full log with a foreign newer migration and distinguishes it from missing migrations", async () => {
+      const files = (await readdir(resolve(process.cwd(), "migrations")))
+        .filter((file) => /^\d{13}_.+\.sql$/.test(file))
+        .sort();
+      const required = files.map((file) => file.slice(0, -4));
+      const missingName = required.at(-1)!;
+
+      await db.query("DELETE FROM pgmigrations WHERE name=$1", [missingName]);
+      try {
+        await expect(checkSchemaCompatibility(db, config.schemaVersion)).rejects.toMatchObject({
+          reason: `missing required migrations: ${missingName}`,
+        });
+      } finally {
+        await db.query("INSERT INTO pgmigrations (name, run_on) VALUES ($1, now())", [missingName]);
+      }
+
+      const foreign = "1799999999999_foreign-newer-migration";
+      await db.query("INSERT INTO pgmigrations (name, run_on) VALUES ($1, now())", [foreign]);
+      try {
+        const foreignResult = await checkSchemaCompatibility(db, config.schemaVersion).then(
+          () => null,
+          (error: unknown) => error,
+        );
+        expect(foreignResult).toMatchObject({
+          reason: `newer or foreign migrations: ${foreign}`,
+        });
+      } finally {
+        await db.query("DELETE FROM pgmigrations WHERE name=$1", [foreign]);
+      }
     });
     it("retains a checkpoint across signer-lock rollback and refuses a second envelope until its public hash is terminal", async () => {
       let unknown = true;

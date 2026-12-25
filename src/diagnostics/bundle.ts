@@ -319,7 +319,11 @@ async function readSchemaStatus(db: Queryable): Promise<DiagnosticsBundle["schem
   let migrations: { name: string; runOn: string | null }[] = [];
 
   try {
-    const res = await db.query("SELECT name, run_on FROM pgmigrations ORDER BY id DESC LIMIT 25");
+    const res = await db.query(
+      "SELECT name, run_on FROM pgmigrations " +
+        "WHERE tableoid = to_regclass(format('%I.pgmigrations', current_schema())) " +
+        "ORDER BY id DESC LIMIT 25",
+    );
     migrations = res.rows
       .filter((row) => typeof row.name === "string")
       .map((row) => {

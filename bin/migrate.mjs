@@ -61,9 +61,28 @@ async function main() {
   const cli = fileURLToPath(
     new URL("../node_modules/node-pg-migrate/bin/node-pg-migrate.js", import.meta.url),
   );
+  const args = [
+    cli,
+    "--database-url-var",
+    MIGRATION_CONNECTION_VAR,
+    ...process.argv.slice(2),
+  ];
+  for (const [envName, optionName] of [
+    ["HYPERION_DATABASE_SCHEMA", "--schema"],
+    ["HYPERION_MIGRATION_SCHEMA", "--migrations-schema"],
+  ]) {
+    const value = process.env[envName]?.trim();
+    if (value !== undefined && value.length > 0) {
+      if (!/^[a-z_][a-z0-9_]{0,62}$/i.test(value)) {
+        process.stderr.write(`${envName} must be a PostgreSQL identifier.\n`);
+        process.exit(78);
+      }
+      args.push(optionName, value);
+    }
+  }
   const child = spawn(
     process.execPath,
-    [cli, "--database-url-var", MIGRATION_CONNECTION_VAR, ...process.argv.slice(2)],
+    args,
     { stdio: "inherit", env: migrationEnvironment(process.env, resolved.url) },
   );
   child.on("exit", (code, signal) => {
