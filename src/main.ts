@@ -192,5 +192,12 @@ export async function startContinuousApplication(): Promise<ContinuousApplicatio
 }
 
 if (process.argv[1] !== undefined && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
-  await startContinuousApplication();
+  const args = process.argv.slice(2);
+  if (args.includes("--help") || args.includes("-h")) {
+    process.stdout.write(
+      "Hyperion backend service\nUsage: node dist/main.js\n\nOptions:\n  -h, --help  Show this help message\n",
+    );
+  } else {
+    await startContinuousApplication();
+  }
 }
