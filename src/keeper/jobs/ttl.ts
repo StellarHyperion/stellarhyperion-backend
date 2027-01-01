@@ -100,6 +100,7 @@ export async function processTtlBump(
     {
       db: ctx.db,
       jobName: "ttl-bump",
+      logger: ctx.logger,
       ...(ctx.signerLeaseOwnerId === undefined
         ? {}
         : { signerLeaseOwnerId: ctx.signerLeaseOwnerId }),
