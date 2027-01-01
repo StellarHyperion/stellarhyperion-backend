@@ -183,6 +183,36 @@ export interface CctpProofEvidence {
   readonly destinationChain: string;
 }
 
+/** Private-to-storage assumptions required to reconstruct the original proof decision. */
+export interface CctpVerificationContext {
+  readonly schema: "cctp-proof-verification/v1";
+  readonly chainId: number;
+  readonly sourceDomain: number;
+  readonly destinationDomain: number;
+  readonly sourceToken: string;
+  readonly sourceAdapter: string;
+  readonly sourceMessenger: string;
+  readonly destinationMessenger: string;
+  readonly messageTransmitter: string;
+  readonly token: string;
+  readonly recipient: string;
+  readonly sourceAmount: string;
+  readonly requiredConfirmations: number;
+  readonly observedConfirmations: string;
+  readonly contractObservations: readonly CctpContractObservation[];
+  readonly contractBaselines: readonly {
+    readonly role: CctpContractRole;
+    readonly address: string;
+    readonly codeHash: string;
+  }[];
+  readonly receiptChecks: readonly [
+    "successful_transaction",
+    "canonical_block_hash",
+    "exact_message_received_event",
+    "native_usdc_mint_from_zero_address",
+  ];
+}
+
 export function cctpMessageIdentity(raw: string): CctpMessageIdentity | null {
   if (raw.length > 8192 || !/^0x(?:[0-9a-fA-F]{2})+$/.test(raw)) return null;
   try {
@@ -194,6 +224,60 @@ export function cctpMessageIdentity(raw: string): CctpMessageIdentity | null {
     };
   } catch {
     return null;
+  }
+}
+
+export function inspectCctpReplacementEquivalence(
+  originalRaw: Hex,
+  replacementRaw: Hex,
+):
+  | { readonly equivalent: true; readonly failure: null }
+  | { readonly equivalent: false; readonly failure: CctpVerificationFailure } {
+  try {
+    const original = parseCctpMessage(originalRaw);
+    const replacement = parseCctpMessage(replacementRaw);
+    const originalBody = cctpBody(originalRaw);
+    const replacementBody = cctpBody(replacementRaw);
+    const originalBurn = parseCctpBurnMessage(originalBody);
+    const replacementBurn = parseCctpBurnMessage(replacementBody);
+    assertSupportedMessage(original);
+    assertSupportedMessage(replacement);
+    assertSupportedBurn(originalBurn);
+    assertSupportedBurn(replacementBurn);
+
+    if (original.nonce.toLowerCase() !== replacement.nonce.toLowerCase())
+      return { equivalent: false, failure: "invalid_message" };
+    if (
+      original.sourceDomain !== replacement.sourceDomain ||
+      original.destinationDomain !== replacement.destinationDomain
+    )
+      return { equivalent: false, failure: "invalid_message" };
+    if (
+      original.sender.toLowerCase() !== replacement.sender.toLowerCase() ||
+      original.recipient.toLowerCase() !== replacement.recipient.toLowerCase() ||
+      original.version !== replacement.version ||
+      original.minFinalityThreshold !== replacement.minFinalityThreshold
+    )
+      return { equivalent: false, failure: "invalid_message" };
+    if (original.finalityThresholdExecuted < 2000 || replacement.finalityThresholdExecuted < 2000)
+      return { equivalent: false, failure: "finality_mismatch" };
+
+    if (originalBurn.mintRecipient.toLowerCase() !== replacementBurn.mintRecipient.toLowerCase())
+      return { equivalent: false, failure: "recipient_mismatch" };
+    if (originalBurn.burnToken.toLowerCase() !== replacementBurn.burnToken.toLowerCase())
+      return { equivalent: false, failure: "token_mismatch" };
+    if (originalBurn.messageSender.toLowerCase() !== replacementBurn.messageSender.toLowerCase())
+      return { equivalent: false, failure: "source_adapter_mismatch" };
+    if (originalBurn.amount !== replacementBurn.amount)
+      return { equivalent: false, failure: "amount_mismatch" };
+
+    // CCTP replacement may change destinationCaller and the executed finality threshold only.
+    // The full burn body (including fee parameters, expiry, and hook payload) remains immutable.
+    if (toHex(originalBody).toLowerCase() !== toHex(replacementBody).toLowerCase())
+      return { equivalent: false, failure: "invalid_message" };
+    return { equivalent: true, failure: null };
+  } catch {
+    return { equivalent: false, failure: "invalid_message" };
   }
 }
 
@@ -294,13 +378,15 @@ export function inspectCctpPayment<T extends DeliveryLog>(
   raw: Hex,
   expected: ExpectedCctpTransfer,
 ):
-  | { readonly payment: T; readonly failure: null }
+  | { readonly payment: T; readonly receiptLogIndex: number; readonly failure: null }
   | { readonly payment: null; readonly failure: CctpVerificationFailure } {
   const verified = inspectCctpMessage(raw, expected);
   if (verified.failure !== null) return { payment: null, failure: verified.failure };
   const encodedBody = toHex(verified.body);
   let sawReceipt = false;
   let received = false;
+  let duplicateReceipt = false;
+  let receiptLogIndex: number | null = null;
   let payment: T | null = null;
   let receiptFailure: CctpVerificationFailure | null = null;
   let mintMismatch: CctpVerificationFailure | null = null;
@@ -319,7 +405,18 @@ export function inspectCctpPayment<T extends DeliveryLog>(
           event.args.finalityThresholdExecuted === verified.message.finalityThresholdExecuted &&
           event.args.messageBody.toLowerCase() === encodedBody.toLowerCase()
         ) {
-          received = true;
+          if (
+            received ||
+            log.logIndex === null ||
+            !Number.isSafeInteger(log.logIndex) ||
+            log.logIndex < 0
+          ) {
+            duplicateReceipt ||= received;
+            receiptFailure = "receipt_mismatch";
+          } else {
+            received = true;
+            receiptLogIndex = log.logIndex;
+          }
         } else if (event.args.sourceDomain !== 27) {
           receiptFailure = "source_domain_mismatch";
         } else if (
@@ -351,6 +448,7 @@ export function inspectCctpPayment<T extends DeliveryLog>(
       // Unrelated receipt events do not establish this transfer's delivery.
     }
   }
+  if (duplicateReceipt) return { payment: null, failure: "receipt_mismatch" };
   if (!received) {
     return {
       payment: null,
@@ -358,7 +456,8 @@ export function inspectCctpPayment<T extends DeliveryLog>(
     };
   }
   if (!payment) return { payment: null, failure: mintMismatch ?? "mint_missing" };
-  return { payment, failure: null };
+  if (receiptLogIndex === null) return { payment: null, failure: "receipt_missing" };
+  return { payment, receiptLogIndex, failure: null };
 }
 
 /*

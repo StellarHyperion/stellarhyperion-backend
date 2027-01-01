@@ -120,6 +120,74 @@ describe("Destination delivery evidence", () => {
     });
   });
 
+  it("ignores extra event types before and after a valid payout without accumulating nearby transfers", () => {
+    const approvalTopic: Hex = "0x8c5be1e5ebec7d5bd14f71427d1e84f3dd0314c0f7b2291e5b200ac8c7c3b925";
+    const approvalBefore: DeliveryLog = {
+      address: token,
+      topics: [
+        approvalTopic,
+        `0x${"00".repeat(12)}${tokenManager.slice(2)}`,
+        `0x${"00".repeat(12)}${recipient.slice(2)}`,
+      ],
+      data: encodeAbiParameters([{ type: "uint256" }], [5000000n]),
+      logIndex: 0,
+    };
+    const nearbyTransferBefore: DeliveryLog = {
+      address: token,
+      topics: encodeEventTopics({
+        abi: ITS_ABI,
+        eventName: "Transfer",
+        args: { from: "0x5555555555555555555555555555555555555555", to: recipient },
+      }) as [Hex, ...Hex[]],
+      data: encodeAbiParameters([{ type: "uint256" }], [2500000n]),
+      logIndex: 1,
+    };
+    const unrelatedTokenTransferAfter: DeliveryLog = {
+      address: "0x6666666666666666666666666666666666666666",
+      topics: encodeEventTopics({
+        abi: ITS_ABI,
+        eventName: "Transfer",
+        args: { from: tokenManager, to: recipient },
+      }) as [Hex, ...Hex[]],
+      data: encodeAbiParameters([{ type: "uint256" }], [3333333n]),
+      logIndex: 4,
+    };
+    const unrelatedRecipientTransferAfter: DeliveryLog = {
+      address: token,
+      topics: encodeEventTopics({
+        abi: ITS_ABI,
+        eventName: "Transfer",
+        args: { from: tokenManager, to: "0x7777777777777777777777777777777777777777" },
+      }) as [Hex, ...Hex[]],
+      data: encodeAbiParameters([{ type: "uint256" }], [4444444n]),
+      logIndex: 5,
+    };
+    const gasEventAfter: DeliveryLog = {
+      address: "0x8888888888888888888888888888888888888888",
+      topics: [`0x${"99".repeat(32)}`],
+      data: encodeAbiParameters([{ type: "uint256" }], [1111111n]),
+      logIndex: 6,
+    };
+
+    const logs = [
+      approvalBefore,
+      nearbyTransferBefore,
+      received,
+      paid,
+      unrelatedTokenTransferAfter,
+      unrelatedRecipientTransferAfter,
+      gasEventAfter,
+    ];
+    const inspection = inspectPayment(logs, expected);
+    expect(inspection).toEqual({
+      payment: paid,
+      diagnostics: [],
+    });
+    expect(inspection.payment?.logIndex).toBe(paid.logIndex);
+    expect(inspection.payment?.data).toBe(paid.data);
+    expect(matchingPayment(logs, expected)).toBe(paid);
+  });
+
   it("normalizes, bounds and sanitizes persisted diagnostic identifiers", () => {
     const result = normalizeVerificationDiagnostics([
       {

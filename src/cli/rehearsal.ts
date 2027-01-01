@@ -27,6 +27,18 @@ import { sanitizeDiagnosticText } from "../logging/logger.js";
 
 export type RehearsalCommand = "export" | "restore" | "validate" | "rehearse";
 
+export function rehearsalArtifactName(
+  revision: string,
+  scenario: string,
+  env: NodeJS.ProcessEnv = process.env,
+): string {
+  const run = env.GITHUB_RUN_ID?.trim() || "local";
+  const attempt = env.GITHUB_RUN_ATTEMPT?.trim() || "1";
+  const safeRevision = revision.replace(/[^A-Za-z0-9_.-]/g, "-").slice(0, 64);
+  const safeScenario = scenario.replace(/[^A-Za-z0-9_.-]/g, "-").slice(0, 32);
+  return `migration-rehearsal-${run}-${attempt}-${safeRevision}-${safeScenario}.json`;
+}
+
 export interface RehearsalArgs {
   readonly command: RehearsalCommand | null;
   readonly input: string | null;
@@ -148,7 +160,15 @@ async function run(): Promise<void> {
   if (args.command === "export" || args.command === "rehearse") {
     if (source === null) throw new RehearsalError("DATABASE_URL is not set.");
     snapshot = await withDatabase(source, { readOnly: true }, (db) => exportRehearsalDataset(db));
-    if (args.output !== null) writeSnapshot(args.output, snapshot);
+    let output = args.output;
+    if (output === null && args.command === "rehearse") {
+      const revision =
+        process.env.HYPERION_REVISION ??
+        process.env.GITHUB_SHA ??
+        "local";
+      output = rehearsalArtifactName(revision, "rehearse");
+    }
+    if (output !== null) writeSnapshot(output, snapshot);
     else if (args.command === "export") throw new RehearsalError("--output is required.");
     process.stdout.write(
       `exported ${Object.entries(snapshot.manifest.counts)

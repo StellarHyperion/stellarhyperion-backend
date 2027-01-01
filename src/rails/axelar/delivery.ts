@@ -23,12 +23,13 @@ import { isDestinationVerificationChain, type AppConfig } from "../../config/con
 import type { Queryable, Transactional } from "../../db/pool.js";
 import { bigintOf, text } from "../../db/rows.js";
 import type { InboundRow, Position } from "../../chains/writers.js";
-import type { PendingTransfer, RailReport } from "../types.js";
+import type { PendingTransfer, RailCandidate, RailReport } from "../types.js";
 
 import {
   ITS_ABI,
   inspectPayment,
   inspectTokenMapping,
+  normalizeVerificationDiagnostics,
   type VerificationDiagnostic,
 } from "./events.js";
 import type { AxelarDeliveryEvidenceRow } from "../../chains/writers.js";
@@ -45,6 +46,7 @@ export interface ItsVerificationOptions {
   readonly logger?: Logger;
   readonly clientForUrl?: DestinationVerificationClientFactory;
   readonly candidateReceiptCache?: BoundedCandidateReceiptCache;
+  readonly observedAt?: Date;
 }
 
 export interface VerifiedDelivery {
@@ -209,16 +211,75 @@ export async function verifyItsDelivery(
   report: RailReport,
   options: ItsVerificationOptions = {},
 ): Promise<VerifiedItsDelivery | VerificationFailure | null> {
-  const execution = report.execution;
   const source = config.indexer.stellar;
   if (
-    !execution ||
     !source ||
     transfer.route !== RouteKind.AxelarIts ||
     transfer.originChain !== source.chain ||
     !isChainKey(transfer.destinationChain)
   )
     return null;
+  const selectedCandidate = selectExecutionCandidate(report);
+  const execution = selectedCandidate?.execution ?? undefined;
+  const expiredCandidate = selectedCandidate?.candidate.status === "expired";
+  const observedAt = (options.observedAt ?? new Date()).toISOString();
+  const explainExpiredCandidate = (diagnostics: readonly VerificationDiagnostic[]) =>
+    expiredCandidate
+      ? normalizeVerificationDiagnostics([
+          ...diagnostics,
+          {
+            category: "discovery_status",
+            expected: "non-expired Axelar candidate",
+            observed:
+              execution === undefined
+                ? `candidate expired; last observed at ${observedAt}; no execution transaction available to fetch`
+                : `candidate expired; last observed at ${observedAt}; receipt cache bypassed and receipt fetched again`,
+          },
+        ])
+      : diagnostics;
+  if (
+    report.quarantine?.schema === "missing_status" ||
+    typeof report.railStatus !== "string" ||
+    report.railStatus.trim().length === 0
+  )
+    return {
+      state: "payout_unverified",
+      diagnostics: normalizeVerificationDiagnostics([
+        { category: "discovery_status", expected: "Axelar candidate status", observed: "missing" },
+      ]),
+    };
+  if (report.quarantine || (execution !== undefined && !isExecutionCandidate(execution)))
+    return {
+      state: "payout_unverified",
+      diagnostics: normalizeVerificationDiagnostics([
+        { category: "discovery_output", expected: "valid Axelar candidate", observed: "invalid" },
+      ]),
+    };
+  if (!execution) {
+    if (expiredCandidate)
+      return {
+        state: "receipt_unavailable",
+        diagnostics: explainExpiredCandidate([
+          {
+            category: "discovery_output",
+            expected: "current execution transaction",
+            observed: "expired candidate has no execution transaction",
+          },
+        ]),
+      };
+    if (report.railStatus.toLowerCase().split("/").includes("executed"))
+      return {
+        state: "payout_unverified",
+        diagnostics: normalizeVerificationDiagnostics([
+          {
+            category: "discovery_output",
+            expected: "execution transaction and command ID",
+            observed: "missing",
+          },
+        ]),
+      };
+    return null;
+  }
   const destination = CHAINS[transfer.destinationChain];
   const its = RAIL_CONTRACTS[transfer.destinationChain]?.axelar?.interchainTokenService;
   if (
@@ -281,32 +342,36 @@ export async function verifyItsDelivery(
       destination.chainId,
       options.clientForUrl ?? destinationVerificationViemClient,
       async (client) => {
-        const receipt = options.candidateReceiptCache
-          ? await options.candidateReceiptCache.get({
-              chain: transfer.destinationChain,
-              txHash: execution.txHash,
-              read: () => client.getTransactionReceipt({ hash: execution.txHash }),
-              readBlock: ({ blockNumber }) => client.getBlock({ blockNumber }),
-              identity: (candidate) => ({
-                blockNumber: candidate.blockNumber,
-                blockHash: candidate.blockHash,
-              }),
-            })
-          : await client.getTransactionReceipt({ hash: execution.txHash });
+        const receipt =
+          options.candidateReceiptCache && !expiredCandidate
+            ? await options.candidateReceiptCache.get({
+                chain: transfer.destinationChain,
+                txHash: execution.txHash,
+                read: () => client.getTransactionReceipt({ hash: execution.txHash }),
+                readBlock: ({ blockNumber }) => client.getBlock({ blockNumber }),
+                identity: (candidate) => ({
+                  blockNumber: candidate.blockNumber,
+                  blockHash: candidate.blockHash,
+                }),
+              })
+            : await client.getTransactionReceipt({ hash: execution.txHash });
         if (receipt.status !== "success")
           return {
             state: "payout_unverified",
-            diagnostics: [
+            diagnostics: explainExpiredCandidate([
               {
                 category: "payment_evidence",
                 expected: "successful destination receipt",
                 observed: "reverted",
               },
-            ],
+            ]),
           };
         const head = await client.getBlockNumber();
         if (head - receipt.blockNumber + 1n < BigInt(destination.confirmations))
-          return { state: "receipt_unavailable", diagnostics: [] };
+          return {
+            state: "receipt_unavailable",
+            diagnostics: explainExpiredCandidate([]),
+          };
         const block = await client.getBlock({
           blockNumber: receipt.blockNumber,
           includeTransactions: false,
@@ -314,9 +379,9 @@ export async function verifyItsDelivery(
         if (block.hash !== receipt.blockHash)
           return {
             state: "payout_unverified",
-            diagnostics: [
+            diagnostics: explainExpiredCandidate([
               { category: "payment_evidence", expected: block.hash, observed: receipt.blockHash },
-            ],
+            ]),
           };
         const destinationToken = await client.readContract({
           address: its as `0x${string}`,
@@ -352,7 +417,10 @@ export async function verifyItsDelivery(
           { symbol: destinationSymbol, decimals: destinationDecimals },
         );
         if (mappingDiagnostics.length > 0)
-          return { state: "payout_unverified", diagnostics: mappingDiagnostics };
+          return {
+            state: "payout_unverified",
+            diagnostics: explainExpiredCandidate(mappingDiagnostics),
+          };
         const inspection = inspectPayment(receipt.logs, {
           its,
           token: destinationToken,
@@ -365,7 +433,10 @@ export async function verifyItsDelivery(
           amount,
         });
         if (!inspection.payment)
-          return { state: "payout_unverified", diagnostics: inspection.diagnostics };
+          return {
+            state: "payout_unverified",
+            diagnostics: explainExpiredCandidate(inspection.diagnostics),
+          };
         return {
           at: {
             chainKey: transfer.destinationChain,
@@ -423,7 +494,49 @@ export async function verifyItsDelivery(
     );
   } catch (error) {
     if (error instanceof DestinationVerificationRpcError)
-      return { state: "receipt_unavailable", diagnostics: [] };
+      return {
+        state: "receipt_unavailable",
+        diagnostics: explainExpiredCandidate(normalizeVerificationDiagnostics([
+          {
+            category: "receipt_read",
+            expected: "destination receipt and verification reads",
+            observed: error.reason,
+          },
+        ])),
+      };
     throw error;
   }
+}
+
+function isExecutionCandidate(value: unknown): value is NonNullable<RailReport["execution"]> {
+  if (typeof value !== "object" || value === null) return false;
+  const candidate = value as Record<string, unknown>;
+  return (
+    typeof candidate.txHash === "string" &&
+    /^0x[0-9a-fA-F]{64}$/.test(candidate.txHash) &&
+    typeof candidate.commandId === "string" &&
+    /^0x[0-9a-fA-F]{64}$/.test(candidate.commandId)
+  );
+}
+
+function selectExecutionCandidate(
+  report: RailReport,
+): {
+  readonly candidate: RailCandidate;
+  readonly execution: NonNullable<RailReport["execution"]> | null;
+} | null {
+  const candidates = report.candidates?.length ? report.candidates : [report];
+  const matching = candidates.flatMap((candidate) =>
+    isExecutionCandidate(candidate.execution)
+      ? [{ candidate, execution: candidate.execution }]
+      : [],
+  );
+  const selected =
+    matching.filter(({ candidate }) => candidate.status !== "expired").at(-1) ??
+    matching.at(-1);
+  if (selected !== undefined) return selected;
+  if (isExecutionCandidate(report.execution))
+    return { candidate: report, execution: report.execution };
+  const expired = candidates.filter((candidate) => candidate.status === "expired").at(-1);
+  return expired === undefined ? null : { candidate: expired, execution: null };
 }

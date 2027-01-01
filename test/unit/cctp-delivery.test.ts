@@ -7,6 +7,7 @@ import { loadConfig } from "../../src/config/config.js";
 import {
   inspectCctpDelivery,
   describeCctpProofChecks,
+  revalidateCctpDeliveryProofs,
   type CctpProofCheckSummary,
 } from "../../src/rails/cctp/delivery.js";
 import type { PendingTransfer, RailReport } from "../../src/rails/types.js";
@@ -22,6 +23,7 @@ import {
   cctpMessageIdentity,
   inspectCctpMessage,
   inspectCctpPayment,
+  inspectCctpReplacementEquivalence,
   matchingCctpPayment,
   verifiedCctpMessage,
   type ExpectedCctpTransfer,
@@ -29,7 +31,7 @@ import {
 import type { DeliveryLog } from "../../src/rails/axelar/events.js";
 import { IrisClient, reportFor } from "../../src/rails/cctp/iris.js";
 import { writeAttestation, writeInbound } from "../../src/chains/writers.js";
-import type { Queryable } from "../../src/db/pool.js";
+import type { Queryable, Transactional } from "../../src/db/pool.js";
 
 const expected: ExpectedCctpTransfer = {
   sourceToken: "CBIELTK6YBZJU5UP2WWQEUCYKLPU6AUNZ2BQ4WWFEIE3USCIHMXQDAMA",
@@ -190,6 +192,9 @@ describe("CCTP forwarded destination proof", () => {
     expect(matchingCctpPayment([paid, received], raw, expected)).toBe(paid);
     expect(matchingCctpPayment([received], raw, expected)).toBeNull();
     expect(matchingCctpPayment([paid], raw, expected)).toBeNull();
+    expect(inspectCctpPayment([received, received, paid], raw, expected).failure).toBe(
+      "receipt_mismatch",
+    );
     expect(inspectCctpPayment([received], raw, expected).failure).toBe("mint_missing");
     expect(inspectCctpPayment([paid], raw, expected).failure).toBe("receipt_missing");
     expect(
@@ -202,6 +207,33 @@ describe("CCTP forwarded destination proof", () => {
         expected,
       ).failure,
     ).toBe("amount_mismatch");
+  });
+  it.each([
+    { label: "zero fee", maxFee: 500000n, feeExecuted: 0n },
+    { label: "one-unit fee", maxFee: 500000n, feeExecuted: 1n },
+    { label: "maximum valid fee", maxFee: 99700000n - 1n, feeExecuted: 99700000n - 1n },
+  ])("reconciles an integer burn and mint at the $label boundary", ({ maxFee, feeExecuted }) => {
+    const burnMessage = hexToBytes(raw);
+    burnMessage.set(word(`0x${maxFee.toString(16)}`), 280);
+    burnMessage.set(word(`0x${feeExecuted.toString(16)}`), 312);
+    const boundaryRaw = toHex(burnMessage);
+    const payout = expected.sourceAmount / 10n - feeExecuted;
+    const result = inspectCctpMessage(boundaryRaw, expected);
+    if (result.failure !== null) throw new Error(`Expected valid CCTP fixture: ${result.failure}`);
+
+    expect(result.amount).toBe(payout);
+    expect(result.feeReconciliation).toEqual({
+      burnedAmountSourceUnits: expected.sourceAmount,
+      forwardingBudgetDestinationUnits: maxFee,
+      executedDeductionDestinationUnits: feeExecuted,
+      actualPayoutDestinationUnits: payout,
+    });
+
+    const mint: DeliveryLog = {
+      ...paid,
+      data: encodeAbiParameters([{ type: "uint256" }], [payout]),
+    };
+    expect(matchingCctpPayment([mint], boundaryRaw, expected)).toBe(mint);
   });
   it.each(["sourceToken", "sourceAdapter", "sourceMessenger"] as const)(
     "binds the %s to the indexed source deployment",
@@ -314,9 +346,32 @@ describe("CCTP forwarded destination proof", () => {
     expect(report.railStatus).toBe("complete");
     expect(report.messageBytes).toBeNull();
   });
+  it("tracks attestation versions by digest without retaining signature bytes", () => {
+    const signature = `0x${"c1".repeat(65)}`;
+    const report = reportFor({
+      status: "fast_complete",
+      message: raw,
+      attestation: signature,
+      attestationType: "fast",
+    });
+    expect(report.cctpMessageVersion?.attestationDigest).toMatch(/^0x[0-9a-f]{64}$/);
+    expect(report.cctpMessageVersion?.attestationType).toBe("fast");
+    expect(JSON.stringify(report.cctpMessageVersion)).not.toContain(signature);
+  });
   it("persists only the bounded verification failure code with the attestation", async () => {
     let statement = "";
     let parameters: readonly unknown[] = [];
+    const observedVersion = {
+      messageNonce: nonce,
+      messageDigest: cctpMessageIdentity(raw)!.digest,
+      forwardTxHash: `0x${"12".repeat(32)}` as const,
+      providerStatus: "expired" as const,
+      attestationDigest: `0x${"34".repeat(32)}`,
+      attestationType: "standard" as const,
+      attestationTimestamp: null,
+      expirationBlock: "18446744073709551616",
+      observedAt: new Date("2026-11-19T09:00:00Z"),
+    };
     const db: Queryable = {
       query(sql, values = []) {
         statement = sql;
@@ -338,9 +393,13 @@ describe("CCTP forwarded destination proof", () => {
       nextAttemptAt: new Date("2026-11-19T09:01:00Z"),
       retryClass: null,
       verificationFailure: "recipient_mismatch",
+      cctpMessageVersions: [observedVersion],
     });
     expect(statement).toContain("verification_failure = EXCLUDED.verification_failure");
+    expect(statement).toContain("cctp_message_versions");
     expect(parameters[13]).toBe("recipient_mismatch");
+    expect(parameters[15]).toBe(JSON.stringify([observedVersion]));
+    expect(String(parameters[15])).not.toContain("signature");
   });
 });
 
@@ -403,6 +462,30 @@ describe("CCTP full message identity", () => {
     expect(shortMismatch.reference).toBeNull();
   });
 
+  it("recognizes CCTP replacement semantics without permitting burn-body changes", () => {
+    const changedCaller = hexToBytes(raw);
+    changedCaller[108] = 1;
+    const callerReplacement = toHex(changedCaller);
+    expect(inspectCctpReplacementEquivalence(raw, callerReplacement)).toEqual({
+      equivalent: true,
+      failure: null,
+    });
+
+    const changedRecipient = hexToBytes(raw);
+    changedRecipient[184] = 0x22;
+    expect(inspectCctpReplacementEquivalence(raw, toHex(changedRecipient))).toEqual({
+      equivalent: false,
+      failure: "recipient_mismatch",
+    });
+
+    const changedFee = hexToBytes(raw);
+    changedFee[311] = (changedFee[311] ?? 0) + 1;
+    expect(inspectCctpReplacementEquivalence(raw, toHex(changedFee))).toEqual({
+      equivalent: false,
+      failure: "invalid_message",
+    });
+  });
+
   it("retains every message candidate returned for one source transaction", async () => {
     const fetch = vi.fn(() =>
       Promise.resolve(
@@ -435,6 +518,41 @@ describe("CCTP full message identity", () => {
       raw,
       sibling,
     ]);
+    expect(result.report.candidates?.[0]?.cctpMessageVersion).toMatchObject({
+      messageNonce: nonce,
+      providerStatus: "attested",
+      attestationDigest: null,
+      expirationBlock: null,
+    });
+  });
+
+  it("keeps an expired original auditable without making the transfer terminal", async () => {
+    const fetch = vi.fn(() =>
+      Promise.resolve(
+        new Response(
+          JSON.stringify({
+            messages: [{ status: "expired", eventNonce: displayed, message: raw }],
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        ),
+      ),
+    );
+    const result = await new IrisClient("testnet", { fetch }).look({
+      transferId: 1n,
+      route: RouteKind.Cctp,
+      originChain: "stellar-testnet",
+      destinationChain: "sepolia",
+      nonce: 1n,
+      originTx: "source-burn-tx",
+      status: null,
+      checkFailures: 0,
+      retryAttempts: 0,
+      delivered: false,
+    });
+    expect(result.kind).toBe("found");
+    if (result.kind !== "found") return;
+    expect(result.report.status).toBe("pending");
+    expect(result.report.cctpMessageVersion?.providerStatus).toBe("expired");
   });
 
   describe("delivery association", () => {
@@ -582,6 +700,96 @@ describe("CCTP full message identity", () => {
       );
       expect(repeat.failure).toBeNull();
       expect(repeat.delivery).toEqual(first.delivery);
+    });
+
+    it("verifies the active replacement receipt while retaining the expired original reference", async () => {
+      const replacementBytes = hexToBytes(raw);
+      replacementBytes[108] = 1;
+      const replacement = toHex(replacementBytes);
+      const replacementIdentity = cctpMessageIdentity(replacement);
+      if (!replacementIdentity) throw new Error("Expected valid replacement identity");
+      const withReplacement: RailReport = {
+        ...report,
+        candidates: [
+          { ...report, status: "expired" },
+          {
+            ...report,
+            status: "attested",
+            messageBytes: replacement,
+            messageNonce: replacementIdentity.nonce,
+            messageDigest: replacementIdentity.digest,
+          },
+        ],
+      };
+
+      const result = await inspectCctpDelivery(config, database(stored), transfer, withReplacement);
+
+      expect(result.delivery).not.toBeNull();
+      if (!("storedEvidence" in result)) throw new Error("Expected stored CCTP proof evidence");
+      expect(result.storedEvidence.messageBytes).toBe(replacement);
+      expect(result.storedEvidence.messageDigest).toBe(replacementIdentity.digest);
+    });
+
+    it.each([
+      [196, "recipient_mismatch"],
+      [184, "invalid_message"],
+    ])("does not deliver when a replacement changes recipient byte %s", async (offset, failure) => {
+      const changedRecipient = hexToBytes(raw);
+      // The bytes32 recipient starts at 184; its EVM address starts after 12 padding bytes.
+      changedRecipient[offset] = 0x22;
+      const replacement = toHex(changedRecipient);
+      const replacementIdentity = cctpMessageIdentity(replacement);
+      if (!replacementIdentity) throw new Error("Expected valid replacement identity");
+      const withReplacement: RailReport = {
+        ...report,
+        candidates: [
+          { ...report, status: "expired" },
+          {
+            ...report,
+            status: "attested",
+            messageBytes: replacement,
+            messageNonce: replacementIdentity.nonce,
+            messageDigest: replacementIdentity.digest,
+          },
+        ],
+      };
+
+      const result = await inspectCctpDelivery(config, database(stored), transfer, withReplacement);
+
+      expect(result).toMatchObject({
+        delivery: null,
+        failure,
+        proofEvidence: null,
+      });
+    });
+
+    it("leaves unrecognized same-nonce replacement changes unresolved", async () => {
+      const changedFee = hexToBytes(raw);
+      changedFee[311] = (changedFee[311] ?? 0) + 1;
+      const replacement = toHex(changedFee);
+      const replacementIdentity = cctpMessageIdentity(replacement);
+      if (!replacementIdentity) throw new Error("Expected valid replacement identity");
+      const withReplacement: RailReport = {
+        ...report,
+        candidates: [
+          { ...report, status: "expired" },
+          {
+            ...report,
+            status: "attested",
+            messageBytes: replacement,
+            messageNonce: replacementIdentity.nonce,
+            messageDigest: replacementIdentity.digest,
+          },
+        ],
+      };
+
+      const result = await inspectCctpDelivery(config, database(stored), transfer, withReplacement);
+
+      expect(result).toMatchObject({
+        delivery: null,
+        failure: "invalid_message",
+        proofEvidence: null,
+      });
     });
 
     it("rejects a racing first-use code observation after rereading the immutable winner", async () => {
@@ -750,6 +958,26 @@ describe("CCTP full message identity", () => {
       expect(result.proofEvidence.mintAmount).toBe("99600000");
       expect(typeof result.proofEvidence.mintAmount).toBe("string");
       expect(result.proofEvidence.destinationChain).toBe("sepolia");
+      expect(result.storedEvidence.receiptLogIndex).toBe(4);
+      expect(result.storedEvidence.verificationContext).toMatchObject({
+        schema: "cctp-proof-verification/v1",
+        chainId: 11155111,
+        sourceDomain: 27,
+        destinationDomain: expected.destinationDomain,
+        destinationMessenger: expected.destinationMessenger,
+        messageTransmitter: expected.transmitter,
+        token: expected.token,
+        recipient: expected.recipient,
+        sourceAmount: expected.sourceAmount.toString(),
+        requiredConfirmations: 3,
+        observedConfirmations: "901",
+        receiptChecks: [
+          "successful_transaction",
+          "canonical_block_hash",
+          "exact_message_received_event",
+          "native_usdc_mint_from_zero_address",
+        ],
+      });
       // No credential or adapter address leaks
       const serialized = JSON.stringify(result.proofEvidence);
       expect(serialized).not.toMatch(/apiKey|secret|password|sourceAdapter|CARH6I/i);
@@ -764,6 +992,135 @@ describe("CCTP full message identity", () => {
       );
       expect(result.proofEvidence).toBeNull();
       expect(result.failure).toBe("message_already_delivered");
+    });
+
+    it("reopens a confirmed delivery when its saved destination block is orphaned", async () => {
+      const evidence = {
+        id: "71",
+        transfer_id: "41",
+        destination_chain: "sepolia",
+        tx_hash: hash,
+        block_number: "100",
+        block_hash: hash,
+        mint_log_index: "3",
+        receipt_log_index: 4,
+        message_nonce: identity.nonce,
+        message_digest: identity.digest,
+        message_bytes: raw,
+        token: expected.token.toLowerCase(),
+        recipient: expected.recipient.toLowerCase(),
+        amount: verified.amount.toString(),
+        source_binding: {
+          originChain: transfer.originChain,
+          nonce: transfer.nonce.toString(),
+          originTx: transfer.originTx,
+          destinationChain: transfer.destinationChain,
+          token: expected.sourceToken,
+          amount: expected.sourceAmount.toString(),
+          destination: stored.destination,
+        },
+      };
+      let evidenceStatus = "canonical";
+      let inboundExists = true;
+      let reopened = false;
+      const base = database(stored, [{ source_transfer_id: "41" }]);
+      const db: Transactional = {
+        async query(sql, params = []) {
+          if (sql.includes("FROM cctp_delivery_evidence WHERE status = 'canonical'"))
+            return { rows: evidenceStatus === "canonical" ? [evidence] : [], rowCount: 1 };
+          if (sql.includes("FROM outbound_transfer WHERE id = $1 AND route = $2"))
+            return { rows: [{ id: "41", route: RouteKind.Cctp, ...stored }], rowCount: 1 };
+          if (sql.includes("DELETE FROM inbound_delivery")) {
+            inboundExists = false;
+            return { rows: [], rowCount: 1 };
+          }
+          if (sql.includes("UPDATE rail_attestation SET status = 'attested'")) {
+            reopened = true;
+            return { rows: [], rowCount: 1 };
+          }
+          if (sql.includes("FROM inbound_delivery")) {
+            return inboundExists
+              ? base.query(sql, params)
+              : Promise.resolve({ rows: [], rowCount: 0 });
+          }
+          if (sql.includes("UPDATE cctp_delivery_evidence SET status = 'orphaned'")) {
+            evidenceStatus = "orphaned";
+            return { rows: [{ id: "71" }], rowCount: 1 };
+          }
+          if (sql.includes("SELECT id FROM outbound_transfer WHERE id = $1 FOR UPDATE"))
+            return { rows: [{ id: "41" }], rowCount: 1 };
+          return base.query(sql, params);
+        },
+        transaction(work) {
+          return work(this);
+        },
+      };
+      evm.getBlock.mockResolvedValueOnce({
+        hash: `0x${"aa".repeat(32)}`,
+        timestamp: 1700000000n,
+      });
+
+      const count = await revalidateCctpDeliveryProofs(config, db, 10);
+
+      expect(count).toBe(1);
+      expect(evidenceStatus).toBe("orphaned");
+      expect(inboundExists).toBe(false);
+      expect(reopened).toBe(true);
+      expect(evm.getTransactionReceipt).toHaveBeenCalledWith({ hash });
+    });
+
+    it("retains a canonical proof's exact integer amount and token during revalidation", async () => {
+      const evidence = {
+        id: "72",
+        transfer_id: "41",
+        destination_chain: "sepolia",
+        tx_hash: hash,
+        block_number: "100",
+        block_hash: hash,
+        mint_log_index: "3",
+        receipt_log_index: 4,
+        message_nonce: identity.nonce,
+        message_digest: identity.digest,
+        message_bytes: raw,
+        token: expected.token.toLowerCase(),
+        recipient: expected.recipient.toLowerCase(),
+        amount: verified.amount.toString(),
+        source_binding: {
+          originChain: transfer.originChain,
+          nonce: transfer.nonce.toString(),
+          originTx: transfer.originTx,
+          destinationChain: transfer.destinationChain,
+          token: expected.sourceToken,
+          amount: expected.sourceAmount.toString(),
+          destination: stored.destination,
+        },
+      };
+      let markedCanonical = false;
+      const base = database(stored, [{ source_transfer_id: "41" }]);
+      const db: Transactional = {
+        async query(sql, params = []) {
+          if (sql.includes("FROM cctp_delivery_evidence WHERE status = 'canonical'"))
+            return { rows: [evidence], rowCount: 1 };
+          if (sql.includes("FROM outbound_transfer WHERE id = $1 AND route = $2"))
+            return { rows: [{ id: "41", route: RouteKind.Cctp, ...stored }], rowCount: 1 };
+          if (sql.includes("UPDATE cctp_delivery_evidence SET last_revalidated_at = now()")) {
+            markedCanonical = true;
+            expect(evidence.amount).toBe("99600000");
+            expect(evidence.token).toBe(expected.token.toLowerCase());
+            return { rows: [], rowCount: 1 };
+          }
+          return base.query(sql, params);
+        },
+        transaction(work) {
+          return work(this);
+        },
+      };
+
+      const count = await revalidateCctpDeliveryProofs(config, db, 10);
+
+      expect(count).toBe(0);
+      expect(markedCanonical).toBe(true);
+      expect(evm.getTransactionReceipt).toHaveBeenCalledWith({ hash });
     });
   });
 });

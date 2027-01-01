@@ -27,6 +27,8 @@ export interface ReadinessReport {
 }
 
 export interface ReadinessSource {
+  /** Registered component identity, used when readiness throws instead of returning a report. */
+  readonly name?: string;
   /**
    * Answer from cached state, not by making a network call.
    *
@@ -57,7 +59,7 @@ export function fixedReadiness(
   state: ReadinessState,
   detail: string,
 ): ReadinessSource {
-  return { readiness: () => ({ name, state, detail }) };
+  return { name, readiness: () => ({ name, state, detail }) };
 }
 
 export interface RedisPingable {
@@ -140,6 +142,7 @@ export function redisReadiness(
   options: RedisHealthOptions = {},
 ): ReadinessSource {
   return {
+    name: "redis",
     readiness: () => checkRedisHealth(redis, options),
   };
 }
@@ -149,6 +152,7 @@ export function bullmqWorkersReadiness(
   name = "bullmq",
 ): ReadinessSource {
   return {
+    name,
     readiness: async () => {
       for (const worker of workers) {
         const isPaused = typeof worker.isPaused === "function" ? await worker.isPaused() : false;
@@ -192,7 +196,7 @@ export class ReadinessRegistry {
         checks.push(await source.readiness());
       } catch (error) {
         checks.push({
-          name: "unknown",
+          name: source.name ?? "unknown",
           state: "down",
           detail: `readiness check threw: ${sanitizeDiagnosticText(error instanceof Error ? error.message : String(error))}`,
         });
@@ -573,6 +577,21 @@ export function evaluateReadiness(
       effectiveStates.push("down");
     }
   }
+  const categoryOrder: readonly (DependencyKind | "unknown")[] = [
+    "database",
+    "indexer",
+    "rails",
+    "keeper",
+    "unknown",
+  ];
+  checks.sort((left, right) => {
+    const categoryDifference =
+      categoryOrder.indexOf(left.dependency) - categoryOrder.indexOf(right.dependency);
+    if (categoryDifference !== 0) return categoryDifference;
+    if (left.name < right.name) return -1;
+    if (left.name > right.name) return 1;
+    return 0;
+  });
   const state: ReadinessState = effectiveStates.includes("down")
     ? "down"
     : effectiveStates.includes("degraded")

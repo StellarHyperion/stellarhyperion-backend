@@ -1,0 +1,67 @@
+{
+  "baseline": {
+    "messages": [
+      {
+        "status": "complete",
+        "eventNonce": "0xabababababababababababababababababababababababababababababababab",
+        "message": "0x000000010000001b00000000abababababababababababababababababababababababababababababababab111111111111111111111111111111111111111111111111111111111111111122222222222222222222222222222222222222222222222222222222222222220000000000000000000000000000000000000000000000000000000000000000000007d000007d0deadbee",
+        "attestation": "0xcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd",
+        "attestationTimestamp": "2026-11-19T10:00:00.000Z",
+        "forwardTxHash": "0x1212121212121212121212121212121212121212121212121212121212121212",
+        "decodedMessage": {
+          "decodedMessageBody": {
+            "expirationBlock": "99999999"
+          }
+        }
+      }
+    ],
+    "sourceTxHash": "0xabababababababababababababababababababababababababababababababab"
+  },
+  "extended": {
+    "messages": [
+      {
+        "status": "complete",
+        "eventNonce": "0xabababababababababababababababababababababababababababababababab",
+        "message": "0x000000010000001b00000000abababababababababababababababababababababababababababababababab111111111111111111111111111111111111111111111111111111111111111122222222222222222222222222222222222222222222222222222222222222220000000000000000000000000000000000000000000000000000000000000000000007d000007d0deadbee",
+        "attestation": "0xcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd",
+        "attestationTimestamp": "2026-11-19T10:00:00.000Z",
+        "forwardTxHash": "0x1212121212121212121212121212121212121212121212121212121212121212",
+        "decodedMessage": {
+          "decodedMessageBody": {
+            "expirationBlock": "99999999",
+            "hookData": {
+              "version": 2,
+              "feeTier": "standard",
+              "nestedTags": ["iris-v2", "cctp"]
+            }
+          },
+          "headerExtension": {
+            "finalitySource": "confirmed",
+            "checkpoints": [101, 102]
+          }
+        },
+        "forwardingMeta": {
+          "relayerCluster": "us-east-1",
+          "feeQuote": {
+            "currency": "USDC",
+            "maxFee": "50000"
+          }
+        }
+      }
+    ],
+    "sourceTxHash": "0xabababababababababababababababababababababababababababababababab",
+    "pagination": {
+      "nextCursor": null,
+      "cursorMeta": {
+        "page": 1,
+        "totalPages": 1
+      }
+    },
+    "providerExtensions": {
+      "schemaRevision": "2026-11",
+      "trace": {
+        "region": "sandbox"
+      }
+    }
+  }
+}

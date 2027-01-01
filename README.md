@@ -1,5 +1,8 @@
 # Hyperion backend
 
+<!-- documented-env: API_READ_TABLES, HYPERION_DATABASE_BENCHMARK, HYPERION_DATABASE_URL, HYPERION_REHEARSAL_ALLOW_PROTECTED, HYPERION_REHEARSAL_DATABASE_URL, MIGRATION_DATABASE_URL, NEXT_PUBLIC_HYPERION_API_URL, TEST_DATABASE_URL -->
+<!-- host-provided: GITHUB_SHA, HYPERION_REVISION -->
+
 [App](https://stellarhyperion.vercel.app/) | [Public API health](https://stellarhyperion-backend.vercel.app/health) | [Contracts and deployment evidence](https://github.com/StellarHyperion/stellarhyperion-contracts)
 
 Indexes Hyperion contract events, serves public transfer/claim history, polls rail status and optionally submits Stellar maintenance transactions. The checked-in deployment is the Stellar Testnet router. Active routes deliver Stellar USDC through Axelar ITS to Ethereum Sepolia, or through Circle CCTP to native USDC on Ethereum Sepolia, Base Sepolia and Arc Testnet. The frontend can first convert other liquid classic Stellar assets into USDC. The wallet-owned deployment is active; signed deployment and successful transfer evidence are described in the contracts repository's `docs/TESTNET_ACTIVATION.md`.
@@ -9,6 +12,7 @@ Indexes Hyperion contract events, serves public transfer/claim history, polls ra
 - Corrected transfer, claim, health and metrics queries against the migrated schema, plus Stellar RPC retention/error handling. Regression tests run the actual migrations in embedded PostgreSQL.
 - Added independent destination-receipt verification for paid ITS and CCTP, including recipient, token identity, amount, finality and confirmations. API history exposes the actual destination payout and its precision.
 - Published the API with persistent managed PostgreSQL and a scheduled catch-up indexer, and added signer-backed Stellar maintenance for optional keeper deployments. Compatible dependency patches resolved the reported HTTP redirect and test-tooling advisories.
+- [EVM backfill resource sizing](docs/evm-backfill-resource-sizing.md) describes density-based bandwidth/write estimates, safe batch sizing, progress indicators and exit-state interpretation.
 
 ## Run
 
@@ -74,7 +78,7 @@ not logged.
 
 ## Deploy on Vercel
 
-The `hyperion-backend` Vercel project serves [stellarhyperion-backend.vercel.app](https://stellarhyperion-backend.vercel.app). Configure its production `DATABASE_URL` through Vercel environment variables with a managed PostgreSQL connection and TLS. Keep the value server-side. Set `HYPERION_NETWORK` and `HYPERION_DEPLOYMENTS_FILE` explicitly to the intended network and deployment record. Redis and signing keys are unnecessary while `KEEPER_ENABLED=false`.
+The `hyperion-backend` Vercel project serves [stellarhyperion-backend.vercel.app](https://stellarhyperion-backend.vercel.app). Configure its production `API_DATABASE_URL` (a read-only API reader; existing projects may still use `DATABASE_URL`) through Vercel environment variables with a managed PostgreSQL connection and TLS. Keep the value server-side. Set `HYPERION_NETWORK` and `HYPERION_DEPLOYMENTS_FILE` explicitly to the intended network and deployment record. Redis and signing keys are unnecessary while `KEEPER_ENABLED=false`.
 
 `vercel.json` includes the deployment metadata in the API function. Production indexing runs in [the testnet indexer workflow](.github/workflows/indexer.yml), independently of requests to the API. Store the same database connection as the repository Actions secret `HYPERION_DATABASE_URL`. Each run applies pending SQL migrations and runs the real indexer and bridge pollers for 150 seconds, with graceful shutdown and a persisted PostgreSQL cursor. The concurrency group prevents overlapping hosted jobs. No signer is configured.
 
@@ -105,6 +109,39 @@ not only the `HYPERION_DATABASE_ROLE=read-only` label. The serverless entrypoint
 background writers. Indexer, rail or keeper processes require `HYPERION_DATABASE_ROLE=read-write`
 and a separately provisioned worker credential. Keep migration privileges separate from both.
 
+### Separate database credentials
+
+Each kind of database access has its own connection variable. All three are server-side only and
+are never printed:
+
+| Variable                 | Used by                                                               | Role                            |
+| ------------------------ | --------------------------------------------------------------------- | ------------------------------- |
+| `API_DATABASE_URL`       | The public API (`api/index.ts` and the HTTP server in `dist/main.js`) | Read-only API reader (above)    |
+| `DATABASE_URL`           | Indexer, rail and keeper writes, and operator CLIs                    | Worker writer (`read-write`)    |
+| `MIGRATION_DATABASE_URL` | `npm run migrate`, `migrate:up`, `migrate:down`                       | Migration owner with DDL rights |
+
+- **API-only deployments** (Vercel, or any process with indexer, rails and keeper disabled) need
+  only `API_DATABASE_URL`. Leave `DATABASE_URL` and `MIGRATION_DATABASE_URL` out of that
+  environment. If both API and writer URLs are present, an API-only process still opens only
+  `API_DATABASE_URL`.
+- **Writer processes** (the Dockerfile's default) use `DATABASE_URL` for workers. Set
+  `API_DATABASE_URL` too and the HTTP server reads through a second pool on that credential, with
+  `default_transaction_read_only`. Startup checks the role's real Postgres privileges and refuses
+  it if it can write. While writers are enabled, `API_DATABASE_URL` must be a different credential
+  from `DATABASE_URL`.
+- **Migrations** read `MIGRATION_DATABASE_URL`, falling back to `DATABASE_URL` for existing
+  setups. They refuse `API_DATABASE_URL`. `bin/migrate.mjs` hands the chosen value to
+  node-pg-migrate through a private environment variable, never on the command line.
+- **Diagnostics** report only `hasDatabaseUrl` and `separateApiDatabase` booleans. Configuration
+  errors name the variable, never its value. Logs redact `databaseUrl`, `apiDatabaseUrl` and
+  `migrationDatabaseUrl`.
+
+Compatibility: deployments with only `DATABASE_URL` keep working unchanged. The API shares that
+connection, and migrations use it. To move to least privilege, create the API reader and
+migration owner roles, set `API_DATABASE_URL` and `MIGRATION_DATABASE_URL`, then remove
+`DATABASE_URL` from API-only environments. Nothing in the schema, API responses or ingestion
+changes.
+
 Vercel's installed Git integration publishes `main`. GitHub Actions runs validation and the scheduled indexer; it does not need a Vercel deployment token.
 
 ### Serverless deployment (Vercel)
@@ -115,15 +152,30 @@ Each warm invocation pings the database before handing off its HTTP request. Ini
 
 The cache belongs to one execution environment; separate serverless instances each have their own two-connection budget. `closeApp()` provides an explicit restart boundary for the harness and drains pending initialization before disposal. No platform shutdown callback is assumed. Run `npm run test -- test/unit/serverless-lifecycle.test.ts` for overlap/failure fixtures and, after migrating a dedicated local `TEST_DATABASE_URL`, `npm run test -- test/integration/serverless-lifecycle.test.ts` for repeated restart, pool limits, real read-only grants and terminated-idle-connection recovery.
 
-Background processes must be disabled in serverless functions: `INDEXER_ENABLED=false`, `RAILS_ENABLED=false`, and `KEEPER_ENABLED=false`. Furthermore, database credentials must use `HYPERION_DATABASE_ROLE=read-only`.
+Background processes must be disabled in serverless functions: `INDEXER_ENABLED=false`, `RAILS_ENABLED=false`, and `KEEPER_ENABLED=false`. Furthermore, database credentials must use `HYPERION_DATABASE_ROLE=read-only`. Configure the function with `API_DATABASE_URL` (see [Separate database credentials](#separate-database-credentials)); it then needs no `DATABASE_URL` at all.
 
 ## What establishes status
 
+The machine-readable OpenAPI 3.1 contract is served at `GET /openapi.json`. Read endpoints accept
+`X-API-Schema-Version: 1.0` (the default) or `1.1`; version 1.1 adds forward-compatible metadata
+without changing response fields. Amounts, nonces, block heights and wide numeric identifiers are
+decimal strings, and clients should ignore unknown metadata and error fields.
+
 Stellar router events establish source transfers and claim changes. The EVM watcher indexes configured Hyperion routers with confirmation and reorg checks. The default record does not deploy an EVM Hyperion router.
+
+For Stellar RPC failover and retention-floor decisions, see the
+[provider continuity guide](docs/stellar-provider-switch.md). Supported router tags and deployed
+record schemas are listed in the [Stellar event compatibility matrix](docs/stellar-event-compatibility.md).
 
 For direct Stellar ITS transfers, Axelar's status API supplies a candidate destination transaction. Delivery is recorded only after the destination RPC confirms a successful receipt, sufficient confirmations, the matching ITS command/token/source/recipient/amount event and a matching token payment. The received asset is the ITS representation of Stellar USDC, with seven decimals. A rail API `executed` status alone is not delivery.
 
+See [Axelar receipt evidence examples](docs/axelar-receipt-evidence.md) for sanitized examples of unrelated token transfers, a qualifying payment, and a provider-only candidate.
+
 For CCTP, Circle's forwarding hash is a candidate only. The backend binds the attested message to the source transfer, then verifies finalized Circle message execution and the exact native-USDC mint to the recipient in a successful confirmed canonical destination receipt. Activity exposes the actual received amount, token and six-decimal precision, separately from the source amount before forwarding fees. After applying `1792800000000_cctp-verification-failure-reasons`, transfer and backlog responses also expose a nullable `verificationFailure` category. Recipient, domain, token and amount mismatches remain distinct; missing evidence stays pending and retryable without consuming the provider failure budget. A category never proves delivery. Provider text is bounded and redacted, and oversized message/signature payloads are omitted. Real acceptance on all three destinations is recorded in `deployments/evidence/2026-10-29-cctp.json` in the contracts repository.
+
+To produce a shareable Iris-shaped fixture from a local provider response, pipe its JSON to
+`npm run --silent cctp:fixture:scrub`. The scrubber drops message bytes and signatures, removes
+unrecognized fields and URL details, and bounds input size, candidate count and output size.
 
 Unknown or unreachable APIs produce errors; there are no fabricated deliveries or fallback attestations. Claims, route health and metrics query the actual migrated schema. Transfer amounts remain base-unit integer strings, with decimals/symbol supplied from deployment metadata when known.
 
@@ -168,6 +220,10 @@ A claim number identifies funds parked by a destination router after an unsucces
 ## Keeper
 
 `KEEPER_ENABLED=true` enables BullMQ jobs for router `keep_alive` and Stellar `settle_claim`. Supply a funded testnet `KEEPER_STELLAR_SECRET` from your secret store to submit them. With no signer, jobs report zero confirmed changes and dry-run status. Secrets are redacted from structured logs.
+
+For an isolated TTL/claim discovery walkthrough using in-memory fixtures, a throwaway signer and
+a fake RPC client, see [the safe keeper sandbox walkthrough](docs/keeper-sandbox-walkthrough.md).
+The fixture-based walkthrough does not start the worker or contact a Stellar network.
 
 ### Signed transaction checkpoints
 
@@ -222,7 +278,11 @@ for a seeded history.
 - `GET /v1/transfers`, with sender/recipient/chain/route/search/limit/offset filters. Responses
   also include an opaque `nextCursor`; pass it back with the same filters for stable keyset
   pagination. Cursors are scoped to the descending transfer-id order and reject mismatched filters.
-- `GET /v1/transfers/by-tx/:txHash`, `GET /v1/transfers/:originChain/:nonce`
+  Observed-time windows use `observedAfter` (inclusive) and `observedBefore` (exclusive) UTC bounds.
+- `GET /v1/transfers/by-tx/:txHash`, `GET /v1/transfers/by-tx/:originChain/:txHash`,
+  `GET /v1/transfers/by-tx/:originChain/:originRouter/:txHash`, `GET /v1/transfers/:originChain/:nonce`
+  An unscoped transaction lookup reports ambiguity; scope it to a deployment to select one transfer.
+- `GET /v1/transfers/by-destination-tx/:destinationChain/:txHash` returns up to 100 distinct transfers backed by verified destination proof records; `truncated` indicates additional matches
 - `GET /v1/claims`, `GET /v1/claims/:chain/:claimId`
 - `GET /v1/routes/health`, `GET /v1/metrics`
 
@@ -233,11 +293,30 @@ finishes so a delayed cancellation cannot affect a later request. The statement 
 server-side safeguard. SSE uses opaque, transfer-scoped full-width history cursors. Reconnection with
 `Last-Event-ID` replays committed `rail_transition` events from PostgreSQL, including changes made while
 the client was disconnected, then emits the current `transfer_update` snapshot. Replay is bounded to
-100 transitions and cursors expire after 15 minutes. Invalid, expired or oversized replay windows return
+100 transitions and cursors expire after 15 minutes. Each stream opens with an SSE `retry`
+directive, sent in its own block without an `id`, so it changes no event ID. Its value is the poll interval,
+at least 3 seconds and at most 30 seconds, which keeps every reconnect well inside the cursor TTL. The
+directive is repeated before a `resync` event or before the stream closes after a failed poll. Invalid, expired or oversized replay windows return
 `409 cursor_expired` with `resync=true`; reconnect without the cursor. Slow clients wait for socket drain
-within a bounded budget, and disconnected clients stop polling.
+within a bounded budget, and disconnected clients stop polling. See
+[Live event-stream delivery](docs/live-event-stream-delivery.md) for `EventSource` and `fetch`
+client examples, reconnect and cursor-resync handling, and browser credentials assumptions.
 
 `npm run check` runs formatting, lint, type checking and tests. Schema/API regressions execute repository migrations in embedded PostgreSQL (PGlite). The full PostgreSQL integration suite requires `TEST_DATABASE_URL`; it is skipped when unset. Use `npm run build` for emitted production code.
+
+### Offline fixture smoke
+
+`npm run smoke:offline` is a quick check that needs no PostgreSQL, Redis or public network. It runs
+one read API request (`GET /v1/transfers/:id`) against fixture database rows and one Stellar
+watcher scan against a fake RPC and a recording database. The test fails if anything opens a
+socket or calls `fetch`, so a change that starts contacting a dependency is caught. It is part of
+`npm test`, and it finishes in a few seconds on a fresh clone after `npm ci`.
+
+It is not the integration gate. `ci.yml` runs the full suite against a real PostgreSQL service
+(`TEST_DATABASE_URL`), executing migrations, real SQL, transaction and lease behaviour, and
+database-backed restart and replay. The smoke never runs SQL. Its fakes only record queries, so it
+cannot catch schema drift, constraint violations, query mistakes or concurrency bugs. Use it to
+confirm a checkout wires up before running `npm run check` or the integration suite.
 
 RPC event retention is finite. A fresh deployment record may predate the public RPC's retained history; initialize `STELLAR_START_LEDGER` within retained history only if you accept that older events are unavailable, or use a historical provider. Check readiness and logs rather than treating an empty database as complete history.
 
@@ -269,6 +348,15 @@ Use `npm run evm:backfill -- start <operator> <chain> <from> <to>` on a trusted
 local machine with database access. The returned job ID supports `resume` and
 `cancel` commands with the same operator. Owner is audit metadata, not HTTP
 authentication. The public API exposes only bounded job status reads.
+
+`npm run evm:backfill -- export <chain> <from> <to>` writes a portable,
+versioned JSON backfill plan manifest containing the planned chain, deployment,
+inclusive block bounds and finality assumptions. `preview <manifest-file>` (or
+`import <manifest-file>`) validates that manifest against local configuration
+and prints the bounded range and page preview without creating a job, touching
+the database or making RPC calls. The manifest schema version is `1`; manifests
+from another chain, deployment, finality policy or unbounded/unsupported range
+are rejected.
 
 Jobs commit range progress in the same PostgreSQL transaction as their events.
 Stopping the process rolls back its unfinished range; resume uses the saved
@@ -453,6 +541,16 @@ one retained failed job with `npm run keeper:requeue -- --job-id <id> --reviewed
 nonterminal outcomes block the retry. Reviews are recorded in `keeper_requeue_audit`. Database
 submission checkpoints are retained independently of BullMQ history.
 
+Before requeueing, `npm run keeper:summary -- --job-id <id>` prints a read-only JSON summary of one
+retained job that is safe to share in an incident channel. It contains the public job kind
+(`ttl-bump`, `claim-settlement` or `unsupported`), the queue state, a fixed terminal category
+(`maintenance_paused`, `spending_cap_reached`, `unresolved_submission`, `transaction_failed`,
+`network_unverified`, `signer_unavailable`, `invalid_payload`, `unsupported_job` or
+`unclassified`), a safe next action and whether the job may be requeued. It never prints the raw
+error, stack trace, payload, job options, queue name or Redis connection. An unknown or expired ID
+prints `"status": "not_found"` and exits with code 3. A job that has not failed reports
+`"status": "not_failed"`. The command only reads Redis and does not need the database.
+
 Configure `KEEPER_STELLAR_SECRETS` as the comma-separated local signer secret sources and
 `KEEPER_STELLAR_ACTIVE_SIGNER` as one configured public key. Startup verifies the account's
 Stellar network and positive balance, then reconciles up to100 old pending public hashes before
@@ -473,7 +571,7 @@ snapshot and matching destination chain, command, transaction, recipient, token 
 amount. Migration179320 adds nullable source bindings; legacy proofs without that snapshot are
 reported as `missing_source_binding`. Missing backend history and missing canonical proof are
 reported explicitly. Source changes during verification are rejected before proof admission.
-Recoverable provider gas errors remain retryable and cannot by themselves establish payment.
+Recoverable provider gas errors remain retryable and cannot by themselves establish payment. See [Axelar recovery without gas top-ups](docs/axelar-receipt-evidence.md#4-interpreting-axelar-recovery-without-gas-top-ups) for read-only operator checks, supported recovery paths, and manual actions not available in the backend.
 
 ### Public API error compatibility
 
@@ -544,3 +642,17 @@ forwarded transaction and payment-proof material; it cannot create delivered rec
 PostgreSQL rail tests verify overlapping workers claim separate rows, reopening pools retains
 retry deadlines, unrelated rails progress during provider cooldown, and faults leave source
 amounts and destination delivery records intact.
+
+### Shared keeper signer leases
+
+Each maintenance submission acquires a unique expiring lease for the funded Stellar account and
+network. Replicas using the same signer share this lease even when their router addresses differ.
+Concurrent jobs in one process use separate owner tokens. Preparation renews only a live lease;
+expired or replaced ownership cannot sign a new operation.
+
+Signing holds a PostgreSQL row lock through the committed public checkpoint and broadcast, so
+lease takeover cannot race the send. Unknown hashes still block fresh envelopes until their exact
+on-chain outcome is terminal. A disconnected or crashed database session releases its locks; a
+frozen process has a two-minute idle transaction timeout, after which the expired lease can be
+recovered. No signed envelope or private key is persisted. Existing signer rotation checks remain
+required before a replacement funded account starts.

@@ -11,10 +11,11 @@ import {
 import type { Hex } from "viem";
 import type { Logger } from "pino";
 import { isDestinationVerificationChain, type AppConfig } from "../../config/config.js";
-import type { Queryable } from "../../db/pool.js";
+import type { Queryable, Transactional } from "../../db/pool.js";
 import { bigintOf, text, textOrNull } from "../../db/rows.js";
 import type { PendingTransfer, RailCandidate, RailReport } from "../types.js";
 import type { VerifiedDelivery } from "../axelar/delivery.js";
+import type { CctpDeliveryEvidenceRow } from "../../chains/writers.js";
 import {
   destinationVerificationViemClient,
   withDestinationVerification,
@@ -29,7 +30,9 @@ import {
   evaluateCctpContractIdentity,
   inspectCctpMessage,
   inspectCctpPayment,
+  inspectCctpReplacementEquivalence,
   type CctpProofEvidence,
+  type CctpVerificationContext,
   type CctpContractRole,
   type CctpContractObservation,
   type ExpectedCctpTransfer,
@@ -48,6 +51,7 @@ export interface CctpDeliverySuccess {
    * provider credential or internal adapter address appears in this structure.
    */
   readonly proofEvidence: CctpProofEvidence;
+  readonly storedEvidence: CctpDeliveryEvidenceRow;
 }
 
 /** Returned by inspectCctpDelivery when delivery cannot be confirmed. */
@@ -64,6 +68,12 @@ export interface DeliveryVerificationOptions {
   readonly logger?: Logger;
   readonly clientForUrl?: DestinationVerificationClientFactory;
   readonly candidateReceiptCache?: BoundedCandidateReceiptCache;
+}
+
+export interface CctpRevalidationOptions {
+  readonly signal?: AbortSignal;
+  readonly logger?: Logger;
+  readonly clientForUrl?: DestinationVerificationClientFactory;
 }
 
 /**
@@ -182,8 +192,9 @@ export async function inspectCctpDelivery(
     failure,
     proofEvidence: null,
   });
-  if (transfer.route !== RouteKind.Cctp || transfer.originChain !== "stellar-testnet")
-    return noResult();
+  if (transfer.route !== RouteKind.Cctp) return noResult();
+  if (transfer.originChain !== "stellar-testnet")
+    return failed("inbound_contract_capability_missing");
   if (!isChainKey(transfer.destinationChain)) return failed("configuration_unavailable");
   if (!isDestinationVerificationChain(transfer.destinationChain))
     return failed("configuration_unavailable");
@@ -240,12 +251,10 @@ export async function inspectCctpDelivery(
     identity: NonNullable<ReturnType<typeof cctpMessageIdentity>>;
     message: Extract<ReturnType<typeof inspectCctpMessage>, { failure: null }>;
   }[] = [];
+  const sameNonceFailures = new Map<string, CctpVerificationFailure>();
+  const sameNonceMessages = new Map<string, Hex[]>();
   let firstFailure: CctpVerificationFailure | null = null;
   for (const candidate of candidates) {
-    if (!candidate.forwardTxHash) {
-      firstFailure ??= "forward_tx_missing";
-      continue;
-    }
     if (!candidate.messageBytes) {
       firstFailure ??= "message_missing";
       continue;
@@ -259,17 +268,29 @@ export async function inspectCctpDelivery(
     }
     const raw = candidate.messageBytes as Hex;
     const identity = cctpMessageIdentity(raw);
+    if (!identity) {
+      firstFailure ??= "invalid_message";
+      continue;
+    }
     if (
-      !identity ||
       (candidate.messageNonce != null && candidate.messageNonce.toLowerCase() !== identity.nonce) ||
       (candidate.messageDigest != null && candidate.messageDigest.toLowerCase() !== identity.digest)
     ) {
+      sameNonceFailures.set(identity.nonce, "invalid_message");
       firstFailure ??= "invalid_message";
       continue;
     }
     const message = inspectCctpMessage(raw, expected);
     if (message.failure !== null) {
+      sameNonceFailures.set(identity.nonce, message.failure);
       firstFailure ??= message.failure;
+      continue;
+    }
+    const sameNonce = sameNonceMessages.get(identity.nonce) ?? [];
+    sameNonce.push(raw);
+    sameNonceMessages.set(identity.nonce, sameNonce);
+    if (!candidate.forwardTxHash) {
+      firstFailure ??= "forward_tx_missing";
       continue;
     }
     matches.push({ candidate, raw, identity, message });
@@ -278,8 +299,25 @@ export async function inspectCctpDelivery(
   // to choose between two complete matches. Keeping that ambiguity unverified prevents a burn
   // from being associated with the wrong transfer on replay.
   if (matches.length === 0) return failed(firstFailure ?? "invalid_message");
-  if (matches.length > 1) return failed("invalid_message");
-  const match = matches[0];
+  const messageNonce = matches[0]?.identity.nonce;
+  if (!messageNonce) return failed(firstFailure ?? "invalid_message");
+  if (matches.some((candidate) => candidate.identity.nonce !== messageNonce))
+    return failed("invalid_message");
+  if (new Set(matches.map(({ identity }) => identity.digest)).size !== matches.length)
+    return failed("invalid_message");
+  const sameNonceFailure = sameNonceFailures.get(messageNonce);
+  if (sameNonceFailure !== undefined) return failed(sameNonceFailure);
+  const original = matches[0];
+  if (!original) return failed(firstFailure ?? "invalid_message");
+  for (const raw of sameNonceMessages.get(messageNonce) ?? []) {
+    if (raw.toLowerCase() === original.raw.toLowerCase()) continue;
+    const equivalence = inspectCctpReplacementEquivalence(original.raw, raw);
+    if (!equivalence.equivalent) return failed(equivalence.failure);
+  }
+  // Prefer the provider's non-expired candidate as the receipt lookup hint. The receipt and
+  // exact MessageReceived/mint checks below remain the only delivery authority.
+  const match =
+    matches.filter(({ candidate }) => candidate.status !== "expired").at(-1) ?? matches.at(-1);
   if (match === undefined) return failed(firstFailure ?? "invalid_message");
   const { candidate, raw, identity, message } = match;
   const forwardTxHash = candidate.forwardTxHash;
@@ -438,10 +476,71 @@ export async function inspectCctpDelivery(
         mintAmount: message.amount.toString(),
         destinationChain: transfer.destinationChain,
       };
+      const sourceBinding = {
+        originChain: transfer.originChain,
+        nonce: bigintOf(stored, "nonce").toString(),
+        originTx: text(stored, "origin_tx"),
+        destinationChain: transfer.destinationChain,
+        token: text(stored, "token"),
+        amount: bigintOf(stored, "net_amount").toString(),
+        destination: text(stored, "destination"),
+      };
+      const storedEvidence: CctpDeliveryEvidenceRow = {
+        transferId: transfer.transferId,
+        destinationChain: transfer.destinationChain,
+        txHash: receipt.transactionHash,
+        blockNumber: receipt.blockNumber,
+        blockHash: receipt.blockHash,
+        mintLogIndex: payment.logIndex,
+        messageNonce: identity.nonce,
+        messageDigest: identity.digest,
+        messageBytes: raw,
+        receiptLogIndex: paymentResult.receiptLogIndex,
+        token: token.address.toLowerCase(),
+        recipient: expected.recipient.toLowerCase(),
+        amount: message.amount,
+        verificationContext: {
+          schema: "cctp-proof-verification/v1",
+          chainId: destination.chainId,
+          sourceDomain: 27,
+          destinationDomain: expected.destinationDomain,
+          sourceToken: expected.sourceToken,
+          sourceAdapter: expected.sourceAdapter,
+          sourceMessenger: expected.sourceMessenger,
+          destinationMessenger: expected.destinationMessenger,
+          messageTransmitter: expected.transmitter,
+          token: expected.token,
+          recipient: expected.recipient,
+          sourceAmount: expected.sourceAmount.toString(),
+          requiredConfirmations: destination.confirmations,
+          observedConfirmations: (head - receipt.blockNumber + 1n).toString(),
+          contractObservations: observations,
+          contractBaselines: observations.flatMap((observation) => {
+            const baseline = baselines.get(observation.role);
+            return baseline === undefined
+              ? []
+              : [
+                  {
+                    role: observation.role,
+                    address: baseline.address,
+                    codeHash: baseline.codeHash,
+                  },
+                ];
+          }),
+          receiptChecks: [
+            "successful_transaction",
+            "canonical_block_hash",
+            "exact_message_received_event",
+            "native_usdc_mint_from_zero_address",
+          ],
+        } satisfies CctpVerificationContext,
+        sourceBinding,
+      };
 
       return {
         failure: null,
         proofEvidence,
+        storedEvidence,
         delivery: {
           at: {
             chainKey: transfer.destinationChain,
@@ -479,4 +578,203 @@ export async function verifyCctpDelivery(
   options: DeliveryVerificationOptions = {},
 ): Promise<VerifiedDelivery | null> {
   return (await inspectCctpDelivery(config, db, transfer, report, options)).delivery;
+}
+
+/**
+ * Revalidate previously confirmed CCTP destination proofs without consulting Iris or submitting
+ * any transactions. A proof is reopened only when its saved receipt/payment no longer verifies.
+ */
+export async function revalidateCctpDeliveryProofs(
+  config: AppConfig,
+  db: Transactional,
+  limit: number,
+  options: CctpRevalidationOptions = {},
+): Promise<number> {
+  if (!Number.isSafeInteger(limit) || limit < 1 || limit > 1000)
+    throw new Error("CCTP revalidation batch must be between 1 and 1000.");
+
+  const { rows } = await db.query(
+    `SELECT id, transfer_id, destination_chain, tx_hash, block_number, block_hash,
+            mint_log_index, message_nonce, message_digest, message_bytes, token, recipient,
+            amount::text, source_binding, receipt_log_index, verification_context
+       FROM cctp_delivery_evidence WHERE status = 'canonical'
+      ORDER BY last_revalidated_at NULLS FIRST, block_number, id LIMIT $1`,
+    [limit],
+  );
+  let orphaned = 0;
+  for (const row of rows) {
+    options.signal?.throwIfAborted();
+    const transferId = bigintOf(row, "transfer_id");
+    const id = bigintOf(row, "id");
+    const source = (
+      await db.query(
+        `SELECT id, route, origin_chain, nonce, origin_tx, destination_chain, token,
+                net_amount, destination
+           FROM outbound_transfer WHERE id = $1 AND route = $2`,
+        [transferId.toString(), RouteKind.Cctp],
+      )
+    ).rows[0];
+    if (source === undefined) {
+      if (await markCctpProofOrphaned(db, id, transferId)) orphaned += 1;
+      continue;
+    }
+
+    const sourceBinding = parseCctpSourceBinding(row.source_binding);
+    const sourceMatches =
+      sourceBinding !== null &&
+      sourceBinding.originChain === text(source, "origin_chain") &&
+      sourceBinding.nonce === bigintOf(source, "nonce").toString() &&
+      sourceBinding.originTx === text(source, "origin_tx") &&
+      sourceBinding.destinationChain === text(source, "destination_chain") &&
+      sourceBinding.token === text(source, "token") &&
+      sourceBinding.amount === bigintOf(source, "net_amount").toString() &&
+      sourceBinding.destination === text(source, "destination");
+    if (!sourceMatches) {
+      if (await markCctpProofOrphaned(db, id, transferId)) orphaned += 1;
+      continue;
+    }
+
+    const transfer: PendingTransfer = {
+      transferId,
+      route: RouteKind.Cctp,
+      originChain: text(source, "origin_chain"),
+      destinationChain: text(source, "destination_chain"),
+      nonce: bigintOf(source, "nonce"),
+      originTx: text(source, "origin_tx"),
+      status: "attested",
+      checkFailures: 0,
+      retryAttempts: 0,
+      delivered: false,
+    };
+    const report: RailReport = {
+      status: "attested",
+      railStatus: "proof_revalidation",
+      reference: text(row, "message_nonce"),
+      attestedAt: null,
+      forwardTxHash: text(row, "tx_hash") as `0x${string}`,
+      messageBytes: text(row, "message_bytes"),
+      messageNonce: text(row, "message_nonce"),
+      messageDigest: text(row, "message_digest"),
+    };
+    const result = await inspectCctpDelivery(config, db, transfer, report, options);
+    const proofStillMatches =
+      result.delivery !== null &&
+      "storedEvidence" in result &&
+      result.storedEvidence.txHash.toLowerCase() === text(row, "tx_hash").toLowerCase() &&
+      result.storedEvidence.blockNumber === bigintOf(row, "block_number") &&
+      result.storedEvidence.blockHash.toLowerCase() === text(row, "block_hash").toLowerCase() &&
+      result.storedEvidence.mintLogIndex === Number(row.mint_log_index) &&
+      (row.receipt_log_index === null ||
+        result.storedEvidence.receiptLogIndex === Number(row.receipt_log_index)) &&
+      result.storedEvidence.messageNonce.toLowerCase() ===
+        text(row, "message_nonce").toLowerCase() &&
+      result.storedEvidence.messageDigest.toLowerCase() ===
+        text(row, "message_digest").toLowerCase() &&
+      result.storedEvidence.token.toLowerCase() === text(row, "token").toLowerCase() &&
+      result.storedEvidence.recipient.toLowerCase() === text(row, "recipient").toLowerCase() &&
+      result.storedEvidence.amount === bigintOf(row, "amount");
+    if (proofStillMatches) {
+      await db.query(
+        `UPDATE cctp_delivery_evidence SET last_revalidated_at = now()
+          WHERE id = $1 AND status = 'canonical'`,
+        [id.toString()],
+      );
+      continue;
+    }
+    const orphanFailures: readonly CctpVerificationFailure[] = [
+      "non_canonical_receipt",
+      "receipt_reverted",
+      "receipt_missing",
+      "receipt_mismatch",
+      "mint_missing",
+      "amount_mismatch",
+      "token_mismatch",
+      "recipient_mismatch",
+      "invalid_message",
+    ];
+    if (result.failure !== null && !orphanFailures.includes(result.failure)) {
+      await db.query(
+        `UPDATE cctp_delivery_evidence SET last_revalidated_at = now()
+          WHERE id = $1 AND status = 'canonical'`,
+        [id.toString()],
+      );
+      continue;
+    }
+    if (await markCctpProofOrphaned(db, id, transferId)) {
+      orphaned += 1;
+      options.logger?.warn(
+        { transferId: transferId.toString(), destinationChain: transfer.destinationChain },
+        "CCTP destination proof is no longer canonical; delivery was reopened",
+      );
+    }
+  }
+  return orphaned;
+}
+
+function parseCctpSourceBinding(value: unknown): CctpDeliveryEvidenceRow["sourceBinding"] | null {
+  if (typeof value === "string") {
+    try {
+      value = JSON.parse(value) as unknown;
+    } catch {
+      return null;
+    }
+  }
+  if (typeof value !== "object" || value === null || Array.isArray(value)) return null;
+  const binding = value as Record<string, unknown>;
+  const fields = [
+    "originChain",
+    "nonce",
+    "originTx",
+    "destinationChain",
+    "token",
+    "amount",
+    "destination",
+  ] as const;
+  if (fields.some((field) => typeof binding[field] !== "string")) return null;
+  return {
+    originChain: binding.originChain as string,
+    nonce: binding.nonce as string,
+    originTx: binding.originTx as string,
+    destinationChain: binding.destinationChain as string,
+    token: binding.token as string,
+    amount: binding.amount as string,
+    destination: binding.destination as string,
+  };
+}
+
+async function markCctpProofOrphaned(
+  db: Transactional,
+  evidenceId: bigint,
+  transferId: bigint,
+): Promise<boolean> {
+  return db.transaction(async (tx) => {
+    const locked = await tx.query(
+      "SELECT id FROM outbound_transfer WHERE id = $1 FOR UPDATE SKIP LOCKED",
+      [transferId.toString()],
+    );
+    if (locked.rowCount !== 1) return false;
+    const updated = await tx.query(
+      `UPDATE cctp_delivery_evidence SET status = 'orphaned', last_revalidated_at = now()
+        WHERE id = $1 AND transfer_id = $2 AND status = 'canonical'
+        RETURNING id`,
+      [evidenceId.toString(), transferId.toString()],
+    );
+    if (updated.rowCount !== 1) return false;
+    await tx.query("DELETE FROM inbound_delivery WHERE cctp_evidence_id = $1", [
+      evidenceId.toString(),
+    ]);
+    await tx.query(
+      "SELECT set_config('hyperion.rail_reconcile_transfer',$1,true), set_config('hyperion.rail_reconcile_reason','destination_proof_reorg',true)",
+      [transferId.toString()],
+    );
+    await tx.query(
+      `UPDATE rail_attestation SET status = 'attested', updated_at = now(),
+          next_attempt_at = now(), retry_class = NULL
+        WHERE transfer_id = $1 AND status = 'delivered'
+          AND NOT EXISTS (SELECT 1 FROM inbound_delivery d
+            WHERE d.source_transfer_id = $1 AND d.delivered = true)`,
+      [transferId.toString()],
+    );
+    return true;
+  });
 }

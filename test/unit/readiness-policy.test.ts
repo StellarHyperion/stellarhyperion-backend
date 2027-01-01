@@ -12,6 +12,30 @@ import { completeEnv } from "../helpers.js";
 import { capturingLogger } from "../stellar-fakes.js";
 
 describe("readiness dependency policy configuration (#116)", () => {
+  it("sets no-store caching on liveness and readiness responses", async () => {
+    const config = loadConfig({
+      env: completeEnv({
+        DEPLOYMENT_MODE: "api-only",
+        INDEXER_ENABLED: "false",
+        RAILS_ENABLED: "false",
+        KEEPER_ENABLED: "false",
+      }),
+    });
+    const { logger } = capturingLogger();
+    const db = {
+      ping: () => Promise.resolve(),
+      query: () => Promise.resolve({ rows: [], rowCount: 0 }),
+    } as unknown as Database;
+    const app = buildServer({ config, logger, db, readiness: [] });
+
+    const health = await app.inject({ method: "GET", url: "/health" });
+    const ready = await app.inject({ method: "GET", url: "/ready" });
+    expect(health.statusCode).toBe(200);
+    expect(ready.statusCode).toBe(200);
+    expect(health.headers["cache-control"]).toBe("no-store");
+    expect(ready.headers["cache-control"]).toBe("no-store");
+  });
+
   it("does not certify absent disabled workers or missing required dependencies", () => {
     const evaluated = evaluateReadiness([{ name: "indexer", state: "ready", detail: "disabled" }], {
       database: "required",

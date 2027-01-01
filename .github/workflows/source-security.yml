@@ -18,7 +18,7 @@ jobs:
         language: [javascript-typescript, python]
     steps:
       - name: Restrict analysis network access
-        uses: step-security/harden-runner@1d88384fd173af6ecb012dfd0264a306b711241a
+        uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab
         with:
           egress-policy: block
           disable-sudo-and-containers: true
@@ -36,7 +36,7 @@ jobs:
           persist-credentials: false
 
       - name: Initialize static analysis without executing a project build
-        uses: github/codeql-action/init@33d7b85da1a04171e211befe2c739303b9a4c066
+        uses: github/codeql-action/init@915412ff23e8b7659517e607487dbeae018f2934
         with:
           languages: ${{ matrix.language }}
           build-mode: none
@@ -44,7 +44,7 @@ jobs:
           tools: linked
 
       - name: Analyze source and write local findings
-        uses: github/codeql-action/analyze@33d7b85da1a04171e211befe2c739303b9a4c066
+        uses: github/codeql-action/analyze@915412ff23e8b7659517e607487dbeae018f2934
         with:
           upload: never
           upload-database: false

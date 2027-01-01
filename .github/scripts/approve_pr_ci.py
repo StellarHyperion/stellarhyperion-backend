@@ -110,7 +110,7 @@ class Approval:
         # Retry only registration, always fetching fresh PR state and assignments.
         for attempt in range(registration_attempts):
             runs = [run for run in self.runs(pr["head"]["sha"])
-                    if matches(pr, run, self.github.repository, self.github.policy_ref)
+                    if matches(pr, run, self.github.repository, getattr(self.github, "default_branch", self.github.policy_ref))
                     and (not_before is None or timestamp(run.get("created_at")) >= not_before)]
             # Approving an older description snapshot after the newest run can cancel the
             # correct run through the CI concurrency group. Only the newest matching run
@@ -139,7 +139,7 @@ class Approval:
                 raise ValueError("Invalid workflow run id")
             run = self.github.request(f"repos/{self.github.repository}/actions/runs/{run_id}")
             current = self.github.request(endpoint)
-            if not waiting(run) or not matches(current, run, self.github.repository, self.github.policy_ref):
+            if not waiting(run) or not matches(current, run, self.github.repository, getattr(self.github, "default_branch", self.github.policy_ref)):
                 rows.append(f"SKIP run {run_id}: run or PR head changed")
                 continue
             # Recheck every issue assignment immediately before approval, then the PR head
@@ -150,11 +150,11 @@ class Approval:
                 continue
             latest = self.github.request(endpoint)
             if (authorization_state(latest) != authorization_state(current)
-                    or not matches(latest, run, self.github.repository, self.github.policy_ref)):
+                    or not matches(latest, run, self.github.repository, getattr(self.github, "default_branch", self.github.policy_ref))):
                 rows.append(f"SKIP run {run_id}: PR changed during assignment verification")
                 continue
             current_runs = [item for item in self.runs(latest["head"]["sha"])
-                            if matches(latest, item, self.github.repository, self.github.policy_ref)]
+                            if matches(latest, item, self.github.repository, getattr(self.github, "default_branch", self.github.policy_ref))]
             newest = newest_run(current_runs)
             if newest is None or newest["id"] != run_id:
                 rows.append(f"SKIP run {run_id}: a newer matching CI run registered")

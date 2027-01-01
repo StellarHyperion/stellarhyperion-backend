@@ -7,6 +7,8 @@ export interface CursorScope {
   readonly sender?: string;
   readonly recipient?: string;
   readonly search?: string;
+  readonly observedAfter?: string;
+  readonly observedBefore?: string;
 }
 
 interface CursorPayload {

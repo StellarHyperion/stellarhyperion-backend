@@ -43,6 +43,7 @@ import {
 
 import type { EnumSpec, VarSpec } from "./env.js";
 import { EnvReader } from "./env.js";
+import { resolveBuildRevision } from "./build-revision.js";
 import {
   DEFAULT_LANE_FRESHNESS_TARGET,
   type FreshnessSloConfig,
@@ -129,6 +130,8 @@ export interface RailsConfig {
   readonly axelarUrl: string;
   readonly pollIntervalMs: number;
   readonly batchSize: number;
+  readonly providerConcurrency: number;
+  readonly destinationRpcConcurrency: number;
   readonly recheckAfterMs: number;
   readonly maxCheckFailures: number;
 }
@@ -179,7 +182,13 @@ export interface AppConfig {
   readonly databaseRole: DatabaseRole;
   readonly logLevel: LogLevel;
   readonly http: { readonly host: string; readonly port: number };
+  /** This process's own connection: the writer for indexer, rail and keeper work. */
   readonly databaseUrl: string;
+  /**
+   * The connection the public API reads through. `API_DATABASE_URL` when set; otherwise
+   * `databaseUrl`. In an API-only process the two are the same read-only credential.
+   */
+  readonly apiDatabaseUrl: string;
   readonly redisUrl: string;
   readonly network: NetworkMode;
   readonly deploymentsFile: string;
@@ -197,6 +206,10 @@ export interface AppConfig {
   readonly freshnessSlo: FreshnessSloConfig;
   readonly shutdownTimeoutMs: number;
   readonly schemaVersion: string;
+  /** Public hexadecimal build revision, or "unknown" for local builds without release metadata. */
+  readonly buildRevision: string;
+  /** Days to retain unreferenced, non-canonical CCTP proof records before bounded pruning. */
+  readonly cctpProofRetentionDays: number;
   readonly catchUpBudgetMs: number;
   readonly catchUpEnabled: boolean;
   readonly indexerLeaseTtlMs: number;
@@ -298,6 +311,16 @@ const DATABASE_URL: VarSpec = {
   purpose: "Postgres connection string. docker compose publishes one on 127.0.0.1:5433.",
 };
 
+const API_DATABASE_URL: VarSpec = {
+  name: "API_DATABASE_URL",
+  kind: "url",
+  protocols: ["postgres", "postgresql"],
+  required: false,
+  printable: false,
+  purpose:
+    "Least-privilege read-only Postgres credential for the public API. Must differ from DATABASE_URL when indexer, rail or keeper writes are enabled.",
+};
+
 const REDIS_URL: VarSpec = {
   name: "REDIS_URL",
   kind: "url",
@@ -396,6 +419,28 @@ const RAIL_BATCH_SIZE: VarSpec = {
     "Transfers looked up per pass. Circle blocks every request for five minutes past forty a second, so this stays well under it even at the fastest interval.",
 };
 
+const RAIL_PROVIDER_CONCURRENCY: VarSpec = {
+  name: "RAIL_PROVIDER_CONCURRENCY",
+  kind: "integer",
+  required: false,
+  fallback: "4",
+  min: 1,
+  max: 200,
+  printable: true,
+  purpose: "Maximum concurrent status lookups against the same rail provider.",
+};
+
+const RAIL_DESTINATION_RPC_CONCURRENCY: VarSpec = {
+  name: "RAIL_DESTINATION_RPC_CONCURRENCY",
+  kind: "integer",
+  required: false,
+  fallback: "2",
+  min: 1,
+  max: 200,
+  printable: true,
+  purpose: "Maximum concurrent delivery-proof checks against each destination RPC.",
+};
+
 const RAIL_RECHECK_AFTER_MS: VarSpec = {
   name: "RAIL_RECHECK_AFTER_MS",
   kind: "integer",
@@ -416,6 +461,18 @@ const RAIL_MAX_CHECK_FAILURES: VarSpec = {
   printable: true,
   purpose:
     "Consecutive failures before the queue stops offering a transfer. Per transfer, not per rail: one unanswerable transfer must not back off the whole rail.",
+};
+
+const CCTP_PROOF_RETENTION_DAYS: VarSpec = {
+  name: "CCTP_PROOF_RETENTION_DAYS",
+  kind: "integer",
+  required: false,
+  fallback: "365",
+  min: 1,
+  max: 36500,
+  printable: true,
+  purpose:
+    "Days to retain unreferenced orphaned or superseded CCTP proof records; canonical delivery evidence is never pruned.",
 };
 
 const KEEPER_ENABLED: VarSpec = {
@@ -825,6 +882,85 @@ function destinationRpcUrlsOverrideSpec(chain: DestinationVerificationChain): Va
   };
 }
 
+const STATIC_CONFIG_ENV_SPECS: readonly VarSpec[] = [
+  NODE_ENV,
+  VERCEL_ENV,
+  DATABASE_ENVIRONMENT,
+  DATABASE_ROLE,
+  LOG_LEVEL,
+  HTTP_HOST,
+  HTTP_PORT,
+  DATABASE_URL,
+  API_DATABASE_URL,
+  REDIS_URL,
+  HYPERION_NETWORK,
+  DEPLOYMENTS_FILE,
+  DEPLOYMENT_REVISION,
+  INDEXER_ENABLED,
+  RAILS_ENABLED,
+  IRIS_API_URL,
+  AXELAR_API_URL,
+  RAIL_POLL_INTERVAL_MS,
+  RAIL_BATCH_SIZE,
+  RAIL_PROVIDER_CONCURRENCY,
+  RAIL_DESTINATION_RPC_CONCURRENCY,
+  RAIL_RECHECK_AFTER_MS,
+  RAIL_MAX_CHECK_FAILURES,
+  CCTP_PROOF_RETENTION_DAYS,
+  KEEPER_ENABLED,
+  KEEPER_POLL_INTERVAL_MS,
+  KEEPER_CONCURRENCY,
+  KEEPER_PAUSED,
+  KEEPER_DAILY_CAP_STROOPS,
+  KEEPER_LEDGER_CAP_STROOPS,
+  KEEPER_LEDGER_WINDOW_LEDGERS,
+  KEEPER_SPENDING_OVERRIDE_STROOPS,
+  KEEPER_SPENDING_OVERRIDE_REASON,
+  KEEPER_STELLAR_SECRET,
+  KEEPER_STELLAR_SECRETS,
+  KEEPER_STELLAR_ACTIVE_SIGNER,
+  SHUTDOWN_TIMEOUT_MS,
+  SCHEMA_VERSION,
+  CATCH_UP_BUDGET_MS,
+  CATCH_UP_ENABLED,
+  INDEXER_LEASE_TTL_MS,
+  INDEXER_LEASE_OWNER_ID,
+  DEPLOYMENT_MODE,
+  READINESS_DB_POLICY,
+  READINESS_INDEXER_POLICY,
+  READINESS_RAILS_POLICY,
+  READINESS_KEEPER_POLICY,
+  FRESHNESS_MAX_SCAN_LAG_MS,
+  FRESHNESS_MAX_PROOF_BACKLOG_COUNT,
+  FRESHNESS_MAX_PROOF_BACKLOG_AGE_MS,
+  FRESHNESS_LANE_TARGETS,
+  STELLAR_RPC_URL,
+  STELLAR_HISTORICAL_RPC_URL,
+  STELLAR_START_LEDGER,
+  STELLAR_EVENT_PAGE_SIZE,
+  STELLAR_POLL_INTERVAL_MS,
+  EVM_POLL_INTERVAL_MS,
+  EVM_FINALITY_MODE,
+  EVM_FINALITY_ALLOW_FALLBACK,
+  EVM_LOG_RANGE,
+  EVM_REORG_DEPTH,
+];
+
+/** Every environment variable name `loadConfig` parses, including per-chain overrides. */
+export function configEnvNames(): ReadonlySet<string> {
+  const names = new Set(STATIC_CONFIG_ENV_SPECS.map((spec) => spec.name));
+  for (const key of Object.keys(CHAINS) as ChainKey[]) {
+    if (!isEvmChain(CHAINS[key])) continue;
+    names.add(evmDeploymentRevisionSpec(key).name);
+    names.add(rpcOverrideSpec(key).name);
+    names.add(rpcUrlsOverrideSpec(key).name);
+  }
+  for (const chain of DESTINATION_VERIFICATION_CHAINS) {
+    names.add(destinationRpcUrlsOverrideSpec(chain).name);
+  }
+  return names;
+}
+
 /**
  * Read the environment and the deployment record, or explain why not.
  *
@@ -845,7 +981,18 @@ export function loadConfig(options: LoadOptions = {}): AppConfig {
   const logLevel = reader.choice(LOG_LEVEL);
   const host = reader.string(HTTP_HOST);
   const port = reader.integer(HTTP_PORT);
-  const databaseUrl = reader.url(DATABASE_URL);
+  // Whether any writer is enabled decides which credential is required. A scratch reader answers
+  // that here, so faults keep their order; `reader` still reports a malformed flag below.
+  const probe = new EnvReader(env);
+  const writesRequested =
+    probe.boolean(INDEXER_ENABLED) || probe.boolean(KEEPER_ENABLED) || probe.boolean(RAILS_ENABLED);
+  // An API-only process needs only the read-only API credential, so the writer credential never
+  // has to be present where the public API runs. Every other process needs DATABASE_URL.
+  const primaryDatabaseUrl = reader.url({
+    ...DATABASE_URL,
+    required: writesRequested || !reader.has(API_DATABASE_URL.name),
+  });
+  const apiDatabaseOnly = reader.url(API_DATABASE_URL);
   const keeperEnabled = reader.boolean(KEEPER_ENABLED);
   const redisUrl = reader.url({ ...REDIS_URL, required: keeperEnabled });
   const network = reader.choice(HYPERION_NETWORK);
@@ -857,8 +1004,16 @@ export function loadConfig(options: LoadOptions = {}): AppConfig {
     fallback: deploymentEnvironment,
   });
   const railsEnabled = reader.boolean(RAILS_ENABLED);
-  const expectedDatabaseRole: DatabaseRole =
-    indexerEnabled || keeperEnabled || railsEnabled ? "read-write" : "read-only";
+  const writes = indexerEnabled || keeperEnabled || railsEnabled;
+  const databaseUrl = writes ? primaryDatabaseUrl : apiDatabaseOnly || primaryDatabaseUrl;
+  const apiDatabaseUrl = apiDatabaseOnly || databaseUrl;
+  if (writes && apiDatabaseOnly.length > 0 && apiDatabaseOnly === primaryDatabaseUrl) {
+    reader.reject(
+      API_DATABASE_URL,
+      "is the same credential as DATABASE_URL; the public API needs its own read-only role while writers are enabled",
+    );
+  }
+  const expectedDatabaseRole: DatabaseRole = writes ? "read-write" : "read-only";
   const databaseRole = reader.choice({ ...DATABASE_ROLE, fallback: expectedDatabaseRole });
   if (deploymentEnvironment !== "development" && databaseEnvironment !== deploymentEnvironment) {
     reader.reject(
@@ -869,16 +1024,18 @@ export function loadConfig(options: LoadOptions = {}): AppConfig {
   if (databaseRole !== expectedDatabaseRole) {
     reader.reject(
       DATABASE_ROLE,
-      `is ${databaseRole}, but this process requires ${expectedDatabaseRole} access because ${indexerEnabled || keeperEnabled || railsEnabled ? "indexer, rail or keeper writes are enabled" : "it is API-only"}`,
+      `is ${databaseRole}, but this process requires ${expectedDatabaseRole} access because ${writes ? "indexer, rail or keeper writes are enabled" : "it is API-only"}`,
     );
   }
   const shutdownTimeoutMs = reader.integer(SHUTDOWN_TIMEOUT_MS);
   const schemaVersion = reader.string(SCHEMA_VERSION);
+  const buildRevision = resolveBuildRevision(env);
   if (schemaVersion !== EXPECTED_SCHEMA_VERSION)
     reader.reject(SCHEMA_VERSION, "must match this build's shipped migration version");
   const catchUpBudgetMs = reader.integer(CATCH_UP_BUDGET_MS);
   const catchUpEnabled = reader.boolean(CATCH_UP_ENABLED);
   const indexerLeaseTtlMs = reader.integer(INDEXER_LEASE_TTL_MS);
+  const cctpProofRetentionDays = reader.integer(CCTP_PROOF_RETENTION_DAYS);
   const indexerLeaseOwnerId =
     reader.string(INDEXER_LEASE_OWNER_ID) || `${hostname()}:${process.pid}`;
 
@@ -886,6 +1043,8 @@ export function loadConfig(options: LoadOptions = {}): AppConfig {
   const axelarOverride = reader.url(AXELAR_API_URL);
   const railPollIntervalMs = reader.integer(RAIL_POLL_INTERVAL_MS);
   const railBatchSize = reader.integer(RAIL_BATCH_SIZE);
+  const railProviderConcurrency = reader.integer(RAIL_PROVIDER_CONCURRENCY);
+  const railDestinationRpcConcurrency = reader.integer(RAIL_DESTINATION_RPC_CONCURRENCY);
   const railRecheckAfterMs = reader.integer(RAIL_RECHECK_AFTER_MS);
   const railMaxCheckFailures = reader.integer(RAIL_MAX_CHECK_FAILURES);
 
@@ -1028,6 +1187,7 @@ export function loadConfig(options: LoadOptions = {}): AppConfig {
     logLevel,
     http: { host, port },
     databaseUrl,
+    apiDatabaseUrl,
     redisUrl,
     network,
     deploymentsFile: absoluteDeployments,
@@ -1041,6 +1201,8 @@ export function loadConfig(options: LoadOptions = {}): AppConfig {
       axelarUrl: axelarOverride === "" ? AXELARSCAN_API[network] : axelarOverride,
       pollIntervalMs: railPollIntervalMs,
       batchSize: railBatchSize,
+      providerConcurrency: railProviderConcurrency,
+      destinationRpcConcurrency: railDestinationRpcConcurrency,
       recheckAfterMs: railRecheckAfterMs,
       maxCheckFailures: railMaxCheckFailures,
     },
@@ -1070,6 +1232,8 @@ export function loadConfig(options: LoadOptions = {}): AppConfig {
     },
     shutdownTimeoutMs,
     schemaVersion,
+    buildRevision,
+    cctpProofRetentionDays,
     catchUpBudgetMs,
     catchUpEnabled,
     indexerLeaseTtlMs,
@@ -1279,9 +1443,12 @@ function buildProvenanceEntries(
     endpoint("AXELAR_API_URL", reader.has("AXELAR_API_URL") ? "env" : "default");
     add("RAIL_POLL_INTERVAL_MS", config.rails.pollIntervalMs);
     add("RAIL_BATCH_SIZE", config.rails.batchSize);
+    add("RAIL_PROVIDER_CONCURRENCY", config.rails.providerConcurrency);
+    add("RAIL_DESTINATION_RPC_CONCURRENCY", config.rails.destinationRpcConcurrency);
     add("RAIL_RECHECK_AFTER_MS", config.rails.recheckAfterMs);
     add("RAIL_MAX_CHECK_FAILURES", config.rails.maxCheckFailures);
   }
+  add("CCTP_PROOF_RETENTION_DAYS", config.cctpProofRetentionDays);
   if (config.keeper.enabled) {
     add("KEEPER_POLL_INTERVAL_MS", config.keeper.pollIntervalMs);
     add("KEEPER_CONCURRENCY", config.keeper.concurrency);
