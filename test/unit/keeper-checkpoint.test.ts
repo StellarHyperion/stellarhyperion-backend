@@ -33,6 +33,12 @@ function fixture(archivedFootprint = false) {
   };
   function query(sql: string, params: readonly unknown[] = []) {
     calls.push(sql);
+    if (sql.includes("INSERT INTO indexer_lease")) {
+      return Promise.resolve({
+        rows: [{ owner_id: params[2], lease_until: new Date(Date.now() + Number(params[3])) }],
+        rowCount: 1,
+      });
+    }
     if (sql.includes("INSERT INTO keeper_checkpoint")) {
       pending = { hash: params[0], intent_key: params[5], phase: params[6] };
       checkpointPhases.push(String(params[6]));
