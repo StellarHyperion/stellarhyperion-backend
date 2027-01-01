@@ -1,4 +1,5 @@
 import { Account, Contract, Keypair, SorobanDataBuilder, rpc, xdr } from "@stellar/stellar-sdk";
+import type { Logger } from "pino";
 import { describe, expect, it } from "vitest";
 import { loadConfig } from "../../src/config/config.js";
 import { reconcileKeeperCheckpointsBeforeRetry, submitStellar } from "../../src/keeper/stellar.js";
@@ -10,6 +11,7 @@ function fixture(archivedFootprint = false) {
   const signer = Keypair.random();
   const config = loadConfig({ env: completeEnv({ KEEPER_STELLAR_SECRET: signer.secret() }) });
   const calls: string[] = [];
+  const deadlineDiagnostics: { fields: Record<string, unknown>; message: string }[] = [];
   const checkpointPhases: string[] = [];
   const outcomeStages: string[] = [];
   let outcomeCount = 0;
@@ -20,12 +22,23 @@ function fixture(archivedFootprint = false) {
   let preparations = 0;
   let simulations = 0;
   let unknown = false;
+  const logger = {
+    info: (fields: Record<string, unknown>, message: string) => {
+      deadlineDiagnostics.push({ fields, message });
+    },
+  } as unknown as Logger;
   const db = {
     transaction: async <T>(work: (tx: { query: typeof query }) => Promise<T>) => work({ query }),
     query,
   };
   function query(sql: string, params: readonly unknown[] = []) {
     calls.push(sql);
+    if (sql.includes("INSERT INTO indexer_lease")) {
+      return Promise.resolve({
+        rows: [{ owner_id: params[2], lease_until: new Date(Date.now() + Number(params[3])) }],
+        rowCount: 1,
+      });
+    }
     if (sql.includes("INSERT INTO keeper_checkpoint")) {
       pending = { hash: params[0], intent_key: params[5], phase: params[6] };
       checkpointPhases.push(String(params[6]));
@@ -136,6 +149,7 @@ function fixture(archivedFootprint = false) {
       () => [],
       {
         client,
+        logger,
         confirmationAttempts: 1,
         ...(trackOutcome ? { db, jobName: "ttl-bump" as const } : {}),
       },
@@ -143,6 +157,7 @@ function fixture(archivedFootprint = false) {
   return {
     submit,
     calls,
+    deadlineDiagnostics: () => deadlineDiagnostics,
     setUnknown: (value: boolean) => {
       unknown = value;
     },
@@ -196,6 +211,25 @@ describe("durable keeper admission and recovery", () => {
     expect(f.calls.some((sql) => sql.includes("INSERT INTO indexer_lease"))).toBe(true);
     expect(f.calls.some((sql) => sql.includes("pg_advisory_xact_lock"))).toBe(true);
     expect(f.calls.some((sql) => sql.includes("confirmed_at = now()"))).toBe(true);
+  });
+  it("logs the public effective deadline without transaction envelope data", async () => {
+    const f = fixture();
+    await f.submit();
+
+    const diagnostic = f
+      .deadlineDiagnostics()
+      .find((entry) => entry.message === "prepared local Stellar keeper transaction time bound");
+    expect(diagnostic?.fields).toMatchObject({
+      operation: "keep_alive",
+      phase: "invoke",
+    });
+    expect(diagnostic?.fields.maxTime).toMatch(/^\d+$/);
+    expect(diagnostic?.fields.effectiveDeadlineUtc).toBe(
+      new Date(Number(diagnostic?.fields.maxTime) * 1000).toISOString(),
+    );
+    expect(Object.keys(diagnostic?.fields ?? {}).sort()).toEqual(
+      ["effectiveDeadlineUtc", "maxTime", "operation", "phase"].sort(),
+    );
   });
   it("records one maintenance attempt across a restored archived footprint", async () => {
     const f = fixture(true);

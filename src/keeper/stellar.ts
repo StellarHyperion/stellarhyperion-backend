@@ -1,6 +1,7 @@
 import { createHash, randomUUID } from "node:crypto";
 import type { Transaction, xdr } from "@stellar/stellar-sdk";
 import { BASE_FEE, Contract, TransactionBuilder, rpc } from "@stellar/stellar-sdk";
+import type { Logger } from "pino";
 import type { AppConfig } from "../config/config.js";
 import type { Queryable, Transactional } from "../db/pool.js";
 import {
@@ -24,6 +25,7 @@ import {
 export type KeeperOperation = "keep_alive" | "settle_claim";
 export interface StellarSubmissionOptions {
   readonly client?: rpc.Server;
+  readonly logger?: Logger;
   readonly sleep?: (ms: number) => Promise<void>;
   readonly confirmationAttempts?: number;
   readonly db?: Queryable;
@@ -261,6 +263,34 @@ export async function submitStellar(
         prepared: Transaction,
         phase: "restore" | "invoke",
       ): Promise<string> => {
+        const maxTime = prepared.timeBounds?.maxTime;
+        const maxTimeMilliseconds =
+          maxTime === undefined || maxTime === "0" ? null : Number(maxTime) * 1000;
+        const effectiveDeadlineUtc =
+          maxTimeMilliseconds !== null &&
+          Number.isFinite(maxTimeMilliseconds) &&
+          Math.abs(maxTimeMilliseconds) <= 8.64e15
+            ? new Date(maxTimeMilliseconds).toISOString()
+            : null;
+        options.logger?.info(
+          {
+            operation,
+            phase,
+            maxTime: maxTime ?? null,
+            effectiveDeadlineUtc,
+            ...(effectiveDeadlineUtc === null
+              ? {
+                  deadlineUnavailableReason:
+                    maxTime === "0"
+                      ? "Stellar maxTime is zero (unbounded)"
+                      : maxTime === undefined
+                        ? "transaction has no time bounds"
+                        : "maxTime is outside the representable UTC range",
+                }
+              : {}),
+          },
+          "prepared local Stellar keeper transaction time bound",
+        );
         const spending = await reserveKeeperSpending(
           config,
           db,

@@ -134,6 +134,7 @@ export async function processClaimSettlement(
         {
           db: ctx.db,
           jobName: "claim-settlement",
+          logger: ctx.logger,
           ...(ctx.signerLeaseOwnerId === undefined
             ? {}
             : { signerLeaseOwnerId: ctx.signerLeaseOwnerId }),
