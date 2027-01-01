@@ -6,7 +6,7 @@ import re
 HARDEN_RUNNER = "step-security/harden-runner@aebdcf6156ab6691adf63218240e476564a1ed4c"
 HARDEN_RUNNER_PINS = {
     HARDEN_RUNNER,
-    "step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab",
+    "step-security/harden-runner@2729a7c62761011636927c1fdd6ae297c79cf96c",
 }
 POLICIES = {
     "pr-assignment.yml": ({"contents": "read", "issues": "read", "pull-requests": "write"},
