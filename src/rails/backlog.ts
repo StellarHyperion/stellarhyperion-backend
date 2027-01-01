@@ -6,6 +6,7 @@ import { createHash } from "node:crypto";
 import type { Transactional } from "../db/pool.js";
 import { bigintOf, integer, text, textOrNull, timestamp, timestampOrNull } from "../db/rows.js";
 import { CCTP_VERIFICATION_FAILURES } from "./types.js";
+import { parseVerificationDiagnostics } from "./axelar/events.js";
 import type {
   AttestationStatus,
   BacklogCandidate,
@@ -101,6 +102,7 @@ const CLASSIFIED = `
            a.rail_reference,
            a.attested_at,
            a.last_checked_at,
+           a.diagnostics,
            a.updated_at AS attestation_updated_at,
            COALESCE(a.check_failures, 0) AS check_failures,
            COALESCE(a.retry_attempts, 0) AS retry_attempts,
@@ -355,7 +357,7 @@ export async function inspectRailBacklog(
        SELECT id::text AS id_text, route, origin_chain, destination_chain, nonce_text,
               gross_amount_text, fee_text, net_amount_text, origin_block_text, origin_tx,
               observed_at, observed_at_cursor, attestation_status, rail_status, verification_failure, rail_reference,
-              attested_at, last_checked_at, attestation_updated_at, check_failures, retry_attempts, retry_class,
+              attested_at, last_checked_at, diagnostics, attestation_updated_at, check_failures, retry_attempts, retry_class,
               next_attempt_at, retry_state, last_error, missing_proof_stage, overdue
          FROM filtered
          ${cursorClause}
@@ -454,6 +456,7 @@ function mapCandidate(
     railReference: sanitizeRailDiagnostic(textOrNull(row, "rail_reference")),
     attestedAt: attestedAt?.toISOString() ?? null,
     lastCheckedAt: lastCheckedAt?.toISOString() ?? null,
+    verificationDiagnostics: parseVerificationDiagnostics(row.diagnostics),
     checkFailures: integer(row, "check_failures"),
     retryAttempts: integer(row, "retry_attempts"),
     retryClass: retryClassValue(textOrNull(row, "retry_class")),
@@ -576,6 +579,64 @@ function numericOrNull(value: unknown): number | null {
   return number;
 }
 
+const AGE_BANDS = [
+  { label: "<5m", maxMs: 5 * 60_000 },
+  { label: "5-15m", maxMs: 15 * 60_000 },
+  { label: "15-60m", maxMs: 60 * 60_000 },
+  { label: "1-6h", maxMs: 6 * 60 * 60_000 },
+  { label: ">6h", maxMs: Number.POSITIVE_INFINITY },
+] as const;
+
+function ageBandLabel(ageMs: number): string {
+  for (const band of AGE_BANDS) {
+    if (ageMs < band.maxMs) return band.label;
+  }
+  return AGE_BANDS[AGE_BANDS.length - 1]?.label ?? ">6h";
+}
+
+function formatAgeBandSummary(candidates: readonly BacklogCandidate[]): string[] {
+  const byRail = new Map<number, BacklogCandidate[]>();
+  for (const candidate of candidates) {
+    const rows = byRail.get(candidate.route) ?? [];
+    rows.push(candidate);
+    byRail.set(candidate.route, rows);
+  }
+
+  if (byRail.size === 0) {
+    return ["Priority aging by rail (age bands): none", "Oldest eligibility by rail: none"];
+  }
+
+  const lines: string[] = ["Priority aging by rail (age bands):"];
+  for (const route of [...byRail.keys()].sort((a, b) => a - b)) {
+    const rows = byRail.get(route) ?? [];
+    const counts = new Map<string, number>(AGE_BANDS.map((band) => [band.label, 0]));
+    for (const row of rows) {
+      const label = ageBandLabel(row.delays.totalAgeMs);
+      counts.set(label, (counts.get(label) ?? 0) + 1);
+    }
+    const bands = AGE_BANDS.map(
+      (band) => `${band.label}=${String(counts.get(band.label) ?? 0)}`,
+    ).join(", ");
+    const oldestAgeMs = rows.reduce((max, row) => Math.max(max, row.delays.totalAgeMs), 0);
+    // "Eligibility" is when a row is due for retry now (not cooling down / not_due / held).
+    const eligible = rows.filter(
+      (row) => row.retryState === "overdue" || row.retryState === "never_checked",
+    );
+    const oldestEligibleAgeMs =
+      eligible.length === 0
+        ? null
+        : eligible.reduce((max, row) => Math.max(max, row.delays.totalAgeMs), 0);
+    const eligibility =
+      oldestEligibleAgeMs === null
+        ? "oldest-eligible=none"
+        : `oldest-eligible-age-ms=${String(oldestEligibleAgeMs)}`;
+    lines.push(
+      `- rail ${String(route)}: ${bands}; oldest-age-ms=${String(oldestAgeMs)}; ${eligibility}`,
+    );
+  }
+  return lines;
+}
+
 export function formatBacklogReportText(report: BacklogInspectionReport): string {
   const lines = [
     `Rail backlog report (${report.generatedAt}) [read-only]`,
@@ -594,8 +655,9 @@ export function formatBacklogReportText(report: BacklogInspectionReport): string
         .map(([chain, count]) => `${chain}=${String(count)}`)
         .join(", ") || "none"
     }`,
+    ...formatAgeBandSummary(report.candidates),
     "",
-    "ID | Route | Destination | Nonce | Net amount | Proof stage | Retry class/state | Age ms | Discovery ms | Receipt ms",
+    "ID | Route | Destination | Nonce | Net amount | Proof stage | Retry class/state | Age ms | Discovery ms | Receipt ms | Last checked | Verification",
   ];
   for (const candidate of report.candidates) {
     lines.push(
@@ -610,6 +672,12 @@ export function formatBacklogReportText(report: BacklogInspectionReport): string
         String(candidate.delays.totalAgeMs),
         candidate.delays.providerDiscoveryDelayMs?.toString() ?? "-",
         candidate.delays.receiptVerificationDelayMs?.toString() ?? "-",
+        candidate.lastCheckedAt ?? "-",
+        candidate.verificationDiagnostics
+          .map(({ category, observed }) =>
+            `${category}: ${observed ?? "unknown"}`.replace(/\|/g, "/"),
+          )
+          .join("; ") || "-",
       ].join(" | "),
     );
   }

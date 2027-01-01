@@ -56,7 +56,113 @@ function proofDb(stale = false) {
   };
 }
 
+function snapshotDb(status: string): Database {
+  const sourceTx = `0x${"ab".repeat(32)}`;
+  const blockHash = `0x${"cd".repeat(32)}`;
+  const evidence = {
+    status,
+    command_id: `0x${"ef".repeat(32)}`,
+    execution_tx_hash: `0x${"11".repeat(32)}`,
+    receipt_block_hash: blockHash,
+    destination_chain: "sepolia",
+    its_address: "0x2222222222222222222222222222222222222222",
+    token_id: `0x${"33".repeat(32)}`,
+    registered_token: "0x5555555555555555555555555555555555555555",
+    token_manager: "0x6666666666666666666666666666666666666666",
+    payment_recipient: "0x4444444444444444444444444444444444444444",
+    payment_amount: "100",
+  };
+  return {
+    query: async (sql: string) => {
+      await Promise.resolve();
+      if (sql.includes("FROM outbound_transfer"))
+        return {
+          rows: [
+            {
+              id: "1",
+              route: 1,
+              origin_chain: "stellar-testnet",
+              origin_router: "GROUTER",
+              nonce: "7",
+              sender: "GSENDER",
+              token: "GTOKEN",
+              origin_tx: sourceTx,
+            },
+          ],
+          rowCount: 1,
+        };
+      if (sql.includes("FROM axelar_delivery_evidence")) return { rows: [evidence], rowCount: 1 };
+      throw new Error("support snapshots must not read provider quarantine");
+    },
+  } as unknown as Database;
+}
+
 describe("Axelar stored proof and schema fault boundaries", () => {
+  it("exports only public anchors and canonical proof-backed route facts", async () => {
+    const txHash = `0x${"ab".repeat(32)}`;
+    const blockHash = `0x${"cd".repeat(32)}`;
+    const commandId = `0x${"ef".repeat(32)}`;
+    const { logger } = capturingLogger();
+    const app = buildServer({
+      config,
+      logger,
+      readiness: [],
+      db: snapshotDb("canonical"),
+    });
+    try {
+      const response = await app.inject("/v1/transfers/1/support-snapshot");
+      expect(response.statusCode).toBe(200);
+      expect(response.json()).toEqual({
+        transferId: "1",
+        anchors: {
+          sourceTransactionHash: txHash,
+          axelarCommandId: commandId,
+          destinationTransactionHash: `0x${"11".repeat(32)}`,
+          destinationBlockHash: blockHash,
+        },
+        verifiedRouteFacts: {
+          route: "axelar_its",
+          sourceChain: "stellar-testnet",
+          sourceRouter: "GROUTER",
+          sourceNonce: "7",
+          sourceSender: "GSENDER",
+          sourceToken: "GTOKEN",
+          destinationChain: "sepolia",
+          recipient: "0x4444444444444444444444444444444444444444",
+          amount: "100",
+          interchainTokenService: "0x2222222222222222222222222222222222222222",
+          tokenId: `0x${"33".repeat(32)}`,
+          destinationToken: "0x5555555555555555555555555555555555555555",
+          tokenManager: "0x6666666666666666666666666666666666666666",
+        },
+        evidenceOutcome: "verified",
+      });
+      expect(response.body).not.toContain("quarantine");
+    } finally {
+      await app.close();
+    }
+  });
+  it.each(["orphaned", "superseded"])(
+    "normalizes noncanonical %s evidence without exposing route facts",
+    async (status) => {
+      const { logger } = capturingLogger();
+      const app = buildServer({
+        config,
+        logger,
+        readiness: [],
+        db: snapshotDb(status),
+      });
+      try {
+        const response = await app.inject("/v1/transfers/1/support-snapshot");
+        expect(response.statusCode).toBe(200);
+        expect(response.json().evidenceOutcome).toBe("not_verified");
+        expect(response.json().verifiedRouteFacts).toBeNull();
+        expect(response.body).not.toContain(status);
+      } finally {
+        await app.close();
+      }
+    },
+  );
   it("requeues an orphan only after locking its source and matching the exact stored receipt", async () => {
     const { db, calls } = proofDb();
     const count = await revalidateItsDeliveryProofs(config, db, 5, {
@@ -127,6 +233,80 @@ describe("Axelar stored proof and schema fault boundaries", () => {
     });
     expect(JSON.stringify(payload)).not.toContain("never-print");
     expect(JSON.stringify(payload).length).toBeLessThanOrEqual(16384);
+  });
+  it("summarizes readiness over a required bounded window without treating provider status as proof", async () => {
+    const calls: { sql: string; params: readonly unknown[] }[] = [];
+    const { logger } = capturingLogger();
+    const app = buildServer({
+      config,
+      logger,
+      readiness: [],
+      db: {
+        query: (sql: string, params: readonly unknown[] = []) => {
+          calls.push({ sql, params });
+          return {
+            rows: [
+              {
+                destination_chain: "sepolia",
+                queued: 2,
+                candidate_only: 3,
+                verified: 4,
+                stale: 5,
+              },
+            ],
+            rowCount: 1,
+          };
+        },
+      } as unknown as Database,
+    });
+    try {
+      const response = await app.inject("/v1/axelar/evidence-readiness?windowHours=24");
+      expect(response.statusCode).toBe(200);
+      expect(response.json()).toMatchObject({
+        window: { hours: 24 },
+        providerStatusSufficient: false,
+        routes: expect.arrayContaining([
+          {
+            route: "axelar_its",
+            destinationChain: "sepolia",
+            queued: 2,
+            candidateOnly: 3,
+            verified: 4,
+            stale: 5,
+          },
+        ]),
+      });
+      expect(calls).toHaveLength(1);
+      expect(calls[0]?.params[1]).toContain("sepolia");
+      expect(calls[0]?.sql).toContain("e.status = 'canonical' THEN 'verified'");
+      expect(calls[0]?.sql).toContain("e.status IN ('orphaned', 'superseded')");
+    } finally {
+      await app.close();
+    }
+  });
+  it("requires a recent window within the supported bounds before querying", async () => {
+    let queries = 0;
+    const { logger } = capturingLogger();
+    const app = buildServer({
+      config,
+      logger,
+      readiness: [],
+      db: {
+        query: () => {
+          queries++;
+          return { rows: [], rowCount: 0 };
+        },
+      } as unknown as Database,
+    });
+    try {
+      for (const windowHours of ["", "0", "721", "1.5", "24,48"]) {
+        const query = windowHours === "" ? "" : `?windowHours=${windowHours}`;
+        expect((await app.inject(`/v1/axelar/evidence-readiness${query}`)).statusCode).toBe(400);
+      }
+      expect(queries).toBe(0);
+    } finally {
+      await app.close();
+    }
   });
   it("rejects invalid evidence identifiers before querying PostgreSQL", async () => {
     let queries = 0;

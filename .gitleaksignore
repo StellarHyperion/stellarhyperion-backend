@@ -1,0 +1,10 @@
+# Reviewed historical false positives: public contract addresses, auth digests and ledger-key XDR.
+# Exact commit/file/rule/line fingerprints only; new findings remain blocked.
+1eed2d86c660299c221a919a497e5eac493fe55a:test/unit/cctp-delivery.test.ts:generic-api-key:15
+1eed2d86c660299c221a919a497e5eac493fe55a:test/unit/cctp-delivery.test.ts:generic-api-key:21
+66b34088804b3b94562aeb22bc1cd9cfd7181138:test/unit/keeper.test.ts:generic-api-key:42
+9b1f3b122b6f7c0a835732391307139953dfa0ec:test/unit/api.test.ts:generic-api-key:114
+9b1f3b122b6f7c0a835732391307139953dfa0ec:test/unit/api.test.ts:generic-api-key:133
+b487668c6a95b5ee48c68e947fc3826b01873d34:test/unit/api.test.ts:generic-api-key:223
+b487668c6a95b5ee48c68e947fc3826b01873d34:test/unit/api.test.ts:generic-api-key:242
+e6c9667a0909b1e876879bd45a4996d7807f9590:test/unit/evm-watcher.test.ts:generic-api-key:309

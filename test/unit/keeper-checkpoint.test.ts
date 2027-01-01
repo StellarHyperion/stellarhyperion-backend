@@ -202,7 +202,8 @@ describe("durable keeper admission and recovery", () => {
     const f = fixture();
     const hash = await f.submit();
     expect(hash).toMatch(/^[0-9a-f]{64}$/);
-    expect(f.calls[0]).toContain("pg_advisory_xact_lock");
+    expect(f.calls.some((sql) => sql.includes("INSERT INTO indexer_lease"))).toBe(true);
+    expect(f.calls.some((sql) => sql.includes("pg_advisory_xact_lock"))).toBe(true);
     expect(f.calls.some((sql) => sql.includes("confirmed_at = now()"))).toBe(true);
   });
   it("logs the public effective deadline without transaction envelope data", async () => {

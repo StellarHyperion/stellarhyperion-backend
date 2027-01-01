@@ -231,7 +231,10 @@ export function validateRangePage(
   };
   let previous = requestedCursor === undefined ? -1n : order(requestedCursor);
   for (const input of page.events) {
-    const raw = input as { id: string; ledger: number };
+    const raw = input as { id: string; ledger: unknown };
+    if (typeof raw.ledger !== "number" || !Number.isSafeInteger(raw.ledger)) {
+      throw new Error("provider returned unordered events or an unverifiable ledger");
+    }
     const pos = parseEventCursor(raw.id);
     const current = order(raw.id);
     if (
@@ -423,6 +426,56 @@ export interface WindowSample {
   readonly elapsedMs: number;
 }
 
+export type ScanWindowAdjustmentDirection = "grow" | "shrink";
+export type ScanWindowAdjustmentReason = "density_pressure" | "provider_timeout" | "sparse_fast";
+
+export interface ScanWindowAdjustment {
+  readonly ledgers: number;
+  readonly direction: ScanWindowAdjustmentDirection | null;
+  readonly reason: ScanWindowAdjustmentReason | null;
+}
+
+/**
+ * Evaluate the next requested ledger window and why it changed, if it changed.
+ * Always clamped to `[config.minLedgers, config.maxLedgers]`.
+ */
+export function evaluateScanWindowAdjustment(
+  sample: WindowSample,
+  config: AdaptiveWindowConfig = DEFAULT_ADAPTIVE_WINDOW_CONFIG,
+): ScanWindowAdjustment {
+  const current = Math.min(config.maxLedgers, Math.max(config.minLedgers, sample.currentLedgers));
+  const saturated = sample.pageLimit > 0 && sample.eventCount >= sample.pageLimit;
+  const slow = sample.elapsedMs > config.targetDurationMs;
+
+  if (saturated || slow) {
+    const next = Math.max(config.minLedgers, Math.floor(current / 2));
+    if (next < current) {
+      return {
+        ledgers: next,
+        direction: "shrink",
+        reason: saturated ? "density_pressure" : "provider_timeout",
+      };
+    }
+    return { ledgers: next, direction: null, reason: null };
+  }
+
+  const sparse = sample.pageLimit > 0 && sample.eventCount <= Math.floor(sample.pageLimit / 4);
+  const fast = sample.elapsedMs <= config.fastDurationMs;
+  if (sparse && fast) {
+    const next = Math.min(config.maxLedgers, current * 2);
+    if (next > current) {
+      return {
+        ledgers: next,
+        direction: "grow",
+        reason: "sparse_fast",
+      };
+    }
+    return { ledgers: next, direction: null, reason: null };
+  }
+
+  return { ledgers: current, direction: null, reason: null };
+}
+
 /**
  * Adjust the next requested ledger window based on provider response size and elapsed time.
  * Always clamped to `[config.minLedgers, config.maxLedgers]`.
@@ -431,19 +484,5 @@ export function nextScanWindowLedgers(
   sample: WindowSample,
   config: AdaptiveWindowConfig = DEFAULT_ADAPTIVE_WINDOW_CONFIG,
 ): number {
-  const current = Math.min(config.maxLedgers, Math.max(config.minLedgers, sample.currentLedgers));
-  const saturated = sample.pageLimit > 0 && sample.eventCount >= sample.pageLimit;
-  const slow = sample.elapsedMs > config.targetDurationMs;
-
-  if (saturated || slow) {
-    return Math.max(config.minLedgers, Math.floor(current / 2));
-  }
-
-  const sparse = sample.pageLimit > 0 && sample.eventCount <= Math.floor(sample.pageLimit / 4);
-  const fast = sample.elapsedMs <= config.fastDurationMs;
-  if (sparse && fast) {
-    return Math.min(config.maxLedgers, current * 2);
-  }
-
-  return current;
+  return evaluateScanWindowAdjustment(sample, config).ledgers;
 }

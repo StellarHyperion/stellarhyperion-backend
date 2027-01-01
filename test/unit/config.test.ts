@@ -185,6 +185,19 @@ describe("loadConfig", () => {
     throw new Error("expected a ConfigError");
   });
 
+  it("rejects an unknown deployment schema instead of treating it as current", () => {
+    const deployment = JSON.parse(readFileSync(TESTNET_DEPLOYMENTS, "utf8")) as {
+      schemaVersion: number;
+    };
+    deployment.schemaVersion = 2;
+
+    expect(
+      faultNames(() =>
+        loadConfig({ env: completeEnv(), readFile: () => JSON.stringify(deployment) }),
+      ),
+    ).toContain("HYPERION_DEPLOYMENTS_FILE");
+  });
+
   it("refuses a mainnet record while configured for testnet", () => {
     const env = completeEnv({ HYPERION_NETWORK: "mainnet" });
     try {

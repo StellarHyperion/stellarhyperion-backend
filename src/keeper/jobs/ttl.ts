@@ -98,6 +98,13 @@ export async function processTtlBump(
       vector(transfers.map((id) => nativeToScVal(id, { type: "u64" }))),
     ],
     { db: ctx.db, jobName: "ttl-bump", logger: ctx.logger },
+    {
+      db: ctx.db,
+      jobName: "ttl-bump",
+      ...(ctx.signerLeaseOwnerId === undefined
+        ? {}
+        : { signerLeaseOwnerId: ctx.signerLeaseOwnerId }),
+    },
   );
   ctx.logger.info({ hash }, "router keep_alive confirmed");
   return {

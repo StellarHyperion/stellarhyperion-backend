@@ -109,11 +109,8 @@ export class StellarRpc {
   async latestLedger(signal?: AbortSignal): Promise<LatestLedger> {
     const result = await this.call("getLatestLedger", {}, signal);
     const body = result as { sequence?: unknown; closeTime?: unknown; protocolVersion?: unknown };
-    if (typeof body.sequence !== "number") {
-      throw new StellarRpcError("getLatestLedger", "no ledger sequence in the response", true);
-    }
     return {
-      sequence: body.sequence,
+      sequence: requireSafeLedgerSequence(body.sequence, "sequence", "getLatestLedger"),
       closeTime: Number(body.closeTime ?? 0),
       protocolVersion: Number(body.protocolVersion ?? 0),
     };
@@ -161,8 +158,11 @@ export class StellarRpc {
     return {
       events: body.events,
       cursor: typeof body.cursor === "string" && body.cursor.length > 0 ? body.cursor : null,
-      latestLedger: Number(body.latestLedger ?? 0),
-      oldestLedger: Number(body.oldestLedger ?? 0),
+      latestLedger: requireSafeLedgerSequence(body.latestLedger, "latestLedger", "getEvents"),
+      oldestLedger:
+        body.oldestLedger === undefined
+          ? 0
+          : requireSafeLedgerSequence(body.oldestLedger, "oldestLedger", "getEvents"),
     };
   }
 
@@ -215,6 +215,17 @@ export class StellarRpc {
     }
     return body.result;
   }
+}
+
+function requireSafeLedgerSequence(value: unknown, field: string, method: string): number {
+  if (typeof value !== "number" || !Number.isSafeInteger(value) || value < 0) {
+    throw new StellarRpcError(
+      method,
+      `invalid ${field} in the response: expected a non-negative safe integer`,
+      true,
+    );
+  }
+  return value;
 }
 
 function describe(cause: unknown): string {

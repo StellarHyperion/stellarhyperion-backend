@@ -15,13 +15,33 @@ import { registerHealthRoutes } from "./routes/health.js";
 import { registerMetricsRoutes } from "./routes/metrics.js";
 import { registerRouteHealthRoutes } from "./routes/routes.js";
 import { registerTransferRoutes } from "./routes/transfers.js";
-import { RequestBudgetExceededError } from "./request-budget.js";
+import {
+  attachServerShutdown,
+  PUBLIC_READ_BUDGET_MS,
+  RequestBudgetExceededError,
+  RequestShutdownError,
+} from "./request-budget.js";
 import { openApiDocument } from "./openapi.js";
 
 export const DEFAULT_RATE_LIMIT_MAX = 120;
 export const DEFAULT_STREAM_RATE_LIMIT_MAX = 20;
 export const DEFAULT_RATE_LIMIT_WINDOW_MS = 60_000;
 export const DEFAULT_RATE_LIMIT_CACHE_SIZE = 10_000;
+
+/**
+ * Cross-origin resource sharing policy shared by every response the API emits.
+ *
+ * `CORS_ALLOW_HEADERS` enumerates the request headers a browser may send cross-origin without
+ * tripping a CORS preflight failure. `Last-Event-ID` is part of that list so a client resuming an
+ * SSE stream through `fetch` (which replays `Last-Event-ID` on reconnect) passes the preflight and
+ * receives the next event instead of being blocked before the stream opens.
+ */
+export const CORS_ALLOW_ORIGIN = "*";
+const CORS_ALLOW_METHODS = "GET, POST, OPTIONS";
+export const CORS_ALLOW_HEADERS =
+  "Accept, Content-Type, If-None-Match, X-API-Schema-Version, Last-Event-ID";
+export const CORS_EXPOSE_HEADERS =
+  "ETag, Cache-Control, X-API-Schema-Version, Retry-After, X-Request-Id";
 
 export type ApiErrorCode =
   "bad_request" | "not_found" | "timeout" | "unavailable" | "internal_error" | "too_many_requests";
@@ -93,7 +113,7 @@ export interface ServerDeps {
   readonly bullmqWorkers?: readonly BullMQWorkerState[];
   /** Everything with an opinion about whether this process can do its job. */
   readonly readiness: readonly ReadinessSource[];
-  /** Set at boot so `/health` can report how long the process has been up. */
+  /** Wall-clock boot time for metrics; `/health` uses monotonic process uptime. */
   readonly startedAt?: Date;
   /** Explicit proxy trust policy; defaults to `false` so unvalidated forwarded headers are ignored. */
   readonly trustProxy?: boolean | string | string[];
@@ -132,6 +152,12 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
     bodyLimit: 64 * 1024,
   });
 
+  const drainTimeoutMs =
+    Number.isSafeInteger(deps.config.shutdownTimeoutMs) && deps.config.shutdownTimeoutMs > 0
+      ? deps.config.shutdownTimeoutMs
+      : PUBLIC_READ_BUDGET_MS;
+  attachServerShutdown(app, drainTimeoutMs);
+
   // Preserve legacy fields while adding a stable category and bounded public message.
   app.addHook("onSend", (request, reply, payload, done) => {
     if (reply.statusCode < 400 || typeof payload !== "string") {
@@ -165,17 +191,12 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
   });
 
   // This API exposes public chain data and never accepts a signed transaction or a key.
-  app.addHook("onRequest", async (_request, reply) => {
-    reply.header("Access-Control-Allow-Origin", "*");
-    reply.header("Access-Control-Allow-Methods", "GET, POST, OPTIONS");
-    reply.header(
-      "Access-Control-Allow-Headers",
-      "Accept, Content-Type, If-None-Match, X-API-Schema-Version",
-    );
-    reply.header(
-      "Access-Control-Expose-Headers",
-      "ETag, Cache-Control, X-API-Schema-Version, Retry-After",
-    );
+  app.addHook("onRequest", async (request, reply) => {
+    reply.header("Access-Control-Allow-Origin", CORS_ALLOW_ORIGIN);
+    reply.header("Access-Control-Allow-Methods", CORS_ALLOW_METHODS);
+    reply.header("Access-Control-Allow-Headers", CORS_ALLOW_HEADERS);
+    reply.header("Access-Control-Expose-Headers", CORS_EXPOSE_HEADERS);
+    reply.header("X-Request-Id", request.id);
   });
   app.options("/*", async (_request, reply) => reply.code(204).send());
   app.get("/openapi.json", (_request, reply) =>
@@ -277,6 +298,12 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
         message: "The public read exceeded its request budget.",
         requestId: request.id,
       });
+      return;
+    }
+    if (error instanceof RequestShutdownError) {
+      void reply
+        .code(error.statusCode)
+        .send(errorEnvelope("unavailable", "the service is temporarily unavailable", request.id));
       return;
     }
     const status = error.statusCode ?? 500;

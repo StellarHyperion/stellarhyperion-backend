@@ -1,3 +1,5 @@
+import type { AllbridgeSignedIntent, AllbridgeDestinationPayment } from "./allbridge/intent.js";
+import type { VerificationDiagnostic } from "./axelar/events.js";
 /**
  * The part of a transfer's life neither chain can tell you about, and one vocabulary for it.
  *
@@ -45,8 +47,14 @@ export const CCTP_VERIFICATION_FAILURES = [
   "confirmations_pending",
   "non_canonical_receipt",
   "message_already_delivered",
+  "inbound_contract_capability_missing",
+  "parked_claim",
+  "parked_claim_mismatch",
 ] as const;
 export type CctpVerificationFailure = (typeof CCTP_VERIFICATION_FAILURES)[number];
+
+export type CctpDestinationDisposition =
+  "successful_recipient_payment" | "parked_claim" | "unverified";
 
 /** CCTP reconciliation in integer USDC base units: source burns have 7 decimals, destination 6. */
 export interface CctpFeeReconciliation {
@@ -54,6 +62,19 @@ export interface CctpFeeReconciliation {
   readonly forwardingBudgetDestinationUnits: bigint;
   readonly executedDeductionDestinationUnits: bigint;
   readonly actualPayoutDestinationUnits: bigint;
+}
+
+/** Sanitized reference to one observed CCTP message/attestation version. */
+export interface CctpMessageVersionReference {
+  readonly messageNonce: string;
+  readonly messageDigest: string;
+  readonly forwardTxHash: `0x${string}` | null;
+  readonly providerStatus: AttestationStatus;
+  readonly attestationDigest: string | null;
+  readonly attestationType: "fast" | "standard" | null;
+  readonly attestationTimestamp: Date | null;
+  readonly expirationBlock: string | null;
+  readonly observedAt: Date;
 }
 
 /** Terminal states. Nothing polls a transfer again once it reaches one. */
@@ -102,10 +123,15 @@ export interface RailCandidate {
    */
   readonly messageNonce?: string | null;
   readonly messageDigest?: string | null;
+  /** Private, credential-free audit reference for this CCTP message/attestation version. */
+  readonly cctpMessageVersion?: CctpMessageVersionReference;
   readonly attestation?: string | null;
   readonly attestationSignature?: string | null;
   readonly attestationTimestamp?: Date | null;
   readonly fastTransfer?: boolean;
+  /** Untrusted provider candidates; canonical chain verification is required independently. */
+  readonly allbridgeIntent?: AllbridgeSignedIntent | null;
+  readonly allbridgeDestinationPayment?: AllbridgeDestinationPayment | null;
 }
 
 export interface RailReport extends RailCandidate {
@@ -235,6 +261,7 @@ export interface BacklogCandidate {
   readonly railReference: string | null;
   readonly attestedAt: string | null;
   readonly lastCheckedAt: string | null;
+  readonly verificationDiagnostics: readonly VerificationDiagnostic[];
   readonly checkFailures: number;
   readonly retryAttempts: number;
   readonly retryClass: RailRetryClass | null;

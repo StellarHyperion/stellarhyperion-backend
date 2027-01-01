@@ -10,6 +10,11 @@ interface Deployment {
   readonly deploymentRevision: number;
 }
 
+export interface EvmBlockCheckpoint {
+  readonly block: bigint;
+  readonly hash: string;
+}
+
 export async function readEvmBlockCheckpointHash(
   db: Queryable,
   deployment: Deployment,
@@ -29,6 +34,38 @@ export async function readEvmBlockCheckpointHash(
   if (hash === undefined) return null;
   if (typeof hash !== "string") throw new Error("Invalid retained EVM checkpoint hash.");
   return hash;
+}
+
+export async function readRecentEvmBlockCheckpoints(
+  db: Queryable,
+  deployment: Deployment,
+  beforeBlock: bigint,
+): Promise<readonly EvmBlockCheckpoint[]> {
+  const { rows } = await db.query(
+    `SELECT block_number, block_hash FROM evm_block_checkpoint
+      WHERE chain_key = $1 AND contract = $2 AND deployment_revision = $3
+        AND block_number < $4
+      ORDER BY block_number DESC
+      LIMIT $5`,
+    [
+      deployment.chainKey,
+      deployment.contract.toLowerCase(),
+      deployment.deploymentRevision,
+      beforeBlock.toString(),
+      MAX_EVM_BLOCK_CHECKPOINTS,
+    ],
+  );
+  return rows.map((row) => {
+    const blockNumber = row.block_number;
+    const hash = row.block_hash;
+    if (
+      (typeof blockNumber !== "string" && typeof blockNumber !== "bigint") ||
+      typeof hash !== "string"
+    ) {
+      throw new Error("Invalid retained EVM block checkpoint.");
+    }
+    return { block: BigInt(blockNumber), hash };
+  });
 }
 
 /** Caller holds the watcher lease and commits this with the cursor and scan provenance. */

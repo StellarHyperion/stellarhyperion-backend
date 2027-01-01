@@ -184,9 +184,23 @@ export interface RecordedQuery {
  */
 export class RecordingDb implements Transactional {
   readonly queries: RecordedQuery[] = [];
+  readonly keeperSubmissions: {
+    jobName: string;
+    signerPublicKey: string;
+    transactionHash: string | null;
+    stage: string;
+    errorDetail: string | null;
+  }[] = [];
   readonly commits: number[] = [];
   readonly rollbacks: number[] = [];
   cursorRow: Record<string, unknown> | null = null;
+  readonly evmBlockCheckpoints: {
+    chain_key: string;
+    contract: string;
+    deployment_revision: number;
+    block_number: string;
+    block_hash: string;
+  }[] = [];
   leaseRow: { owner_id: string; lease_until: Date } | null = null;
   readonly gaps: {
     id: bigint;
@@ -262,10 +276,77 @@ export class RecordingDb implements Transactional {
     if (this.failInTransaction !== null && this.open !== null) {
       return Promise.reject(this.failInTransaction);
     }
-    if (text.includes("INSERT INTO evm_block_checkpoint"))
-      return Promise.resolve({ rows: [{ block_hash: params[4] }], rowCount: 1 });
+    if (text.includes("INSERT INTO evm_block_checkpoint")) {
+      const checkpoint = {
+        chain_key: String(params[0]),
+        contract: String(params[1]),
+        deployment_revision: Number(params[2]),
+        block_number: String(params[3]),
+        block_hash: String(params[4]),
+      };
+      const existing = this.evmBlockCheckpoints.find(
+        (entry) =>
+          entry.chain_key === checkpoint.chain_key &&
+          entry.contract === checkpoint.contract &&
+          entry.deployment_revision === checkpoint.deployment_revision &&
+          entry.block_number === checkpoint.block_number,
+      );
+      if (existing === undefined) this.evmBlockCheckpoints.push(checkpoint);
+      else if (existing.block_hash !== checkpoint.block_hash)
+        return Promise.resolve({ rows: [], rowCount: 0 });
+      return Promise.resolve({ rows: [{ block_hash: checkpoint.block_hash }], rowCount: 1 });
+    }
+    if (text.includes("SELECT block_number, block_hash FROM evm_block_checkpoint")) {
+      const checkpoints = this.evmBlockCheckpoints
+        .filter(
+          (entry) =>
+            entry.chain_key === params[0] &&
+            entry.contract === params[1] &&
+            entry.deployment_revision === params[2] &&
+            BigInt(entry.block_number) < BigInt(String(params[3])),
+        )
+        .sort((left, right) =>
+          BigInt(left.block_number) > BigInt(right.block_number)
+            ? -1
+            : BigInt(left.block_number) < BigInt(right.block_number)
+              ? 1
+              : 0,
+        )
+        .slice(0, Number(params[4]))
+        .map(({ block_number, block_hash }) => ({ block_number, block_hash }));
+      return Promise.resolve({ rows: checkpoints, rowCount: checkpoints.length });
+    }
+    if (
+      text.includes("DELETE FROM evm_block_checkpoint") &&
+      text.includes("block_number >= $4")
+    ) {
+      const previousLength = this.evmBlockCheckpoints.length;
+      const retained = this.evmBlockCheckpoints.filter(
+        (entry) =>
+          entry.chain_key !== params[0] ||
+          entry.contract !== params[1] ||
+          entry.deployment_revision !== params[2] ||
+          BigInt(entry.block_number) < BigInt(String(params[3])),
+      );
+      this.evmBlockCheckpoints.splice(0, this.evmBlockCheckpoints.length, ...retained);
+      return Promise.resolve({ rows: [], rowCount: previousLength - retained.length });
+    }
     if (text.includes("INSERT INTO evm_deployment_revision"))
       return Promise.resolve({ rows: [{ chain_key: params[0] }], rowCount: 1 });
+    if (text.includes("INSERT INTO keeper_submission")) {
+      const submission = {
+        jobName: String(params[0]),
+        signerPublicKey: String(params[1]),
+        transactionHash: params[2] === null || params[2] === undefined ? null : asText(params[2]),
+        stage: String(params[3]),
+        errorDetail: params[4] === null || params[4] === undefined ? null : asText(params[4]),
+      };
+      this.keeperSubmissions.push(submission);
+      return Promise.resolve({
+        rows: [{ id: String(this.keeperSubmissions.length) }],
+        rowCount: 1,
+      });
+    }
     if (/INSERT INTO source_event\s*\(/.test(text)) {
       if (this.crashAt === "before-source-write") {
         this.crashAt = null;
@@ -796,6 +877,7 @@ export class RecordingDb implements Transactional {
     const identities = new Map(this.identities);
     const conflicts = new Map(this.conflicts);
     const journals = [...this.journals];
+    const evmBlockCheckpoints = this.evmBlockCheckpoints.map((checkpoint) => ({ ...checkpoint }));
     const cursorRow = this.cursorRow === null ? null : { ...this.cursorRow };
     const sourceEvents = this.sourceEvents;
     let committed = false;
@@ -818,6 +900,11 @@ export class RecordingDb implements Transactional {
       this.identities = identities;
       this.conflicts = conflicts;
       this.journals = journals;
+      this.evmBlockCheckpoints.splice(
+        0,
+        this.evmBlockCheckpoints.length,
+        ...evmBlockCheckpoints,
+      );
       this.cursorRow = cursorRow;
       this.sourceEvents = sourceEvents;
       this.rollbacks.push(id);
@@ -847,6 +934,7 @@ function asText(value: unknown, fallback = ""): string {
 export interface CapturedLog {
   readonly level: string;
   readonly message: string;
+  readonly [key: string]: unknown;
 }
 
 export function capturingLogger(): { logger: Logger; lines: CapturedLog[] } {
@@ -855,8 +943,11 @@ export function capturingLogger(): { logger: Logger; lines: CapturedLog[] } {
     { level: "trace" },
     {
       write(line: string) {
-        const parsed = JSON.parse(line) as { level: number; msg: string };
-        lines.push({ level: String(parsed.level), message: parsed.msg });
+        const parsed = JSON.parse(line) as Record<string, unknown> & {
+          level: number;
+          msg: string;
+        };
+        lines.push({ ...parsed, level: String(parsed.level), message: parsed.msg });
       },
     },
   );

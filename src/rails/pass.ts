@@ -1,6 +1,7 @@
+import type { WorkerPolicyStore } from "../runtime/worker-policy.js";
 import type { VerifiedDelivery } from "./axelar/delivery.js";
 import { RouteKind } from "@hyperion/protocol";
-import type { AxelarDeliveryEvidenceRow } from "../chains/writers.js";
+import type { AxelarDeliveryEvidenceRow, CctpDeliveryEvidenceRow } from "../chains/writers.js";
 /**
  * One pass over the transfers waiting on one rail.
  *
@@ -27,7 +28,7 @@ import { abortable, combinedSignal } from "./cancellation.js";
 import { revalidateItsDeliveryProofs, verifyItsDelivery } from "./axelar/delivery.js";
 import { ingestAxelarGasEvidence } from "./axelar/gas.js";
 import type { VerificationDiagnostic } from "./axelar/events.js";
-import { inspectCctpDelivery } from "./cctp/delivery.js";
+import { inspectCctpDelivery, revalidateCctpDeliveryProofs } from "./cctp/delivery.js";
 import { BoundedCandidateReceiptCache } from "./candidate-receipt-cache.js";
 import type { Logger } from "pino";
 
@@ -39,6 +40,8 @@ import {
   writeAttestation,
   writeAxelarDeliveryEvidence,
   linkAxelarDeliveryEvidence,
+  writeCctpDeliveryEvidence,
+  linkCctpDeliveryEvidence,
   writeAxelarQuarantine,
 } from "../chains/writers.js";
 import {
@@ -61,6 +64,7 @@ import {
   type RailRetryClass,
   type RailWorkLease,
   type CctpVerificationFailure,
+  type CctpMessageVersionReference,
   type RailCancellationOptions,
 } from "./types.js";
 
@@ -199,6 +203,7 @@ function railBatchHasMore(
 }
 
 export interface RailPassOptions extends RailCancellationOptions {
+  readonly workerPolicy?: WorkerPolicyStore;
   readonly route: number;
   readonly client: RailClient;
   readonly db: Transactional;
@@ -235,7 +240,8 @@ export class RailPass {
   private readonly providerBudget: ConcurrencyBudget;
   private readonly ownerId = randomUUID();
 
-  constructor(private readonly options: RailPassOptions) {
+  constructor(private readonly initialOptions: RailPassOptions) {
+    const options = initialOptions;
     const providerIdentity = safeCircuitKey(options.client.providerId ?? options.client.rail);
     this.providerBudget = sharedBudget(
       `provider:${providerIdentity}`,
@@ -252,6 +258,17 @@ export class RailPass {
           : { cooldownMs: options.circuitCooldownMs }),
         now: () => this.now(),
       });
+  }
+
+  private get options(): RailPassOptions {
+    const policy = this.initialOptions.workerPolicy;
+    return policy === undefined
+      ? this.initialOptions
+      : {
+          ...this.initialOptions,
+          ...policy.snapshot().rails,
+          config: policy.configuration(),
+        };
   }
 
   get name(): string {
@@ -337,6 +354,13 @@ export class RailPass {
 
   /** One pass. Returns true when it filled a batch, which means there is more behind it. */
   async tick(signal: AbortSignal): Promise<boolean> {
+    return (
+      this.initialOptions.workerPolicy?.run(() => this.tickAtVersion(signal)) ??
+      this.tickAtVersion(signal)
+    );
+  }
+
+  private async tickAtVersion(signal: AbortSignal): Promise<boolean> {
     const { db, logger, batchSize, client } = this.options;
     const effective = this.effectiveSignal(signal);
     effective.throwIfAborted();
@@ -357,6 +381,14 @@ export class RailPass {
           effective,
         );
     }
+    if (this.options.config && client.rail === "cctp" && this.options.route === RouteKind.Cctp)
+      await abortable(
+        revalidateCctpDeliveryProofs(this.options.config, db, batchSize, {
+          signal: effective,
+          logger,
+        }),
+        effective,
+      );
 
     let checked = 0;
     let settled = 0;
@@ -559,6 +591,13 @@ export class RailPass {
     transferId: bigint,
     signal: AbortSignal = new AbortController().signal,
   ): Promise<boolean> {
+    return (
+      this.initialOptions.workerPolicy?.run(() => this.evaluateAtVersion(transferId, signal)) ??
+      this.evaluateAtVersion(transferId, signal)
+    );
+  }
+
+  private async evaluateAtVersion(transferId: bigint, signal: AbortSignal): Promise<boolean> {
     const effective = this.effectiveSignal(signal);
     if (effective.aborted) return false;
     const cooldown = this.cooldownUntil;
@@ -658,7 +697,6 @@ export class RailPass {
       return true;
     }
 
-    if (!this.circuits.allow(this.discoveryCircuitKey)) return false;
     let lookup: RailLookup;
     const releaseProvider = await this.providerBudget.acquire(signal);
     try {
@@ -695,6 +733,12 @@ export class RailPass {
     }
 
     const { report } = lookup;
+    const cctpMessageVersions =
+      this.options.client.rail === "cctp"
+        ? (report.candidates ?? [report]).flatMap((candidate) =>
+            candidate.cctpMessageVersion === undefined ? [] : [candidate.cctpMessageVersion],
+          )
+        : undefined;
     if (report.quarantine && this.options.client.rail === "axelar")
       await writeAxelarQuarantine(db, {
         transferId: transfer.transferId,
@@ -707,11 +751,13 @@ export class RailPass {
     let itsVerificationState: "receipt_unavailable" | "payout_unverified" | "verified" | null =
       null;
     let verificationFailure: CctpVerificationFailure | null = null;
+    let cctpStoredEvidence: CctpDeliveryEvidenceRow | null = null;
     if (this.options.config) {
       const verificationOptions = {
         signal,
         logger: this.options.logger,
         candidateReceiptCache,
+        observedAt: at,
       };
       const verificationKey = this.verificationCircuitKey(transfer.destinationChain);
       const releaseDestination = await this.acquireDestinationBudget(transfer, signal);
@@ -719,7 +765,7 @@ export class RailPass {
         if (this.circuits.allow(verificationKey)) {
           try {
             const its =
-              report.execution || report.forwardTxHash
+              report.execution || report.forwardTxHash || transfer.route === RouteKind.AxelarIts
                 ? await abortable(
                     verifyItsDelivery(
                       this.options.config,
@@ -742,12 +788,18 @@ export class RailPass {
                 signal,
               );
               verified = cctp.delivery;
+              if (cctp.delivery !== null && "storedEvidence" in cctp)
+                cctpStoredEvidence = cctp.storedEvidence;
               verificationFailure = cctp.failure;
             }
             this.circuits.recordSuccess(verificationKey);
             if (verified) {
               signal.throwIfAborted();
-              if (transfer.route === RouteKind.AxelarIts && "evidence" in verified) {
+              if (cctpStoredEvidence !== null) {
+                const evidenceId = await writeCctpDeliveryEvidence(db, cctpStoredEvidence);
+                await writeInbound(db, verified.at, verified.row);
+                await linkCctpDeliveryEvidence(db, cctpStoredEvidence, evidenceId);
+              } else if (transfer.route === RouteKind.AxelarIts && "evidence" in verified) {
                 const evidence = verified.evidence as AxelarDeliveryEvidenceRow;
                 const evidenceId = await writeAxelarDeliveryEvidence(db, evidence);
                 await writeInbound(db, verified.at, verified.row);
@@ -766,6 +818,7 @@ export class RailPass {
                 nextAttemptAt: null,
                 retryClass: null,
                 diagnostics,
+                ...(cctpMessageVersions === undefined ? {} : { cctpMessageVersions }),
                 itsVerificationState,
                 verificationFailure: null,
               });
@@ -810,6 +863,7 @@ export class RailPass {
       nextAttemptAt: isTerminal(status) ? null : this.nextCheckAt(at),
       retryClass: null,
       diagnostics,
+      ...(cctpMessageVersions === undefined ? {} : { cctpMessageVersions }),
       itsVerificationState,
       verificationFailure,
     });
@@ -889,6 +943,7 @@ export class RailPass {
       readonly nextAttemptAt: Date | null;
       readonly retryClass: RailRetryClass | null;
       readonly diagnostics?: readonly VerificationDiagnostic[];
+      readonly cctpMessageVersions?: readonly CctpMessageVersionReference[];
       readonly itsVerificationState?:
         "receipt_unavailable" | "payout_unverified" | "verified" | null;
       readonly verificationFailure: CctpVerificationFailure | null;
@@ -909,6 +964,9 @@ export class RailPass {
       nextAttemptAt: fields.nextAttemptAt,
       retryClass: fields.retryClass,
       diagnostics: fields.diagnostics ?? [],
+      ...(fields.cctpMessageVersions === undefined
+        ? {}
+        : { cctpMessageVersions: fields.cctpMessageVersions }),
       itsVerificationState: fields.itsVerificationState ?? null,
       verificationFailure: fields.verificationFailure,
     });

@@ -12,6 +12,16 @@ import type { Logger } from "pino";
 import { createPublicClient, fallback, http, shouldThrow } from "viem";
 import type { Hex, PublicClient } from "viem";
 
+import {
+  markEvmClientInstrumented,
+  markEvmReadRetried,
+  noteEvmReadAttempt,
+  observeEvmRead,
+  type EvmProviderCategory,
+  type EvmReadBucketKind,
+  type EvmReadTelemetry,
+} from "./telemetry.js";
+
 export type DestinationVerificationViemClient = PublicClient;
 
 export interface DestinationRpcClient {
@@ -228,6 +238,11 @@ export interface BlockStamp {
   readonly timestamp: bigint;
 }
 
+export interface EvmTransactionReceipt {
+  readonly transactionHash: Hex;
+  readonly blockNumber: bigint;
+}
+
 export interface LogQuery {
   readonly address: Hex;
   readonly fromBlock: bigint;
@@ -258,6 +273,8 @@ export interface EvmClient {
   logs(query: LogQuery, signal?: AbortSignal): Promise<readonly RawEvmLog[]>;
   /** Hash and timestamp for each block asked for. A block missing from the map is gone. */
   blocks(numbers: readonly bigint[], signal?: AbortSignal): Promise<Map<bigint, BlockStamp>>;
+  /** Optional transaction receipt lookup for read-only neighborhood backfill previews. */
+  transactionReceipt?(hash: Hex, signal?: AbortSignal): Promise<EvmTransactionReceipt | null>;
 }
 
 export interface ViemClientOptions {
@@ -268,6 +285,14 @@ export interface ViemClientOptions {
     readonly fallbackEndpoint: string;
   }) => void;
   readonly fetchFn?: typeof globalThis.fetch;
+  /** Optional bounded telemetry collector for checkpoint and log read timings. */
+  readonly telemetry?: EvmReadTelemetry;
+  /** Explicit coarse provider category; otherwise derived from primary/fallback request position. */
+  readonly provider?: EvmProviderCategory;
+  readonly providerCategory?: EvmProviderCategory;
+  readonly now?: () => number;
+  readonly clock?: () => number;
+  readonly nowMs?: () => number;
 }
 
 function safeEndpointLabel(url: string): string {
@@ -290,19 +315,39 @@ export function viemClient(
 
   const timeout = options.timeoutMs ?? 20_000;
 
+  const fetchFor = (index: number): typeof globalThis.fetch | undefined => {
+    if (options.telemetry === undefined) return options.fetchFn;
+    const attemptProvider: EvmProviderCategory = index === 0 ? "primary" : "fallback";
+    const baseFetch = options.fetchFn;
+    return (input, init) => {
+      noteEvmReadAttempt(attemptProvider, index > 0);
+      const request = (): Promise<Response> =>
+        baseFetch === undefined ? globalThis.fetch(input, init) : baseFetch(input, init);
+      try {
+        return request().catch((error: unknown) => {
+          markEvmReadRetried();
+          throw error;
+        });
+      } catch (error) {
+        markEvmReadRetried();
+        throw error;
+      }
+    };
+  };
+
   const transport =
     urls.length === 1
       ? http(urls[0], {
-          fetchFn: options.fetchFn,
+          fetchFn: fetchFor(0),
           timeout,
           // One retry inside viem. The poller's own backoff is the policy that matters, and retrying
           // hard down here would hide a failing endpoint from it.
           retryCount: 1,
         })
       : fallback(
-          urls.map((url) =>
+          urls.map((url, index) =>
             http(url, {
-              fetchFn: options.fetchFn,
+              fetchFn: fetchFor(index),
               timeout,
               retryCount: 0,
             }),
@@ -339,59 +384,82 @@ export function viemClient(
     transport,
   });
 
-  return {
+  const telemetry = options.telemetry;
+  const providerOption = options.provider ?? options.providerCategory;
+  const clock = options.now ?? options.clock;
+  const nowMs = options.nowMs;
+  const measure = <T>(kind: EvmReadBucketKind, work: () => Promise<T>): Promise<T> => {
+    if (telemetry === undefined) return work();
+    return observeEvmRead(
+      {
+        telemetry,
+        kind,
+        ...(providerOption === undefined ? {} : { provider: providerOption }),
+        ...(clock === undefined ? {} : { now: clock }),
+        ...(nowMs === undefined ? {} : { nowMs }),
+      },
+      work,
+    );
+  };
+
+  const wrapped: EvmClient = {
     chainId: () => client.getChainId(),
 
-    blockNumber: () => client.getBlockNumber({ cacheTime: 0 }),
+    blockNumber: () => measure("checkpoint", () => client.getBlockNumber({ cacheTime: 0 })),
 
-    finalizedBlock: async () => {
-      const block = await client.getBlock({ blockTag: "finalized", includeTransactions: false });
-      return { number: block.number, hash: block.hash };
-    },
+    finalizedBlock: () =>
+      measure("checkpoint", async () => {
+        const block = await client.getBlock({ blockTag: "finalized", includeTransactions: false });
+        return { number: block.number, hash: block.hash };
+      }),
 
-    logs: async (query) => {
-      const logs = await client.getLogs({
-        address: query.address,
-        fromBlock: query.fromBlock,
-        toBlock: query.toBlock,
-      });
-      // No fallbacks for blockNumber, transactionHash or logIndex: viem types them as present
-      // for a bounded historical range and nullable only for a pending-block filter, which this
-      // never issues. A `?? 0n` here would be a default that cannot happen, hiding the one case
-      // where it would matter.
-      return logs.map((log) => ({
-        address: log.address,
-        blockNumber: log.blockNumber,
-        transactionHash: log.transactionHash,
-        logIndex: log.logIndex,
-        data: log.data,
-        topics: log.topics,
-        removed: log.removed,
-      }));
-    },
+    logs: (query) =>
+      measure("logs", async () => {
+        const logs = await client.getLogs({
+          address: query.address,
+          fromBlock: query.fromBlock,
+          toBlock: query.toBlock,
+        });
+        // No fallbacks for blockNumber, transactionHash or logIndex: viem types them as present
+        // for a bounded historical range and nullable only for a pending-block filter, which this
+        // never issues. A `?? 0n` here would be a default that cannot happen, hiding the one case
+        // where it would matter.
+        return logs.map((log) => ({
+          address: log.address,
+          blockNumber: log.blockNumber,
+          transactionHash: log.transactionHash,
+          logIndex: log.logIndex,
+          data: log.data,
+          topics: log.topics,
+          removed: log.removed,
+        }));
+      }),
 
-    blocks: async (numbers) => {
-      const found = new Map<bigint, BlockStamp>();
-      // In parallel. A backfill range can touch a few dozen blocks and serialising the lookups
-      // would make the timestamps, not the logs, the slow part of a pass.
-      const results = await Promise.all(
-        numbers.map(async (blockNumber) => {
-          try {
-            const block = await client.getBlock({ blockNumber, includeTransactions: false });
-            return { blockNumber, block };
-          } catch {
-            // A block the node no longer has is reported as absent rather than as a failure. The
-            // watcher reads absence as a reorg, which is what it is.
-            return { blockNumber, block: null };
-          }
-        }),
-      );
-      for (const { blockNumber, block } of results) {
-        // Absent means the node no longer has that block, which the watcher reads as a reorg.
-        if (block === null) continue;
-        found.set(blockNumber, { hash: block.hash, timestamp: block.timestamp });
-      }
-      return found;
-    },
+    blocks: (numbers) =>
+      measure("checkpoint", async () => {
+        const found = new Map<bigint, BlockStamp>();
+        // In parallel. A backfill range can touch a few dozen blocks and serialising the lookups
+        // would make the timestamps, not the logs, the slow part of a pass.
+        const results = await Promise.all(
+          numbers.map(async (blockNumber) => {
+            try {
+              const block = await client.getBlock({ blockNumber, includeTransactions: false });
+              return { blockNumber, block };
+            } catch {
+              // A block the node no longer has is reported as absent rather than as a failure. The
+              // watcher reads absence as a reorg, which is what it is.
+              return { blockNumber, block: null };
+            }
+          }),
+        );
+        for (const { blockNumber, block } of results) {
+          // Absent means the node no longer has that block, which the watcher reads as a reorg.
+          if (block === null) continue;
+          found.set(blockNumber, { hash: block.hash, timestamp: block.timestamp });
+        }
+        return found;
+      }),
   };
+
+  return telemetry === undefined ? wrapped : markEvmClientInstrumented(wrapped, telemetry);
 }

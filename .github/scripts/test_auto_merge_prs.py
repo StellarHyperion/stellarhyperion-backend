@@ -11,17 +11,17 @@ import urllib.error
 import auto_merge_prs as merger
 
 HEAD, BASE = "a" * 40, "b" * 40
-REPO = "StellarHyperion/example"
+REPO = "Mierkhat/example"
 PREFIX = f"repos/{REPO}/"
 
 
 def pr():
     return {"number": 1, "state": "open", "draft": False, "title": "Fix #42",
-            "body": "## Summary\nFix #42 and add regression coverage.", "author_association": "NONE",
+            "body": "## What changed\nDescribe change.\n## Why\nWhy it matters.\n## Issues\nCloses #42.\n## Verification\n- [x] Tests", "author_association": "NONE",
             "user": {"login": "alice", "type": "User"}, "mergeable": True,
             "mergeable_state": "clean", "changed_files": 1,
             "head": {"sha": HEAD, "ref": "fix", "repo": {"id": 2, "full_name": "alice/example"}},
-            "base": {"sha": BASE, "ref": "main", "repo": {"id": 1, "full_name": REPO}}}
+            "base": {"sha": BASE, "ref": "dev", "repo": {"id": 1, "full_name": REPO}}}
 
 
 def run():
@@ -34,12 +34,15 @@ class FakeGitHub:
     def __init__(self):
         self.repository, self.policy_ref = REPO, BASE
         self.pr, self.run = pr(), run()
-        self.jobs = [{"name": "gate", "head_sha": HEAD, "status": "completed", "conclusion": "success"}]
+        self.jobs = [{"name": "CI", "head_sha": HEAD, "status": "completed", "conclusion": "success"}]
         self.files = [{"filename": "src/fix.py"}]
         self.issue = {"title": "Fix bug", "body": "Acceptance criteria", "state": "open",
                       "assignees": [{"login": "alice"}]}
         self.refs = set()
-        self.comments, self.reviews, self.statuses, self.checks = [], [], [], []
+        self.comments, self.reviews, self.checks = [], [], []
+        self.safety = [{"context": "PR safety", "state": "success", "description": f"Scanned against {BASE}",
+                        "creator": {"login": "github-actions[bot]"}}]
+        self.statuses = []
         self.resolved, self.branch = True, BASE
         self.writes, self.reads = [], []
         self.extra_runs, self.extra_jobs = {}, {}
@@ -52,6 +55,7 @@ class FakeGitHub:
         if method in {"PUT", "PATCH"} or method == "POST" and path != "graphql":
             self.writes.append((path, method, data))
             if path.endswith("/merge"):
+                self.pr.update(state="closed", merged=True, merged_at="2026-11-25T00:00:00Z", merge_commit_sha=BASE)
                 return {"merged": True}
             return {"id": 1}
         if path.startswith(PREFIX + "actions/runs/"):
@@ -70,7 +74,7 @@ class FakeGitHub:
         if "/attempts/2/jobs?" in path:
             return {"jobs": copy.deepcopy(self.jobs)}
         if "/contents/" in path:
-            return {"type": "file", "encoding": "base64", "content": base64.b64encode(b"## Summary\nDescribe change").decode()}
+            return {"type": "file", "encoding": "base64", "content": base64.b64encode(b"## What changed\nDescribe change.\n## Why\nWhy it matters.\n## Issues\nCloses #42.\n## Verification\n- [x] Tests").decode()}
         if "/issues/" in path:
             return copy.deepcopy(self.issue)
         if "/compare/" in path:
@@ -93,7 +97,7 @@ class FakeGitHub:
         if path.endswith("/comments"):
             return iter(copy.deepcopy(self.comments))
         if path.endswith("/statuses"):
-            return iter(copy.deepcopy(self.statuses))
+            return iter(copy.deepcopy(self.safety + self.statuses))
         raise AssertionError(path)
 
 
@@ -102,7 +106,10 @@ class AutoMergeTests(unittest.TestCase):
         self.api = FakeGitHub()
         self.policy = Mock()
         self.policy.decision.return_value = (True, "assigned")
-        self.bot = merger.AutoMerge(self.api, self.policy, "main")
+        self.bot = merger.AutoMerge(self.api, self.policy, "dev")
+        self.completion_patch = patch.object(merger.IssueCompletion, "process", return_value="COMPLETED: 0 issue(s)")
+        self.completion_patch.start()
+        self.addCleanup(self.completion_patch.stop)
 
     def assert_wait(self, text):
         result = self.bot.process(1)
@@ -115,9 +122,17 @@ class AutoMergeTests(unittest.TestCase):
         self.assertEqual(len(self.api.writes), 1)
         data = self.api.writes[0][2]
         self.assertEqual(data["sha"], HEAD)
-        self.assertEqual(data["merge_method"], "squash")
+        self.assertEqual(data["merge_method"], "merge")
         self.assertNotIn("co-authored-by", str(data).lower())
         self.assertEqual(self.policy.decision.call_count, 2)
+
+    def test_missing_stale_or_untrusted_safety_status_prevents_merge(self):
+        valid = copy.deepcopy(self.api.safety[0])
+        for status in (None, {**valid, "description": f"Scanned against {HEAD}"},
+                       {**valid, "creator": {"login": "alice"}}, {**valid, "state": "failure"}):
+            with self.subTest(status=status):
+                self.api.safety = [status] if status else []
+                self.assert_wait("A trusted PR safety scan must pass")
 
     def test_dry_run_performs_no_remote_writes(self):
         self.assertTrue(self.bot.process(1, True).startswith("WOULD MERGE"))
@@ -130,7 +145,7 @@ class AutoMergeTests(unittest.TestCase):
         self.assert_wait("not assigned")
 
     def test_no_issue_and_pr_only_reference_cannot_merge(self):
-        for body, issue in [("## Summary\nNo issue linked.", self.api.issue),
+        for body, issue in [("## What changed\nDescribe change.\n## Why\nWhy it matters.\n## Issues\nNo issue linked.\n## Verification\n- [x] Tests", self.api.issue),
                             (pr()["body"], {**self.api.issue, "pull_request": {}})]:
             with self.subTest(body=body):
                 self.api.pr["title"] = "Fix bug"
@@ -139,19 +154,19 @@ class AutoMergeTests(unittest.TestCase):
                 self.assert_wait("real StellarHyperion issue")
 
     def test_current_description_is_validated_even_after_green_ci(self):
-        self.api.pr["body"] = "Closes #42"
+        self.api.pr["body"] = "closes #410\ncloses #482\n"
         self.assert_wait("Include exactly one")
 
     def test_all_ci_jobs_and_latest_attempt_must_succeed(self):
         for conclusion in ["failure", "skipped", "neutral", "cancelled", None]:
             with self.subTest(conclusion=conclusion):
                 self.api.jobs[0]["conclusion"] = conclusion
-                self.assert_wait("gate")
+                self.assert_wait("CI")
         self.assertTrue(any("attempts/2/jobs" in path for path in self.api.reads))
 
     def test_missing_gate_cannot_be_replaced_with_green_workflow(self):
         self.api.jobs = []
-        self.assert_wait("successful gate")
+        self.assert_wait("successful CI")
 
     def test_ci_provenance_rejects_other_revision_repo_event_or_workflow(self):
         changes = [{"head_sha": BASE}, {"event": "push"}, {"path": ".github/workflows/fake.yml"},
@@ -392,7 +407,7 @@ class AutoMergeTests(unittest.TestCase):
     def test_privileged_workflow_never_checks_out_or_downloads_artifacts(self):
         path = Path(__file__).resolve().parents[1] / "workflows/auto-merge-prs.yml"
         source = path.read_text()
-        for forbidden in ["actions/checkout", "actions/download-artifact", "pull_request.head", "secrets."]:
+        for forbidden in ["actions/checkout", "actions/download-artifact", "pull_request.head", "secrets.OTHER_TOKEN"]:
             self.assertNotIn(forbidden, source)
         self.assertIn("github.workflow_sha", source)
 

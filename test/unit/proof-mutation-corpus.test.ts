@@ -421,6 +421,49 @@ describe("independent real CCTP and ITS destination proof mutation corpus", () =
         );
         expect(wrongNetwork).toEqual({ state: "receipt_unavailable", diagnostics: [] });
         expect(evm.getTransactionReceipt).not.toHaveBeenCalled();
+
+        evm.getChainId.mockResolvedValue(destinationChain.chainId);
+        evm.getTransactionReceipt.mockClear().mockResolvedValue({
+          status: "success",
+          blockNumber: 100n,
+          transactionHash: hash,
+          blockHash: hash,
+          logs: [its.received, its.paid],
+        });
+        evm.getBlockNumber
+          .mockResolvedValueOnce(100n + BigInt(destinationChain.confirmations) - 2n)
+          .mockResolvedValueOnce(100n + BigInt(destinationChain.confirmations) - 1n);
+        stellar
+          .mockReset()
+          .mockResolvedValueOnce(simulation(hexToBytes(its.expected.tokenId as Hex)))
+          .mockResolvedValueOnce(simulation({ its: cctp.expected.sourceAdapter }))
+          .mockResolvedValueOnce(simulation(its.expected.sourceChain))
+          .mockResolvedValueOnce(simulation(hexToBytes(its.expected.tokenId as Hex)))
+          .mockResolvedValueOnce(simulation({ its: cctp.expected.sourceAdapter }))
+          .mockResolvedValueOnce(simulation(its.expected.sourceChain));
+
+        const beforeFinality = await verifyItsDelivery(
+          modifiedConfig,
+          db,
+          { ...transfer, route: RouteKind.AxelarIts },
+          report,
+        );
+        expect(beforeFinality).toEqual({ state: "receipt_unavailable", diagnostics: [] });
+
+        const atFinality = await verifyItsDelivery(
+          modifiedConfig,
+          db,
+          { ...transfer, route: RouteKind.AxelarIts },
+          report,
+        );
+        expect(atFinality).toMatchObject({
+          at: { block: 100n, txHash: hash },
+          row: { delivered: true },
+          evidence: { executionTxHash: hash, receiptBlock: 100n },
+        });
+        expect(evm.getTransactionReceipt).toHaveBeenCalledTimes(2);
+        expect(evm.getTransactionReceipt).toHaveBeenNthCalledWith(1, { hash });
+        expect(evm.getTransactionReceipt).toHaveBeenNthCalledWith(2, { hash });
       }
       console.info("HYPERION_PROOF_MUTATION_CORPUS " + JSON.stringify({ rail, records }));
     },
