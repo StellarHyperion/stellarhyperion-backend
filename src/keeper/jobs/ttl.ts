@@ -97,10 +97,10 @@ export async function processTtlBump(
       vector(claims.map((id) => nativeToScVal(id, { type: "u64" }))),
       vector(transfers.map((id) => nativeToScVal(id, { type: "u64" }))),
     ],
-    { db: ctx.db, jobName: "ttl-bump", logger: ctx.logger },
     {
       db: ctx.db,
       jobName: "ttl-bump",
+      logger: ctx.logger,
       ...(ctx.signerLeaseOwnerId === undefined
         ? {}
         : { signerLeaseOwnerId: ctx.signerLeaseOwnerId }),
