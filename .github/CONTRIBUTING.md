@@ -289,7 +289,9 @@ settings.
 | Report or artifact | Where to find it | Availability |
 | --- | --- | --- |
 | CI run logs and job summaries | GitHub Actions run for `ci.yml` | 90 days by default; repository or organization settings can change this, and a run can be deleted earlier. |
-| CodeQL SARIF findings (`source-security-javascript-typescript` and `source-security-python`) | Artifacts on the `ci.yml` run, uploaded by `source-security.yml` | 14 days, as set by the workflow. |
+| Integration startup timings (`integration-startup-timings`) | `ci.yml` run artifacts | Repository default (currently 90 days). |
+| Test results and ten slowest tests (`slow-test-report`) | `ci.yml` run artifacts | Repository default (currently 90 days). |
+| CodeQL SARIF findings (`source-security-javascript-typescript` and `source-security-python`) | Run executing `source-security.yml` | 14 days, as set by the workflow. |
 | Compiled testnet indexer (`indexer-<commit SHA>`) | Artifact on the `testnet-indexer` run | 1 day; the same run downloads it for the catch-up job. |
 | GitHub release assets | Attached to a GitHub Release | No release artifacts are currently published; tagged releases are not yet supported. Release assets have no automatic expiry and remain until the release or repository is deleted. |
 
@@ -303,6 +305,8 @@ the provider and network, time, status, error category, and a non-sensitive
 correlation ID. Do not store raw provider request or response payloads, secrets,
 authorization headers, signed URLs, or unredacted query parameters in CI
 artifacts, issues, or long-term evidence.
+
+## Dependency monitoring
 
 For dependency behavior and suspected malware detection, the
 [Socket Security GitHub App](https://github.com/apps/socket-security) offers a
