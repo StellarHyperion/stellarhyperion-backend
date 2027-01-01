@@ -15,6 +15,23 @@ import { summarizeKeeperJob, type KeeperJobSummary } from "./job-summary.js";
 import { startKeeperQueue, type KeeperHandle } from "./queue.js";
 import { activateKeeperSigner } from "./signers.js";
 
+export type KeeperConfigurationMode = "disabled" | "dry-run" | "signing-enabled";
+
+export function keeperConfigurationMode(config: AppConfig): KeeperConfigurationMode {
+  if (!config.keeper.enabled) return "disabled";
+  if (config.keeper.stellarSecrets.length === 0) return "dry-run";
+  return "signing-enabled";
+}
+
+export function logKeeperConfigurationMode(
+  config: AppConfig,
+  logger: Logger,
+): KeeperConfigurationMode {
+  const keeperMode = keeperConfigurationMode(config);
+  logger.info({ keeperMode }, "keeper configuration initialized");
+  return keeperMode;
+}
+
 export class KeeperWorker implements ReadinessSource {
   readonly name = "keeper";
   private handle: KeeperHandle | null = null;

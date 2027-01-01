@@ -25,6 +25,7 @@ import { buildServer } from "./http/server.js";
 import { createApiRedis } from "./http/rate-limit-redis.js";
 import { createLogger } from "./logging/logger.js";
 import { Shutdown, installSignalHandlers } from "./runtime/shutdown.js";
+import { logKeeperConfigurationMode } from "./keeper/worker.js";
 
 export interface ContinuousApplication {
   readonly server: FastifyInstance;
@@ -62,6 +63,7 @@ export async function startContinuousApplication(): Promise<ContinuousApplicatio
   }
 
   const logger = createLogger(config);
+  const keeperMode = logKeeperConfigurationMode(config, logger);
   const workerPolicy = new WorkerPolicyStore(config);
   const reloadPolicy = (): void => {
     reloadWorkerPolicy(workerPolicy, () => loadWorkerPolicyConfig(workerPolicyFile), logger);
@@ -182,6 +184,7 @@ export async function startContinuousApplication(): Promise<ContinuousApplicatio
       watchingStellar: config.indexer.stellar?.chain ?? null,
       watchingEvm: config.indexer.evm.map((entry) => entry.chain),
       workers: indexer.workers.map((worker) => worker.name),
+      keeperMode,
     },
     "hyperion backend listening",
   );
@@ -189,5 +192,12 @@ export async function startContinuousApplication(): Promise<ContinuousApplicatio
 }
 
 if (process.argv[1] !== undefined && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
-  await startContinuousApplication();
+  const args = process.argv.slice(2);
+  if (args.includes("--help") || args.includes("-h")) {
+    process.stdout.write(
+      "Hyperion backend service\nUsage: node dist/main.js\n\nOptions:\n  -h, --help  Show this help message\n",
+    );
+  } else {
+    await startContinuousApplication();
+  }
 }
