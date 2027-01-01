@@ -1,0 +1,33 @@
+{
+  "databaseBudget": 40,
+  "examples": [
+    {
+      "name": "serverless-api",
+      "kind": "serverless",
+      "instances": 10,
+      "pools": [
+        {
+          "name": "api",
+          "maxConnections": 2
+        }
+      ],
+      "databaseBudget": 20
+    },
+    {
+      "name": "continuous-service",
+      "kind": "continuous",
+      "instances": 1,
+      "pools": [
+        {
+          "name": "writer",
+          "maxConnections": 10
+        },
+        {
+          "name": "api",
+          "maxConnections": 10
+        }
+      ],
+      "databaseBudget": 20
+    }
+  ]
+}

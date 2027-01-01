@@ -15,6 +15,18 @@ defaults:
   run:
     shell: bash
 jobs:
+  connection-budget:
+    name: PostgreSQL connection budget
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: 22
+      - run: npm run db:connection-budget
   security:
     runs-on: ubuntu-24.04
     timeout-minutes: 10
@@ -116,14 +128,15 @@ jobs:
   ci:
     name: CI
     if: always()
-    needs: [security, pr-description, docker-metadata, integration-startup, slow-tests]
+    needs: [security, pr-description, docker-metadata, integration-startup, slow-tests, connection-budget]
     runs-on: ubuntu-24.04
     timeout-minutes: 2
     steps:
-      - name: Require security and PR description checks
+      - name: Require security, PR description and connection budget checks
         env:
           SECURITY: ${{ needs.security.result }}
           DESCRIPTION: ${{ needs.pr-description.result }}
+          CONNECTION_BUDGET: ${{ needs.connection-budget.result }}
           DOCKER_METADATA: ${{ needs.docker-metadata.result }}
           INTEGRATION_STARTUP: ${{ needs.integration-startup.result }}
         run: |
@@ -131,3 +144,4 @@ jobs:
           test "$DESCRIPTION" = success
           test "$DOCKER_METADATA" = success
           test "$INTEGRATION_STARTUP" = success
+          test "$CONNECTION_BUDGET" = success

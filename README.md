@@ -155,6 +155,23 @@ The cache belongs to one execution environment; separate serverless instances ea
 
 Background processes must be disabled in serverless functions: `INDEXER_ENABLED=false`, `RAILS_ENABLED=false`, and `KEEPER_ENABLED=false`. Furthermore, database credentials must use `HYPERION_DATABASE_ROLE=read-only`. Configure the function with `API_DATABASE_URL` (see [Separate database credentials](#separate-database-credentials)); it then needs no `DATABASE_URL` at all.
 
+### PostgreSQL connection-budget sizing
+
+Postgres capacity is sized from maximum pools, not observed idle connections. The
+checked-in fixture in `test/fixtures/connection-budgets.json` publishes executable
+examples for serverless and continuous deployments:
+
+- **Serverless:** 10 function instances, each with one API pool capped at 2 open
+  connections, gives a maximum of `10 x 2 = 20`. Its stated database budget is 20.
+- **Continuous:** one process with separate 10-connection writer and API pools gives
+  a maximum of `10 + 10 = 20`. Its stated database budget is 20.
+
+Run `npm run db:connection-budget` to derive and print those maximums. It exits
+nonzero if an example exceeds its stated budget or if it exceeds the fixture's total
+database budget. CI executes the same fixture check, so changes to pool counts,
+instance counts or published limits cannot silently widen the database connection
+budget.
+
 ## What establishes status
 
 The machine-readable OpenAPI 3.1 contract is served at `GET /openapi.json`. Read endpoints accept
