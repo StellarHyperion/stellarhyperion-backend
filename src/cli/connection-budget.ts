@@ -4,7 +4,7 @@ import { resolve } from "node:path";
 import {
   type ConnectionBudgetFixture,
   verifyConnectionBudgetFixture,
-} from "../db/connection-budget.js";
+} from "../db/connection-budget.ts";
 
 function main(): void {
   const fixturePath = resolve(process.argv[2] ?? "test/fixtures/connection-budgets.json");

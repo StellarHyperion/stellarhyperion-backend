@@ -28,15 +28,18 @@ export interface ConnectionBudgetResult {
 }
 
 export class ConnectionBudgetExceededError extends Error {
-  constructor(
-    readonly example: string,
-    readonly maximumOpenConnections: number,
-    readonly databaseBudget: number,
-  ) {
+  readonly example: string;
+  readonly maximumOpenConnections: number;
+  readonly databaseBudget: number;
+
+  constructor(example: string, maximumOpenConnections: number, databaseBudget: number) {
     super(
       `Connection budget exceeded for ${example}: ${maximumOpenConnections} maximum open connections exceeds the stated database budget of ${databaseBudget}.`,
     );
     this.name = "ConnectionBudgetExceededError";
+    this.example = example;
+    this.maximumOpenConnections = maximumOpenConnections;
+    this.databaseBudget = databaseBudget;
   }
 }
 
