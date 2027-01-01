@@ -28,6 +28,21 @@ export const DEFAULT_STREAM_RATE_LIMIT_MAX = 20;
 export const DEFAULT_RATE_LIMIT_WINDOW_MS = 60_000;
 export const DEFAULT_RATE_LIMIT_CACHE_SIZE = 10_000;
 
+/**
+ * Cross-origin resource sharing policy shared by every response the API emits.
+ *
+ * `CORS_ALLOW_HEADERS` enumerates the request headers a browser may send cross-origin without
+ * tripping a CORS preflight failure. `Last-Event-ID` is part of that list so a client resuming an
+ * SSE stream through `fetch` (which replays `Last-Event-ID` on reconnect) passes the preflight and
+ * receives the next event instead of being blocked before the stream opens.
+ */
+export const CORS_ALLOW_ORIGIN = "*";
+const CORS_ALLOW_METHODS = "GET, POST, OPTIONS";
+export const CORS_ALLOW_HEADERS =
+  "Accept, Content-Type, If-None-Match, X-API-Schema-Version, Last-Event-ID";
+export const CORS_EXPOSE_HEADERS =
+  "ETag, Cache-Control, X-API-Schema-Version, Retry-After, X-Request-Id";
+
 export type ApiErrorCode =
   "bad_request" | "not_found" | "timeout" | "unavailable" | "internal_error" | "too_many_requests";
 
@@ -177,16 +192,10 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
 
   // This API exposes public chain data and never accepts a signed transaction or a key.
   app.addHook("onRequest", async (request, reply) => {
-    reply.header("Access-Control-Allow-Origin", "*");
-    reply.header("Access-Control-Allow-Methods", "GET, POST, OPTIONS");
-    reply.header(
-      "Access-Control-Allow-Headers",
-      "Accept, Content-Type, If-None-Match, X-API-Schema-Version",
-    );
-    reply.header(
-      "Access-Control-Expose-Headers",
-      "ETag, Cache-Control, X-API-Schema-Version, Retry-After, X-Request-Id",
-    );
+    reply.header("Access-Control-Allow-Origin", CORS_ALLOW_ORIGIN);
+    reply.header("Access-Control-Allow-Methods", CORS_ALLOW_METHODS);
+    reply.header("Access-Control-Allow-Headers", CORS_ALLOW_HEADERS);
+    reply.header("Access-Control-Expose-Headers", CORS_EXPOSE_HEADERS);
     reply.header("X-Request-Id", request.id);
   });
   app.options("/*", async (_request, reply) => reply.code(204).send());

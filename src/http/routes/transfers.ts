@@ -46,6 +46,9 @@ import {
   sendConditionalDetailResponse,
 } from "../etag.js";
 import {
+  CORS_ALLOW_HEADERS,
+  CORS_ALLOW_ORIGIN,
+  CORS_EXPOSE_HEADERS,
   DEFAULT_RATE_LIMIT_WINDOW_MS,
   DEFAULT_STREAM_RATE_LIMIT_MAX,
   type ServerDeps,
@@ -791,7 +794,8 @@ export function registerTransferRoutes(app: FastifyInstance, deps: ServerDeps): 
     if (rows.length > 1) {
       return reply.code(409).send({
         error: "ambiguous_transfer",
-        message: "Multiple indexed records match this transaction. Look up the transfer by id or scope it to a deployment.",
+        message:
+          "Multiple indexed records match this transaction. Look up the transfer by id or scope it to a deployment.",
         count: rows.length,
         ambiguous: true,
         matches: rows.map((row) => ({
@@ -910,6 +914,9 @@ export function registerTransferRoutes(app: FastifyInstance, deps: ServerDeps): 
     }
     if (shutdownSignal?.aborted) throw new RequestShutdownError();
     reply.hijack();
+    // The reply is hijacked below, so the `onRequest` CORS headers are not written automatically.
+    // Re-apply them here so a cross-origin browser that reconnects with `Last-Event-ID` can read
+    // the resumed stream rather than failing the CORS check on the response.
     reply.raw.writeHead(200, {
       "Content-Type": "text/event-stream",
       "Cache-Control": "no-cache",
@@ -917,6 +924,9 @@ export function registerTransferRoutes(app: FastifyInstance, deps: ServerDeps): 
       "X-Accel-Buffering": "no",
       "X-API-Schema-Version": version,
       Vary: "X-API-Schema-Version",
+      "Access-Control-Allow-Origin": CORS_ALLOW_ORIGIN,
+      "Access-Control-Allow-Headers": CORS_ALLOW_HEADERS,
+      "Access-Control-Expose-Headers": CORS_EXPOSE_HEADERS,
     });
     const stream: {
       closed: boolean;
