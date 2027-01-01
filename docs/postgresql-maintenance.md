@@ -61,9 +61,9 @@ to accept the maintenance:
 - **Post-rollback verification:** migration history, object structure, key
   queries, application health and backup/PITR status.
 
-If maintenance changes only PostgreSQL statistics, state that it is reversible
-by rerunning `ANALYZE` or restoring an earlier statistics snapshot; it does not
-create a data-destruction rollback. If it changes rows, schema or migration
+If maintenance changes only PostgreSQL statistics, rerunning `ANALYZE` takes a
+new sample rather than restoring an exact prior plan. Compare plans before and
+after the refresh. If maintenance changes rows, schema or migration
 history, do not infer that rerunning a command restores the prior state.
 
 ## Completed example: refresh statistics only
@@ -79,10 +79,9 @@ table data or schema is changed.
 - **Database and environment:** Production PostgreSQL
 - **Migration or application revision:** `1790900000000_initial-schema.sql`,
   unchanged
-- **Connection role:** Migration-qualified maintenance role with
-  `pgmigrate`/DDL-equivalent access only as previously granted
-- **Purpose and scope:** Run `ANALYZE` on the `public.hyperion_transfers` and
-  `public.rail_lookup_history` tables after their sample data has changed.
+- **Connection role:** Table owner or a role with permission to analyze both tables
+- **Purpose and scope:** Run `ANALYZE` on the `public.outbound_transfer` and
+  `public.rail_attestation` tables after their sample data has changed.
 
 ### 2. Workload and readiness
 
@@ -106,12 +105,17 @@ table data or schema is changed.
 - **Commands in execution order:**
 
   ```sql
-  ANALYZE public.hyperion_transfers;
-  ANALYZE public.rail_lookup_history;
+  SET lock_timeout = '5s';
+  SET statement_timeout = '600s';
+  ANALYZE public.outbound_transfer;
+  ANALYZE public.rail_attestation;
+  RESET statement_timeout;
+  RESET lock_timeout;
   ```
 
 - **Conflicting operations:** concurrent `ANALYZE` on the same table and
-  operations requiring `ShareRowExclusiveLock`, `ExclusiveLock`, or
+  operations requiring `ShareUpdateExclusiveLock`, `ShareLock`,
+  `ShareRowExclusiveLock`, `ExclusiveLock`, or
   `AccessExclusiveLock`; ordinary reads and row writes are not blocked
 - **Timeout settings:** `lock_timeout = '5s'` and
   `statement_timeout = '600s'`
@@ -119,7 +123,7 @@ table data or schema is changed.
   5 seconds, wall-clock exceeds 10 minutes, I/O saturation is sustained, or
   either table's estimated sample is not accepted
 - **Observation commands:** use `pg_stat_activity`,
-  `pg_stat_progress_analyze` and `pg_stat_all_tables` from the maintenance
+  `pg_stat_progress_analyze` and `pg_stat_all_tables` from a separate monitoring
   session; do not print connection strings or parameters
 
 ### 4. Restore points and rollback
