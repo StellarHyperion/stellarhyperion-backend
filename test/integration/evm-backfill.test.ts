@@ -11,9 +11,11 @@ import {
   ANVIL_START_BLOCK,
   ANVIL_HEAD,
   FakeEvmClient,
+  evmLog,
 } from "../evm-fakes.js";
 import { capturingLogger } from "../stellar-fakes.js";
 import { buildServer } from "../../src/http/server.js";
+import { readHistoricalCoverage } from "../../src/http/historical-coverage.js";
 import { loadConfig } from "../../src/config/config.js";
 import { completeEnv } from "../helpers.js";
 
@@ -57,6 +59,9 @@ suite("durable bounded EVM historical jobs", () => {
       await db.query("DELETE FROM inbound_delivery WHERE destination_chain = $1", [chain]);
       await db.query("DELETE FROM indexer_cursor WHERE chain_key = $1", [chain]);
       await db.query("DELETE FROM evm_block_checkpoint WHERE chain_key = $1", [chain]);
+      await db.query("DELETE FROM evm_scan_provenance WHERE chain_key = $1", [chain]);
+      await db.query("DELETE FROM evm_deployment_revision WHERE chain_key = $1", [chain]);
+      await db.query("DELETE FROM indexer_lease WHERE chain_key = $1", [chain]);
     }
   };
   beforeAll(() => {
@@ -132,6 +137,90 @@ suite("durable bounded EVM historical jobs", () => {
     expect(restartedClient.logQueries.map(({ fromBlock, toBlock }) => [fromBlock, toBlock])).toEqual([
       [20n, 20n],
     ]);
+  });
+  it("advances coverage for an empty router window without claiming another deployment", async () => {
+    const busyBlock = ANVIL_START_BLOCK + 1n;
+    const unrelated = [0, 1].map((logIndex) =>
+      evmLog({
+        address: secondRevisionRouter,
+        blockNumber: busyBlock,
+        logIndex,
+        transactionHash: `0x${String(logIndex + 1).repeat(64)}`,
+        topics: [`0x${"ab".repeat(32)}`],
+      }),
+    );
+    const client = new FakeEvmClient({ head: busyBlock, logs: unrelated });
+    const otherJob = "other-router-window";
+    await db.query(
+      `INSERT INTO evm_backfill_job(id, owner, chain_key, contract, from_block, to_block, next_block, state)
+       VALUES($1,'operator',$2,$3,$4,$4,$4,'queued')`,
+      [otherJob, config.chain, secondRevisionRouter, busyBlock.toString()],
+    );
+    const worker = manager(client);
+    const job = await worker.start("operator", config.chain, busyBlock, busyBlock);
+    expect(await worker.run(job.id, "operator", new AbortController().signal)).toMatchObject({
+      state: "completed",
+      next: (busyBlock + 1n).toString(),
+      written: "0",
+      ignored: "0",
+    });
+    const live = new EvmWatcher({
+      chainKey: config.chain,
+      router: ANVIL_ROUTER,
+      chainId: config.chainId,
+      startBlock: busyBlock,
+      confirmations: 0,
+      reorgDepth: config.reorgDepth,
+      logRange: config.logRange,
+      client,
+      db,
+      logger,
+    });
+    await live.tick(new AbortController().signal);
+    expect(client.logQueries.length).toBeGreaterThan(0);
+    for (const query of client.logQueries) {
+      expect(query.address.toLowerCase()).toBe(ANVIL_ROUTER.toLowerCase());
+      expect([query.fromBlock, query.toBlock]).toEqual([busyBlock, busyBlock]);
+    }
+    const provenance = await db.query(
+      `SELECT contract, from_block, to_block, logs_written, logs_ignored
+       FROM evm_scan_provenance WHERE chain_key = $1`,
+      [config.chain],
+    );
+    expect(provenance.rows).toEqual([{
+      contract: ANVIL_ROUTER.toLowerCase(),
+      from_block: busyBlock.toString(),
+      to_block: busyBlock.toString(),
+      logs_written: 0,
+      logs_ignored: 0,
+    }]);
+    const cursors = await db.query(
+      "SELECT contract, last_processed FROM indexer_cursor WHERE chain_key = $1",
+      [config.chain],
+    );
+    expect(cursors.rows).toEqual([{ contract: ANVIL_ROUTER, last_processed: busyBlock.toString() }]);
+    const other = await db.query(
+      "SELECT contract, next_block, state FROM evm_backfill_job WHERE id = $1",
+      [otherJob],
+    );
+    expect(other.rows).toEqual([
+      { contract: secondRevisionRouter, next_block: busyBlock.toString(), state: "queued" },
+    ]);
+    const events = await db.query("SELECT 1 FROM evm_applied_event WHERE chain_key = $1", [config.chain]);
+    expect(events.rows).toEqual([]);
+    const coverage = async (contract?: string) => {
+      const snapshot = await readHistoricalCoverage(db, contract === undefined ? [] : [
+        { chain: config.chain, family: "evm", contract },
+      ]);
+      return snapshot.historicalCoverage.sources.find(source => source.chain === config.chain);
+    };
+    expect(await coverage(ANVIL_ROUTER.toLowerCase())).toMatchObject({ unresolved: 0, unknown: false });
+    expect(await coverage(secondRevisionRouter)).toMatchObject({
+      unresolved: 1,
+      oldestMissingStart: busyBlock.toString(),
+      unknown: true,
+    });
+    expect(await coverage()).toMatchObject({ unresolved: 1 });
   });
   it("accounts for same-block events and cursors independently across router revisions", async () => {
     const firstRevisionLog = ANVIL_HISTORY.find(
