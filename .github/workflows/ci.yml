@@ -93,6 +93,42 @@ jobs:
           persist-credentials: false
       - name: Report PostgreSQL and Redis startup
         run: bash scripts/report-integration-startup.sh startup-timings
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
+        with:
+          node-version: 22.22.1
+      - run: npm ci --ignore-scripts
+      - run: npm run build
+      - name: Exercise migrations in an isolated PostgreSQL schema
+        env:
+          MIGRATION_DATABASE_URL: postgresql://hyperion:hyperion-local-only@127.0.0.1:5433/hyperion_test
+          PGOPTIONS: -c search_path=hyperion_ci
+        run: |
+          psql "$MIGRATION_DATABASE_URL" -v ON_ERROR_STOP=1 <<'SQL'
+          CREATE SCHEMA hyperion_ci;
+          CREATE TABLE public.pgmigrations (id integer PRIMARY KEY, name text, run_on timestamp);
+          INSERT INTO public.pgmigrations VALUES (999, 'decoy-migration-not-in-the-isolated-schema', now());
+          SQL
+          npm run migrate:up -- --schema hyperion_ci --migrations-schema hyperion_ci
+          node --input-type=module <<'JS'
+          import assert from 'node:assert/strict';
+          import { Database } from './dist/db/pool.js';
+          import { checkSchemaCompatibility, SchemaIncompatibleError } from './dist/db/schema.js';
+          const db = Database.open(process.env.MIGRATION_DATABASE_URL, { applicationName: 'hyperion-ci-schema-check' });
+          try {
+            await db.transaction(async tx => {
+              await tx.query('SET LOCAL search_path TO hyperion_ci, public');
+              const { rows } = await tx.query("SELECT current_schema() AS selected, 'pgmigrations'::regclass = 'hyperion_ci.pgmigrations'::regclass AS isolated");
+              assert.deepEqual(rows, [{ selected: 'hyperion_ci', isolated: true }]);
+              await checkSchemaCompatibility(tx);
+              await tx.query('SET LOCAL search_path TO public');
+              const decoy = await tx.query('SELECT name FROM pgmigrations');
+              assert.deepEqual(decoy.rows, [{ name: 'decoy-migration-not-in-the-isolated-schema' }]);
+              await assert.rejects(checkSchemaCompatibility(tx), SchemaIncompatibleError);
+            });
+          } finally {
+            await db.close();
+          }
+          JS
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         if: always()
         with:
