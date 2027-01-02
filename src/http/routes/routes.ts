@@ -4,7 +4,8 @@
  * Exposes the latest sampled health across routes, including available flow capacity
  * and blocker states (such as paused or flow limit exceeded).
  */
-import { describeBlocker, type QuoteBlocker } from "@hyperion/protocol";
+import { CHAINS, describeBlocker, isChainKey, type QuoteBlocker } from "@hyperion/protocol";
+import { StrKey } from "@stellar/stellar-sdk";
 import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
 
 import type { Database } from "../../db/pool.js";
@@ -63,6 +64,8 @@ export interface RouteHealthFilters {
 }
 
 interface RouteHealthQuerystring {
+  destination?: string;
+  asset?: string;
   originChain?: string;
   destinationChain?: string;
   route?: string;
@@ -102,6 +105,12 @@ function formatRouteHealthRow(row: Record<string, unknown>, nowMs: number): Form
     sampleAgeMs,
     stale,
   };
+}
+
+function validAsset(asset: string): boolean {
+  if (/^0x/i.test(asset)) return /^0x(?:[0-9a-fA-F]{40}|[0-9a-fA-F]{64})$/.test(asset);
+  if (asset.length === 56 && asset.startsWith("C")) return StrKey.isValidContract(asset);
+  return /^[A-Za-z0-9][A-Za-z0-9._:-]{0,63}$/.test(asset);
 }
 
 function parseRouteFilter(rawRoute: string | null): number | null {
@@ -151,9 +160,35 @@ export function registerRouteHealthRoutes(app: FastifyInstance, deps: ServerDeps
       const version = negotiateSchemaVersion(request, reply);
       if (version === null) return;
 
+      const { destination, asset } = request.query;
+      if (
+        destination !== undefined &&
+        (typeof destination !== "string" ||
+          request.query.destinationChain !== undefined ||
+          !isChainKey(destination) ||
+          CHAINS[destination].network !== deps.config.network)
+      ) {
+        throw Object.assign(
+          new Error(
+            "destination must be a single supported chain on the configured network, without destinationChain",
+          ),
+          { statusCode: 400 },
+        );
+      }
+      if (
+        asset !== undefined &&
+        (typeof asset !== "string" || request.query.token !== undefined || !validAsset(asset))
+      ) {
+        throw Object.assign(
+          new Error("asset must be a single valid identifier or symbol, without token"),
+          { statusCode: 400 },
+        );
+      }
       const originChain = normalizeOptionalFilter(request.query.originChain);
-      const destinationChain = normalizeOptionalFilter(request.query.destinationChain);
-      const token = normalizeOptionalFilter(request.query.token);
+      const destinationChain =
+        destination ?? normalizeOptionalFilter(request.query.destinationChain);
+      const hexAsset = asset?.startsWith("0x") === true;
+      const token = asset ?? normalizeOptionalFilter(request.query.token);
       const rawRoute = normalizeOptionalFilter(request.query.route);
       const rawAvailable = normalizeOptionalFilter(request.query.available);
 
@@ -199,7 +234,11 @@ export function registerRouteHealthRoutes(app: FastifyInstance, deps: ServerDeps
       }
       if (token !== null) {
         params.push(token);
-        conditions.push(`token = $${String(params.length)}`);
+        conditions.push(
+          hexAsset
+            ? `lower(token) = lower($${String(params.length)})`
+            : `token = $${String(params.length)}`,
+        );
       }
 
       const whereClause = conditions.length > 0 ? `WHERE ${conditions.join(" AND ")}` : "";
@@ -230,7 +269,11 @@ export function registerRouteHealthRoutes(app: FastifyInstance, deps: ServerDeps
           if (destinationChain !== null && entry.destinationChain !== destinationChain)
             return false;
           if (parsedRoute !== null && entry.route !== parsedRoute) return false;
-          if (token !== null && entry.token !== token) return false;
+          if (
+            token !== null &&
+            (hexAsset ? entry.token.toLowerCase() !== token.toLowerCase() : entry.token !== token)
+          )
+            return false;
           if (parsedAvailable !== null && entry.available !== parsedAvailable) return false;
           return true;
         });

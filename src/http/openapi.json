@@ -417,6 +417,18 @@
         "tags": ["Route health"],
         "summary": "Get latest indexed availability samples for configured routes",
         "parameters": [
+          {
+            "name": "destination",
+            "in": "query",
+            "description": "Exact destination chain key on the configured network. Specify once, without destinationChain.",
+            "schema": { "type": "string", "minLength": 1 }
+          },
+          {
+            "name": "asset",
+            "in": "query",
+            "description": "Exact asset symbol (up to 64 characters), Stellar contract ID or 20/32-byte hex identifier. Hex digits are case-insensitive. Specify once, without token.",
+            "schema": { "type": "string", "minLength": 1, "maxLength": 66 }
+          },
           { "name": "originChain", "in": "query", "schema": { "type": "string" } },
           { "name": "destinationChain", "in": "query", "schema": { "type": "string" } },
           {
