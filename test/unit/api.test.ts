@@ -512,6 +512,96 @@ describe("REST API endpoints", () => {
     expect(typeof body.routes[0].stale).toBe("boolean");
   });
 
+  it("filters route health by exact destination and asset", async () => {
+    const queries: { text: string; params: readonly unknown[] }[] = [];
+    const asset = `0x${"aB".repeat(20)}`;
+    const db = {
+      query: (text: string, params: readonly unknown[] = []) => {
+        queries.push({ text, params });
+        return Promise.resolve({
+          rows: [
+            {
+              origin_chain: "stellar-testnet",
+              destination_chain: "sepolia",
+              route: 0,
+              token: asset.toLowerCase(),
+              available: true,
+              blocker: 0,
+              flow_available: "10000000",
+              observed_at: new Date("2026-10-07T12:00:00Z"),
+            },
+          ],
+          rowCount: 1,
+        });
+      },
+      ping: () => Promise.resolve(),
+    };
+
+    const app = buildServer({
+      config,
+      logger,
+      db: db as unknown as Database,
+      readiness: [],
+    });
+    const res = await app.inject({
+      method: "GET",
+      url: `/v1/routes/health?destination=sepolia&asset=${asset}`,
+    });
+
+    expect(res.statusCode).toBe(200);
+    expect(res.json()).toMatchObject({ count: 1 });
+    expect(res.json().routes[0].token).toBe(asset.toLowerCase());
+    expect(queries[0]?.text).toContain("destination_chain = $1");
+    expect(queries[0]?.text).toContain("lower(token) = lower($2)");
+    expect(queries[0]?.params).toEqual(["sepolia", asset]);
+  });
+
+  it("returns an empty route health set for a valid filter with no matches", async () => {
+    const db = {
+      query: () => Promise.resolve({ rows: [], rowCount: 0 }),
+      ping: () => Promise.resolve(),
+    };
+    const app = buildServer({
+      config,
+      logger,
+      db: db as unknown as Database,
+      readiness: [],
+    });
+
+    const res = await app.inject({
+      method: "GET",
+      url: "/v1/routes/health?destination=sepolia&asset=USDC",
+    });
+
+    expect(res.statusCode).toBe(200);
+    expect(res.json()).toMatchObject({ routes: [], count: 0 });
+  });
+
+  it.each([
+    ["unknown destination", "/v1/routes/health?destination=not-a-chain"],
+    ["malformed asset", "/v1/routes/health?asset=0xnothex"],
+    ["repeated asset", "/v1/routes/health?asset=USDC&asset=USDT"],
+    ["repeated destination", "/v1/routes/health?destination=sepolia&destination=sepolia"],
+    ["ambiguous destination", "/v1/routes/health?destination=sepolia&destinationChain=sepolia"],
+    ["ambiguous asset", "/v1/routes/health?asset=USDC&token=USDT"],
+    ["empty destination", "/v1/routes/health?destination="],
+    ["oversized asset", `/v1/routes/health?asset=${"A".repeat(65)}`],
+    ["empty asset", "/v1/routes/health?asset="],
+  ])("rejects an invalid route health filter: %s", async (_name, url) => {
+    const db = new MockDb({});
+    const app = buildServer({
+      config,
+      logger,
+      db: db as unknown as Database,
+      readiness: [],
+    });
+
+    const res = await app.inject({ method: "GET", url });
+
+    expect(res.statusCode).toBe(400);
+    expect(res.json().code).toBe("bad_request");
+  });
+
   it("#390 exposes sample-age policy and stale hint without rewriting route availability", async () => {
     vi.useFakeTimers();
     try {
