@@ -367,5 +367,6 @@ state reason are updated to `closed` / `completed`. Issue assignees and contribu
 are preserved. Already completed issues are left alone. The checkout-free closed-PR trigger
 also covers maintainer merges; the seven-day updated-PR sweep retries missed or partial issue
 updates. A default-branch ancestry check refuses closed/unmerged PRs or merges into other
-branches. Dry runs never merge, comment, or update issues. Cross-repository updates require
-issue-write permission in that target repository; failures are reported and retried.
+branches. Dry runs never merge, comment, or update issues. GitHub Actions uses only its
+repository-scoped token for merges, comments and closures. For a sibling project's PR,
+the issue repository verifies the merge and closes eligible issues on its scheduled sweep.

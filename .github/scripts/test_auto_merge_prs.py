@@ -407,8 +407,9 @@ class AutoMergeTests(unittest.TestCase):
     def test_privileged_workflow_never_checks_out_or_downloads_artifacts(self):
         path = Path(__file__).resolve().parents[1] / "workflows/auto-merge-prs.yml"
         source = path.read_text()
-        for forbidden in ["actions/checkout", "actions/download-artifact", "pull_request.head", "secrets.OTHER_TOKEN"]:
+        for forbidden in ["actions/checkout", "actions/download-artifact", "pull_request.head", "secrets"]:
             self.assertNotIn(forbidden, source)
+        self.assertIn("GITHUB_TOKEN: ${{ github.token }}", source)
         self.assertIn("github.workflow_sha", source)
 
 
