@@ -51,6 +51,9 @@ import {
   type EvmFinalityPolicyChange,
 } from "./store.js";
 import {
+  compareEvmLogs,
+  EvmBlockMetadataError,
+  validateEvmBlockTimestamps,
   verifyEvmLogReceipts,
   decodeRouterLog,
   fetchEvmLogsAdaptive,
@@ -292,7 +295,7 @@ export class EvmWatcher {
         transaction.some((log) => decodeRouterLog(log) === null)
       )
         throw new Error("Canonical replay transaction context is missing or unsupported.");
-      context.set(logKey(entry.log), transaction);
+      context.set(logKey(entry.log), transaction.sort(compareEvmLogs));
     }
     const replayLogs = [
       ...evidence.map((entry) => entry.log).filter((log) => !context.has(logKey(log))),
@@ -300,6 +303,8 @@ export class EvmWatcher {
     ].filter(
       (log, index, logs) => logs.findIndex((other) => logKey(other) === logKey(log)) === index,
     );
+    replayLogs.sort(compareEvmLogs);
+    validateEvmBlockTimestamps(replayLogs, blocks);
     const replayReceipts = await this.fetchReceipts(replayLogs, signal);
     const pairing = new ClaimPairing();
     const conflicts = this.findOrderingConflicts(replayLogs);
@@ -383,18 +388,13 @@ export class EvmWatcher {
       )
     )
       throw new Error("provider returned logs outside the requested range");
-    const logs = [...fetched].sort((a, b) =>
-      a.blockNumber < b.blockNumber
-        ? -1
-        : a.blockNumber > b.blockNumber
-          ? 1
-          : a.logIndex - b.logIndex,
-    );
+    const logs = [...fetched].sort(compareEvmLogs);
     const wanted = new Set<bigint>(logs.map((log) => log.blockNumber));
     wanted.add(to);
     const blocks = await client.blocks([...wanted], signal);
     if (!blocks.has(to)) throw new Error(`backfill end block ${to.toString()} is unavailable`);
     throwIfAborted(signal);
+    validateEvmBlockTimestamps(logs, blocks);
     const receipts = await this.fetchReceipts(logs, signal);
     verifyEvmLogReceipts(logs, blocks, receipts);
 
@@ -549,7 +549,12 @@ export class EvmWatcher {
       }
       const expectedHash = stored?.hash ?? checkpointHash;
       if (!fresh && stored !== null && expectedHash !== null) {
-        const rewound = await this.checkForReorg(stored.position, expectedHash, signal);
+        const rewound = await this.checkForReorg(
+          stored.position,
+          expectedHash,
+          stored.observedAt,
+          signal,
+        );
         if (rewound !== null) {
           from = rewound;
           reorgDetected = true;
@@ -591,13 +596,7 @@ export class EvmWatcher {
         )
       )
         throw new Error("provider returned logs outside the requested router or block range");
-      const logs = [...fetched].sort((a, b) =>
-        a.blockNumber < b.blockNumber
-          ? -1
-          : a.blockNumber > b.blockNumber
-            ? 1
-            : a.logIndex - b.logIndex,
-      );
+      const logs = [...fetched].sort(compareEvmLogs);
 
       // Block timestamps, which `getLogs` does not return and three columns need. One call per block
       // that actually has logs, plus the range end for its hash, rather than one per block in range.
@@ -615,6 +614,11 @@ export class EvmWatcher {
         );
         return false;
       }
+      const prior =
+        !fresh && !reorgDetected && stored?.observedAt
+          ? { block: stored.position, timestamp: BigInt(stored.observedAt.getTime()) / 1000n }
+          : undefined;
+      validateEvmBlockTimestamps(logs, blocks, prior);
       const receipts = await this.fetchReceipts(logs, signal);
       verifyEvmLogReceipts(logs, blocks, receipts);
 
@@ -971,13 +975,21 @@ export class EvmWatcher {
   private async checkForReorg(
     position: bigint,
     expected: string,
+    expectedObservedAt: Date | null,
     signal: AbortSignal,
   ): Promise<bigint | null> {
     const { chainKey, logger, reorgDepth, confirmations } = this.options;
     const blocks = await this.client.blocks([position], signal);
-    const actual = blocks.get(position)?.hash ?? null;
-
-    if (actual !== null && actual.toLowerCase() === expected.toLowerCase()) return null;
+    validateEvmBlockTimestamps([], blocks);
+    const stamp = blocks.get(position);
+    const actual = stamp?.hash ?? null;
+    if (stamp?.hash.toLowerCase() === expected.toLowerCase()) {
+      if (expectedObservedAt && Number(stamp.timestamp) * 1000 !== expectedObservedAt.getTime())
+        throw new EvmBlockMetadataError(
+          `block ${position.toString()} timestamp conflicts with the committed cursor timestamp`,
+        );
+      return null;
+    }
 
     this.pendingReorgRecovery = true;
     this.reorgRecoveryTarget = position;
