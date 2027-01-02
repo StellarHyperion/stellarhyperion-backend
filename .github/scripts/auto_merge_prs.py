@@ -24,6 +24,23 @@ ISSUE_REPOSITORIES = {"stellarhyperion/stellarhyperion-frontend", "stellarhyperi
 BOT_LOGIN = "github-actions[bot]"
 MARKER = "<!-- hyperion-auto-merge:v1 -->"
 SHA = re.compile(r"[0-9a-f]{40}")
+SIBLING_MERGES_QUERY = """
+query($owner: String!, $repo: String!, $branch: String!, $after: String) {
+  repository(owner: $owner, name: $repo) {
+    pullRequests(first: 50, after: $after, states: [MERGED], baseRefName: $branch,
+                 orderBy: {field: UPDATED_AT, direction: DESC}) {
+      nodes {
+        number updatedAt title body
+        closingIssuesReferences(first: 10) {
+          nodes { repository { nameWithOwner } }
+          pageInfo { hasNextPage }
+        }
+      }
+      pageInfo { hasNextPage endCursor }
+    }
+  }
+}
+"""
 THREADS_QUERY = """
 query($owner: String!, $repo: String!, $number: Int!, $after: String) {
   repository(owner: $owner, name: $repo) {
@@ -437,11 +454,15 @@ class IssueCompletion:
     Assignees, PR authors and commit history are never modified.
     """
 
-    def __init__(self, github, default_branch):
-        self.github, self.default_branch = github, default_branch
-        self.prefix = f"repos/{github.repository}/"
-        token = os.environ.get("ISSUE_COMPLETION_TOKEN")
-        self.writer = GitHub(token, github.repository, github.policy_ref) if token else github
+    def __init__(self, github, default_branch, *, source=None):
+        self.target = github.repository.lower()
+        self.default_branch = default_branch
+        self.github = github
+        if source is not None:
+            if source not in ISSUE_REPOSITORIES or self.target not in ISSUE_REPOSITORIES:
+                raise ValueError("Unexpected project repository")
+            self.github = GitHub(github.token, source, github.policy_ref)
+        self.prefix = f"repos/{self.github.repository}/"
 
     def references(self, pr):
         return issue_references(pr, self.github)
@@ -468,7 +489,7 @@ class IssueCompletion:
         for comment in self.github.pages(f"repos/{repo}/issues/{issue_number}/comments"):
             if marker in (comment.get("body") or ""):
                 return False
-        self.writer.request(f"repos/{repo}/issues/{issue_number}/comments", "POST", {"body": body})
+        self.github.request(f"repos/{repo}/issues/{issue_number}/comments", "POST", {"body": body})
         return True
 
     def process(self, number, dry_run=False):
@@ -500,7 +521,7 @@ class IssueCompletion:
                 continue
             if author not in {user["login"].lower() for user in issue["assignees"]}:
                 return "WAIT: author is not assigned to every referenced issue; issues preserved"
-            if (repo in ISSUE_REPOSITORIES
+            if (repo == self.target and repo in ISSUE_REPOSITORIES
                     and not (issue.get("state") == "closed" and issue.get("state_reason") == "completed")):
                 candidates.append((repo, issue_number))
         if not candidates:
@@ -538,7 +559,7 @@ class IssueCompletion:
                     continue
                 marker, body = self.attribution(repo, issue_number, number, pr)
                 self.attribute(repo, issue_number, marker, body)
-                updated = self.writer.request(endpoint, "PATCH", {
+                updated = self.github.request(endpoint, "PATCH", {
                     "state": "closed", "state_reason": "completed"})
                 if updated.get("state") != "closed" or updated.get("state_reason") != "completed":
                     raise ValueError("Issue completion was not confirmed")
@@ -549,6 +570,34 @@ class IssueCompletion:
         if errors:
             raise RuntimeError("Issue completion failed; periodic sweep will retry: " + "; ".join(errors))
         return f"{'WOULD COMPLETE' if dry_run else 'COMPLETED'}: {completed} issue(s)"
+
+    def sibling_candidates(self, full_reconcile):
+        owner, repo = self.github.repository.split("/")
+        cutoff = None if full_reconcile else datetime.now(timezone.utc) - timedelta(days=7)
+        after = None
+        while True:
+            result = self.github.request("graphql", "POST", {
+                "query": SIBLING_MERGES_QUERY,
+                "variables": {"owner": owner, "repo": repo, "branch": self.default_branch, "after": after},
+            })
+            if result.get("errors"):
+                raise RuntimeError("Could not verify sibling PRs")
+            page = result["data"]["repository"]["pullRequests"]
+            for pr in page["nodes"]:
+                if cutoff and parse_time(pr["updatedAt"]) < cutoff:
+                    return
+                links = pr["closingIssuesReferences"]
+                if (links["pageInfo"]["hasNextPage"]
+                        or any(link["repository"]["nameWithOwner"].lower() == self.target for link in links["nodes"])
+                        or any(target == self.target for field in ("title", "body")
+                               for target, _ in text_references(pr[field], self.github.repository))):
+                    yield pr
+            if not page["pageInfo"]["hasNextPage"]:
+                return
+            cursor = page["pageInfo"]["endCursor"]
+            if not cursor or cursor == after:
+                raise RuntimeError("Sibling PR pagination did not advance")
+            after = cursor
 
     def recent(self):
         # Updated order allows an early stop. A recently edited old PR is also
@@ -566,6 +615,19 @@ class IssueCompletion:
             if (pr.get("merged_at") and base.get("ref") == self.default_branch
                     and base.get("repo", {}).get("full_name", "").lower() == self.github.repository.lower()):
                 yield pr
+
+
+def reconcile(completion, merged, dry_run):
+    errors = 0
+    repo = completion.github.repository
+    for pr in merged:
+        try:
+            result = completion.process(pr["number"], dry_run)
+        except Exception as error:
+            errors += 1
+            result = f"ERROR: {failure_reason(error)}; issue completion will retry"
+        print(f"{repo} PR {pr['number']} issues: {safe_text(result)}", flush=True)
+    return errors
 
 
 def main():
@@ -602,13 +664,15 @@ def main():
             except Exception:
                 result += "; comment API also unavailable"
         print(f"PR {number}: {safe_text(result)}", flush=True)
-    for pr in merged:
-        try:
-            result = completion.process(pr["number"], dry_run)
-        except Exception as error:
-            errors += 1
-            result = f"ERROR: {failure_reason(error)}; issue completion will retry"
-        print(f"PR {pr['number']} issues: {safe_text(result)}", flush=True)
+    errors += reconcile(completion, merged, dry_run)
+    if event_name in {"schedule", "workflow_dispatch"} and completion.target in ISSUE_REPOSITORIES:
+        for source in sorted(ISSUE_REPOSITORIES - {completion.target}):
+            sibling = IssueCompletion(github, bot.default_branch, source=source)
+            try:
+                errors += reconcile(sibling, sibling.sibling_candidates(full_reconcile), dry_run)
+            except Exception as error:
+                errors += 1
+                print(f"{source} reconciliation failed: {failure_reason(error)}; will retry", flush=True)
     return int(bool(errors))
 
 

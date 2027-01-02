@@ -63,9 +63,10 @@ def validate(name, text, bootstrap):
         raise ValueError("Policy permissions differ from the required scope")
     expressions = re.findall(r"\$\{\{(.*?)\}\}", text)
     for expression in expressions:
-        if ("secrets." in expression and not (name == "auto-merge-prs.yml" and expression.strip() == "secrets.MIERKHAT_ISSUE_COMPLETION_TOKEN")) or ("github.event." in expression and expression.strip() != "github.event.repository.default_branch"):
+        if re.search(r"\bsecrets\b", expression, re.IGNORECASE) or ("github.event." in expression and expression.strip() != "github.event.repository.default_branch"):
             raise ValueError("Untrusted event interpolation or secret in privileged workflow")
     for expected in (
+        "GITHUB_TOKEN: ${{ github.token }}",
         "POLICY_SHA: ${{ github.workflow_sha }}",
         "POLICY_REF: ${{ github.workflow_sha }}",
         "POLICY_MODULES: " + modules,

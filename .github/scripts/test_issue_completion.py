@@ -5,7 +5,7 @@ import copy
 from pathlib import Path
 import unittest
 import re
-from unittest.mock import Mock, call, patch
+from unittest.mock import Mock, patch
 import urllib.error
 
 import auto_merge_prs as merger
@@ -387,23 +387,58 @@ class IssueCompletionTests(unittest.TestCase):
                 {"number": 5, "merged_at": merged, "base": {"ref": "dev", "repo": {"full_name": REPO}}}])):
             self.assertEqual([x["number"] for x in self.bot.all()], [1, 5])
 
-    def test_authenticated_cross_repository_writer_preserves_assignees(self):
-        self.api.pr["title"] = "Maintenance"
+    def test_source_only_completes_local_issues(self):
         self.api.pr["body"] = "Related StellarHyperion/stellarhyperion-backend#43"
-        writer = Mock()
-        writer.request.return_value = {"state": "closed", "state_reason": "completed"}
-        with patch.dict(merger.os.environ, {"ISSUE_COMPLETION_TOKEN": "test-only"}), patch.object(merger, "GitHub", return_value=writer):
-            bot = merger.IssueCompletion(self.api, "dev")
-            self.assertEqual(bot.process(1), "COMPLETED: 1 issue(s)")
-        patch_calls = [item for item in writer.request.call_args_list if item.args[1] == "PATCH"]
-        comment_calls = [item for item in writer.request.call_args_list if item.args[1] == "POST"]
-        self.assertEqual(patch_calls, [call("repos/stellarhyperion/stellarhyperion-backend/issues/43", "PATCH",
-                                            {"state": "closed", "state_reason": "completed"})])
-        self.assertEqual(len(comment_calls), 1)
-        self.assertEqual(comment_calls[0].args[0], "repos/stellarhyperion/stellarhyperion-backend/issues/43/comments")
-        self.assertIn("StellarHyperion/stellarhyperion-frontend#1", comment_calls[0].args[2]["body"])
-        self.assertIn("@alice", comment_calls[0].args[2]["body"])
+        self.assertEqual(self.bot.process(1), "COMPLETED: 1 issue(s)")
+        self.assertEqual([path for path, _, _ in self.api.writes],
+                         [self.issue_path(42, "/comments"), self.issue_path(42)])
+
+    def sibling(self):
+        target = Mock(repository="StellarHyperion/stellarhyperion-backend", policy_ref=BASE, token="actions")
+        with patch.object(merger, "GitHub", return_value=self.api) as client:
+            bot = merger.IssueCompletion(target, "dev", source=REPO.lower())
+            client.assert_called_once_with(target.token, REPO.lower(), BASE)
+        return bot
+
+    def test_target_rechecks_source_and_only_completes_its_own_issues(self):
+        self.api.pr["body"] = "Related StellarHyperion/stellarhyperion-backend#43"
+        bot = self.sibling()
+        self.assertEqual(bot.process(1, dry_run=True), "WOULD COMPLETE: 1 issue(s)")
+        self.assertEqual(self.api.writes, [])
+        self.assertEqual(bot.process(1), "COMPLETED: 1 issue(s)")
+        self.assertEqual(self.patches(), [("repos/stellarhyperion/stellarhyperion-backend/issues/43",
+                                          {"state": "closed", "state_reason": "completed"})])
+        self.assertEqual(self.comments()[0][0], "repos/stellarhyperion/stellarhyperion-backend/issues/43/comments")
+        self.assertIn(REPO + "#1", self.comments()[0][1]["body"])
+        self.assertIn("@alice", self.comments()[0][1]["body"])
         self.assertEqual(self.api.issue["assignees"], [{"login": "alice"}])
+
+    def test_target_rejects_failed_ci_and_unassigned_source_issues(self):
+        bot = self.sibling()
+        self.api.refs.add((bot.target, 43))
+        self.api.run["conclusion"] = "failure"
+        self.assertIn("checks", bot.process(1))
+        self.api.run["conclusion"] = "success"
+        self.api.issues["42"] = dict(self.api.issue, assignees=[])
+        self.assertIn("not assigned", bot.process(1))
+        self.assertEqual(self.api.writes, [])
+
+    def test_sibling_scan_paginates_mentions_links_and_truncated_links(self):
+        bot = self.sibling()
+        def node(number, body="", links=(), more=False):
+            return {"number": number, "updatedAt": "2026-01-01T00:00:00Z", "title": "Fix #42", "body": body,
+                    "closingIssuesReferences": {"nodes": [{"repository": {"nameWithOwner": repo}} for repo in links],
+                                                "pageInfo": {"hasNextPage": more}}}
+        def page(nodes, cursor=None):
+            return {"data": {"repository": {"pullRequests": {"nodes": nodes,
+                    "pageInfo": {"hasNextPage": bool(cursor), "endCursor": cursor}}}}}
+        first = page([node(1), node(2, bot.target + "#43")], "next")
+        last = page([node(3, links=[bot.target.upper()]), node(4, more=True)])
+        with patch.object(self.api, "request", side_effect=[first, last]) as request:
+            self.assertEqual([pr["number"] for pr in bot.sibling_candidates(True)], [2, 3, 4])
+            self.assertEqual(request.call_args.args[2]["variables"]["after"], "next")
+        with patch.object(self.api, "request", return_value=first):
+            self.assertEqual(list(bot.sibling_candidates(False)), [])
 
     def test_other_organization_repositories_are_outside_completion_scope(self):
         self.api.pr["title"] = "Maintenance"
