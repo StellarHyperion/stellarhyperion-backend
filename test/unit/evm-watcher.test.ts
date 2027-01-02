@@ -282,9 +282,7 @@ describe("when the chain changes its mind", () => {
     // The verified block 35 survives; the watcher replays from the next block.
     expect(client.logQueries[0]?.fromBlock).toBe(36n);
     expect(
-      lines.some(
-        (line) => line.level === "50" && line.message.includes("bounded range"),
-      ),
+      lines.some((line) => line.level === "50" && line.message.includes("bounded range")),
     ).toBe(true);
   });
 
@@ -682,6 +680,18 @@ describe("an arrival, which the capture has none of", () => {
     ).toHaveLength(0);
   });
 
+  it("does not mark an arrival delivered when the provider omits its parked claim", async () => {
+    const client = new FakeEvmClient({ head: 100n, logs: parkedDelivery(60n) });
+    const getLogs = client.logs.bind(client);
+    client.logs = async (query) => (await getLogs(query)).slice(1);
+    const { watcher, db } = harness({ client, confirmations: 0 });
+    await expect(watcher.tick(AbortSignal.timeout(5_000))).rejects.toThrow(
+      "omitted a router receipt log",
+    );
+    expect(cursorWrites(db)).toEqual([]);
+    expect(db.matching("INSERT INTO inbound_delivery")).toHaveLength(0);
+  });
+
   it("normalizes provider enumeration order before pairing a valid arrival", async () => {
     const client = new FakeEvmClient({ head: 100n, logs: parkedDelivery(60n) });
     const getLogs = client.logs.bind(client);
@@ -896,6 +906,7 @@ describe("RPC endpoint failover", () => {
       },
       logs: (q) => inner.logs(q),
       blocks: (n) => inner.blocks(n),
+      receipt: (hash) => inner.receipt(hash),
     };
 
     const db = new RecordingDb();

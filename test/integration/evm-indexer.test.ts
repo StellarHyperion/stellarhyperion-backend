@@ -16,6 +16,8 @@
  */
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 
+import type { EvmReceipt } from "../../src/chains/evm/client.js";
+import { decodeRouterLog } from "../../src/chains/evm/logs.js";
 import {
   readEvmFinalityPolicyChanges,
   readLatestEvmScanProvenance,
@@ -25,6 +27,7 @@ import { Database } from "../../src/db/pool.js";
 import {
   ANVIL_CHAIN_ID,
   ANVIL_HEAD,
+  ANVIL_HISTORY,
   ANVIL_ROUTER,
   ANVIL_START_BLOCK,
   FakeEvmClient,
@@ -329,6 +332,153 @@ suite("replaying the anvil deployment's logs", () => {
     await primary.release();
     await contender.tick(AbortSignal.timeout(5_000));
     expect(contender.progress).not.toBeNull();
+  });
+});
+
+suite("binding accepted router logs to canonical transaction receipts", () => {
+  let db: Database;
+  const CHAIN = "evm-receipt-test";
+  const bridge = ANVIL_HISTORY.find((log) => decodeRouterLog(log)?.name === "BridgeOut");
+  if (!bridge) throw new Error("Captured deployment must include BridgeOut");
+
+  const clean = async (): Promise<void> => {
+    for (const [table, column] of [
+      ["outbound_transfer", "origin_chain"],
+      ["inbound_delivery", "destination_chain"],
+      ["pending_claim", "chain"],
+      ["route_health", "origin_chain"],
+      ["admin_action", "chain"],
+    ] as const)
+      await db.query(`DELETE FROM ${table} WHERE ${column} = $1`, [CHAIN]);
+    for (const table of [
+      "indexer_cursor",
+      "indexer_lease",
+      "evm_scan_provenance",
+      "evm_block_checkpoint",
+      "evm_applied_event",
+      "evm_log_quarantine",
+      "ingestion_rejection",
+      "evm_deployment_revision",
+    ])
+      await db.query(`DELETE FROM ${table} WHERE chain_key = $1`, [CHAIN]);
+  };
+
+  const makeWatcher = (client: FakeEvmClient) =>
+    new EvmWatcher({
+      chainKey: CHAIN,
+      router: ANVIL_ROUTER,
+      chainId: ANVIL_CHAIN_ID,
+      startBlock: bridge.blockNumber,
+      confirmations: 0,
+      reorgDepth: 5,
+      logRange: 2_000,
+      releaseLeaseOnTick: true,
+      client,
+      db,
+      logger: capturingLogger().logger,
+    });
+
+  const receiptFor = (client: FakeEvmClient, overrides: Partial<EvmReceipt> = {}): EvmReceipt => {
+    const blockHash = client.stampFor(bridge.blockNumber).hash;
+    return {
+      transactionHash: bridge.transactionHash,
+      blockNumber: bridge.blockNumber,
+      blockHash,
+      status: "success",
+      logs: [
+        {
+          ...bridge,
+          blockHash,
+          removed: false,
+        },
+      ],
+      ...overrides,
+    };
+  };
+
+  beforeAll(() => {
+    db = Database.open(CONNECTION ?? "", { applicationName: "hyperion-evm-receipt-test" });
+  });
+
+  afterAll(async () => {
+    await clean();
+    await db.close();
+  });
+
+  it.each(["removed", "mismatch", "missing", "reverted"])(
+    "leaves the range uncommitted for a %s receipt or receipt log",
+    async (failure) => {
+      await clean();
+      const client = new FakeEvmClient({ logs: [bridge], head: bridge.blockNumber });
+      const receipt = receiptFor(client);
+      const entry = receipt.logs[0];
+      if (!entry) throw new Error("missing receipt log");
+      client.setReceipt(
+        bridge.transactionHash,
+        failure === "missing"
+          ? null
+          : {
+              ...receipt,
+              status: failure === "reverted" ? "reverted" : "success",
+              logs: [
+                {
+                  ...entry,
+                  removed: failure === "removed",
+                  data: failure === "mismatch" ? "0x" : entry.data,
+                },
+              ],
+            },
+      );
+      const watcher = makeWatcher(client);
+      await expect(watcher.tick(AbortSignal.timeout(5_000))).rejects.toThrow(/receipt/);
+      expect(
+        (await db.query("SELECT 1 FROM outbound_transfer WHERE origin_chain = $1", [CHAIN])).rows,
+      ).toEqual([]);
+      expect(
+        (await db.query("SELECT 1 FROM indexer_cursor WHERE chain_key = $1", [CHAIN])).rows,
+      ).toEqual([]);
+    },
+  );
+
+  it("leaves the range uncommitted when receipt block identity contradicts canonical blocks", async () => {
+    await clean();
+    const client = new FakeEvmClient({ logs: [bridge], head: bridge.blockNumber });
+    client.setReceipt(bridge.transactionHash, {
+      ...receiptFor(client),
+      blockHash: `0x${"ab".repeat(32)}`,
+    });
+    const watcher = makeWatcher(client);
+    await expect(watcher.tick(AbortSignal.timeout(5_000))).rejects.toThrow(
+      "does not match canonical block",
+    );
+    expect(
+      (await db.query("SELECT 1 FROM outbound_transfer WHERE origin_chain = $1", [CHAIN])).rows,
+    ).toEqual([]);
+    expect(
+      (await db.query("SELECT 1 FROM indexer_cursor WHERE chain_key = $1", [CHAIN])).rows,
+    ).toEqual([]);
+    expect(
+      (await db.query("SELECT 1 FROM ingestion_rejection WHERE chain_key = $1", [CHAIN])).rows,
+    ).toEqual([]);
+  });
+
+  it("leaves the range uncommitted when a receipt log contradicts its transaction identity", async () => {
+    await clean();
+    const client = new FakeEvmClient({ logs: [bridge], head: bridge.blockNumber });
+    const receipt = receiptFor(client);
+    const matchingLog = receipt.logs[0];
+    if (!matchingLog) throw new Error("missing receipt log");
+    client.setReceipt(bridge.transactionHash, {
+      ...receipt,
+      logs: [{ ...matchingLog, transactionHash: `0x${"cd".repeat(32)}` }],
+    });
+    const watcher = makeWatcher(client);
+    await expect(watcher.tick(AbortSignal.timeout(5_000))).rejects.toThrow(
+      "receipt log transaction",
+    );
+    expect(
+      (await db.query("SELECT 1 FROM indexer_cursor WHERE chain_key = $1", [CHAIN])).rows,
+    ).toEqual([]);
   });
 });
 

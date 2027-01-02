@@ -24,7 +24,7 @@
 import { hyperionRouterAbi } from "@hyperion/protocol/abi";
 import { decodeEventLog } from "viem";
 import type { Hex } from "viem";
-import type { EvmClient, LogQuery, RawEvmLog } from "./client.js";
+import type { BlockStamp, EvmReceipt, EvmClient, LogQuery, RawEvmLog } from "./client.js";
 import {
   isEvmClientInstrumented,
   markEvmReadRetried,
@@ -141,7 +141,15 @@ function uniqueSortedLogs(logs: readonly RawEvmLog[]): readonly RawEvmLog[] {
   const unique = new Map<string, RawEvmLog>();
   for (const log of logs) {
     const key = `${log.blockNumber}|${log.transactionHash.toLowerCase()}|${log.logIndex}`;
-    if (!unique.has(key)) unique.set(key, log);
+    const prior = unique.get(key);
+    if (
+      prior &&
+      (prior.removed !== log.removed ||
+        prior.blockHash?.toLowerCase() !== log.blockHash?.toLowerCase() ||
+        !sameLog(prior, log))
+    )
+      throw new EvmReceiptConsistencyError("conflicting provider copies of the same log");
+    if (!prior) unique.set(key, log);
   }
   return [...unique.values()].sort(
     (a, b) =>
@@ -149,6 +157,101 @@ function uniqueSortedLogs(logs: readonly RawEvmLog[]): readonly RawEvmLog[] {
       a.logIndex - b.logIndex ||
       a.transactionHash.localeCompare(b.transactionHash),
   );
+}
+
+export class EvmReceiptConsistencyError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "EvmReceiptConsistencyError";
+  }
+}
+
+export function verifyEvmLogReceipts(
+  logs: readonly RawEvmLog[],
+  blocks: ReadonlyMap<bigint, BlockStamp>,
+  receipts: ReadonlyMap<string, EvmReceipt>,
+  completeTransaction = true,
+): void {
+  const positions = new Set(
+    logs
+      .filter((log) => !log.removed)
+      .map((log) => `${log.transactionHash.toLowerCase()}:${log.logIndex}`),
+  );
+  for (const log of logs) {
+    if (log.removed) continue;
+    const txHash = log.transactionHash.toLowerCase();
+    const receipt = receipts.get(txHash);
+    if (receipt === undefined)
+      throw new EvmReceiptConsistencyError(
+        `missing canonical transaction receipt for ${log.transactionHash}`,
+      );
+    if (receipt.transactionHash.toLowerCase() !== txHash)
+      throw new EvmReceiptConsistencyError(
+        `receipt transaction ${receipt.transactionHash} does not match ${log.transactionHash}`,
+      );
+    if (receipt.blockNumber !== log.blockNumber)
+      throw new EvmReceiptConsistencyError(
+        `receipt for ${log.transactionHash} is in block ${receipt.blockNumber.toString()}, not ${log.blockNumber.toString()}`,
+      );
+    const stamp = blocks.get(log.blockNumber);
+    if (stamp === undefined)
+      throw new EvmReceiptConsistencyError(
+        `missing canonical block evidence for block ${log.blockNumber.toString()}`,
+      );
+    if (receipt.blockHash.toLowerCase() !== stamp.hash.toLowerCase())
+      throw new EvmReceiptConsistencyError(
+        `receipt block hash ${receipt.blockHash} does not match canonical block ${log.blockNumber.toString()}`,
+      );
+    if (
+      log.blockHash !== undefined &&
+      log.blockHash.toLowerCase() !== receipt.blockHash.toLowerCase()
+    )
+      throw new EvmReceiptConsistencyError(
+        `log block hash ${log.blockHash} does not match receipt block hash ${receipt.blockHash}`,
+      );
+    for (const receiptLog of receipt.logs) {
+      if (
+        completeTransaction &&
+        receiptLog.address.toLowerCase() === log.address.toLowerCase() &&
+        !positions.has(`${txHash}:${receiptLog.logIndex}`)
+      )
+        throw new EvmReceiptConsistencyError("provider omitted a router receipt log");
+      if (receiptLog.blockNumber !== receipt.blockNumber)
+        throw new EvmReceiptConsistencyError(
+          `receipt log block ${receiptLog.blockNumber.toString()} does not match receipt block ${receipt.blockNumber.toString()}`,
+        );
+      if (receiptLog.transactionHash.toLowerCase() !== txHash)
+        throw new EvmReceiptConsistencyError(
+          `receipt log transaction ${receiptLog.transactionHash} does not match ${receipt.transactionHash}`,
+        );
+      if (
+        receiptLog.blockHash !== undefined &&
+        receiptLog.blockHash.toLowerCase() !== receipt.blockHash.toLowerCase()
+      )
+        throw new EvmReceiptConsistencyError(
+          `receipt log block hash ${receiptLog.blockHash} does not match receipt block hash ${receipt.blockHash}`,
+        );
+    }
+    if (receipt.status !== "success")
+      throw new EvmReceiptConsistencyError("expected a successful transaction receipt");
+    const matches = receipt.logs.filter((entry) => entry.logIndex === log.logIndex);
+    const match = matches[0];
+    if (matches.length !== 1 || !match || match.removed || !sameLog(log, match))
+      throw new EvmReceiptConsistencyError("missing, removed or mismatched receipt log");
+  }
+}
+
+function sameLog(left: RawEvmLog, right: RawEvmLog): boolean {
+  if (left.address.toLowerCase() !== right.address.toLowerCase()) return false;
+  if (left.blockNumber !== right.blockNumber) return false;
+  if (left.transactionHash.toLowerCase() !== right.transactionHash.toLowerCase()) return false;
+  if (left.logIndex !== right.logIndex) return false;
+  if (left.data.toLowerCase() !== right.data.toLowerCase()) return false;
+  if (left.topics.length !== right.topics.length) return false;
+  for (let index = 0; index < left.topics.length; index += 1) {
+    if (left.topics[index]?.toLowerCase() !== right.topics[index]?.toLowerCase()) return false;
+  }
+  return true;
 }
 
 /** A 32 byte word of zeroes, which is how the router spells "no rail reference yet". */
