@@ -472,6 +472,7 @@ export function instrumentEvmClient(
     blocks: (numbers, signal) => observe("checkpoint", () => client.blocks(numbers, signal)),
   };
   const finalizedBlock = client.finalizedBlock?.bind(client);
+  if (client.receipt) wrapped.receipt = client.receipt.bind(client);
   if (finalizedBlock !== undefined) {
     wrapped.finalizedBlock = (signal) => observe("checkpoint", () => finalizedBlock(signal));
   }

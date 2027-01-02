@@ -50,9 +50,15 @@ import {
   type EvmFinalityPolicy,
   type EvmFinalityPolicyChange,
 } from "./store.js";
-import { decodeRouterLog, fetchEvmLogsAdaptive, LogShapeError, signatureOf } from "./logs.js";
+import {
+  verifyEvmLogReceipts,
+  decodeRouterLog,
+  fetchEvmLogsAdaptive,
+  LogShapeError,
+  signatureOf,
+} from "./logs.js";
 import type { EvmLogFetchTimingOptions } from "./logs.js";
-import type { EvmClient, RawEvmLog } from "./client.js";
+import type { EvmClient, EvmReceipt, RawEvmLog } from "./client.js";
 import {
   readEvmBlockCheckpointHash,
   readRecentEvmBlockCheckpoints,
@@ -288,15 +294,15 @@ export class EvmWatcher {
         throw new Error("Canonical replay transaction context is missing or unsupported.");
       context.set(logKey(entry.log), transaction);
     }
-    const pairing = new ClaimPairing();
-    const conflicts = this.findOrderingConflicts(
-      [
-        ...evidence.map((entry) => entry.log).filter((log) => !context.has(logKey(log))),
-        ...[...context.values()].flat(),
-      ].filter(
-        (log, index, logs) => logs.findIndex((other) => logKey(other) === logKey(log)) === index,
-      ),
+    const replayLogs = [
+      ...evidence.map((entry) => entry.log).filter((log) => !context.has(logKey(log))),
+      ...[...context.values()].flat(),
+    ].filter(
+      (log, index, logs) => logs.findIndex((other) => logKey(other) === logKey(log)) === index,
     );
+    const replayReceipts = await this.fetchReceipts(replayLogs, signal);
+    const pairing = new ClaimPairing();
+    const conflicts = this.findOrderingConflicts(replayLogs);
     let written = 0;
     let ignored = 0;
     await db.transaction(async (tx) => {
@@ -312,11 +318,18 @@ export class EvmWatcher {
           stamp?.hash.toLowerCase() !== entry.blockHash.toLowerCase()
         )
           throw new Error("Quarantined evidence is outside the confirmed canonical deployment.");
+        const supportLogs = context.get(logKey(entry.log)) ?? [];
+        verifyEvmLogReceipts(
+          [entry.log, ...supportLogs],
+          blocks,
+          replayReceipts,
+          supportLogs.length > 0,
+        );
         if (conflicts.has(logKey(entry.log))) {
           ignored++;
           continue;
         }
-        for (const support of context.get(logKey(entry.log)) ?? []) {
+        for (const support of supportLogs) {
           if (
             support.logIndex < entry.log.logIndex &&
             decodeRouterLog(support)?.name === "ClaimParked"
@@ -382,6 +395,8 @@ export class EvmWatcher {
     const blocks = await client.blocks([...wanted], signal);
     if (!blocks.has(to)) throw new Error(`backfill end block ${to.toString()} is unavailable`);
     throwIfAborted(signal);
+    const receipts = await this.fetchReceipts(logs, signal);
+    verifyEvmLogReceipts(logs, blocks, receipts);
 
     let written = 0;
     let ignored = 0;
@@ -600,6 +615,8 @@ export class EvmWatcher {
         );
         return false;
       }
+      const receipts = await this.fetchReceipts(logs, signal);
+      verifyEvmLogReceipts(logs, blocks, receipts);
 
       let written = 0;
       let ignored = 0;
@@ -964,8 +981,7 @@ export class EvmWatcher {
 
     this.pendingReorgRecovery = true;
     this.reorgRecoveryTarget = position;
-    this.reorgRecoveryDetail =
-      `reorg detected at block ${position.toString()}; checking the bounded canonical history`;
+    this.reorgRecoveryDetail = `reorg detected at block ${position.toString()}; checking the bounded canonical history`;
 
     const checkpoints = await readRecentEvmBlockCheckpoints(
       this.options.db,
@@ -979,14 +995,16 @@ export class EvmWatcher {
     const candidates = checkpoints.filter(
       (checkpoint) => checkpoint.block >= this.options.startBlock,
     );
-    const observed = candidates.length > 0
-      ? await this.client.blocks(candidates.map((checkpoint) => checkpoint.block), signal)
-      : new Map<bigint, { readonly hash: string }>();
+    const observed =
+      candidates.length > 0
+        ? await this.client.blocks(
+            candidates.map((checkpoint) => checkpoint.block),
+            signal,
+          )
+        : new Map<bigint, { readonly hash: string }>();
     const commonAncestor = candidates.find(
       (checkpoint) =>
-        observed
-          .get(checkpoint.block)
-          ?.hash.toLowerCase() === checkpoint.hash.toLowerCase(),
+        observed.get(checkpoint.block)?.hash.toLowerCase() === checkpoint.hash.toLowerCase(),
     );
     const from = commonAncestor === undefined ? this.options.startBlock : commonAncestor.block + 1n;
     const recoveryBlocks = position >= from ? position - from + 1n : 0n;
@@ -1031,6 +1049,35 @@ export class EvmWatcher {
       "EVM reorg detected; replaying the bounded range from the last verified checkpoint",
     );
     return from;
+  }
+
+  private async fetchReceipts(
+    logs: readonly RawEvmLog[],
+    signal: AbortSignal,
+  ): Promise<Map<string, EvmReceipt>> {
+    const wanted = new Map<string, Hex>();
+    for (const log of logs) {
+      if (log.removed) continue;
+      const key = log.transactionHash.toLowerCase();
+      if (!wanted.has(key)) wanted.set(key, log.transactionHash);
+    }
+    const found = new Map<string, EvmReceipt>();
+    if (wanted.size === 0) return found;
+    const read = this.client.receipt?.bind(this.client);
+    if (!read)
+      throw new Error("EVM client does not provide canonical transaction receipt evidence");
+    const hashes = [...wanted];
+    for (let offset = 0; offset < hashes.length; offset += 8) {
+      throwIfAborted(signal);
+      await Promise.all(
+        hashes.slice(offset, offset + 8).map(async ([key, hash]) => {
+          const receipt = await read(hash, signal);
+          if (receipt) found.set(key, receipt);
+        }),
+      );
+    }
+    throwIfAborted(signal);
+    return found;
   }
 
   private async apply(
@@ -1250,7 +1297,7 @@ interface OrderingConflict {
 }
 
 function logKey(log: Pick<RawEvmLog, "blockNumber" | "transactionHash" | "logIndex">): string {
-  return `${log.blockNumber.toString()}|${log.transactionHash}|${String(log.logIndex)}`;
+  return `${log.blockNumber.toString()}|${log.transactionHash.toLowerCase()}|${String(log.logIndex)}`;
 }
 
 function min(a: bigint, b: bigint): bigint {

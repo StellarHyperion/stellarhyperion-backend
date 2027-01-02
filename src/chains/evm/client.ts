@@ -219,6 +219,8 @@ export interface RawEvmLog {
   readonly address: Hex;
   readonly blockNumber: bigint;
   readonly transactionHash: Hex;
+  /** Canonical block identity reported by the node with the log, when available. */
+  readonly blockHash?: Hex;
   readonly logIndex: number;
   readonly data: Hex;
   /**
@@ -231,6 +233,14 @@ export interface RawEvmLog {
   readonly topics: [] | [Hex, ...Hex[]];
   /** Set by the node when the log is from a block that is no longer canonical. */
   readonly removed: boolean;
+}
+
+export interface EvmReceipt {
+  readonly transactionHash: Hex;
+  readonly blockNumber: bigint;
+  readonly blockHash: Hex;
+  readonly status: "success" | "reverted";
+  readonly logs: readonly RawEvmLog[];
 }
 
 export interface BlockStamp {
@@ -275,6 +285,7 @@ export interface EvmClient {
   blocks(numbers: readonly bigint[], signal?: AbortSignal): Promise<Map<bigint, BlockStamp>>;
   /** Optional transaction receipt lookup for read-only neighborhood backfill previews. */
   transactionReceipt?(hash: Hex, signal?: AbortSignal): Promise<EvmTransactionReceipt | null>;
+  receipt?(hash: Hex, signal?: AbortSignal): Promise<EvmReceipt | null>;
 }
 
 export interface ViemClientOptions {
@@ -413,6 +424,13 @@ export function viemClient(
         return { number: block.number, hash: block.hash };
       }),
 
+    receipt: async (hash, signal) => {
+      signal?.throwIfAborted();
+      const receipt = await client.getTransactionReceipt({ hash });
+      signal?.throwIfAborted();
+      return receipt;
+    },
+
     logs: (query) =>
       measure("logs", async () => {
         const logs = await client.getLogs({
@@ -427,6 +445,7 @@ export function viemClient(
         return logs.map((log) => ({
           address: log.address,
           blockNumber: log.blockNumber,
+          blockHash: log.blockHash,
           transactionHash: log.transactionHash,
           logIndex: log.logIndex,
           data: log.data,
