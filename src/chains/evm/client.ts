@@ -11,6 +11,7 @@
 import type { Logger } from "pino";
 import { createPublicClient, fallback, http, shouldThrow } from "viem";
 import type { Hex, PublicClient } from "viem";
+import { EvmBlockMetadataError, validateEvmBlockTimestamps } from "./logs.js";
 
 import {
   markEvmClientInstrumented,
@@ -474,8 +475,13 @@ export function viemClient(
         for (const { blockNumber, block } of results) {
           // Absent means the node no longer has that block, which the watcher reads as a reorg.
           if (block === null) continue;
+          if (block.number !== blockNumber)
+            throw new EvmBlockMetadataError(
+              `provider returned block ${block.number.toString()} for requested block ${blockNumber.toString()}`,
+            );
           found.set(blockNumber, { hash: block.hash, timestamp: block.timestamp });
         }
+        validateEvmBlockTimestamps([], found);
         return found;
       }),
   };

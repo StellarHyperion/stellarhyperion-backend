@@ -405,6 +405,47 @@ suite("binding accepted router logs to canonical transaction receipts", () => {
     await db.close();
   });
 
+  it("writes the replacement block timestamp after a canonical reorg rollback", async () => {
+    await clean();
+    const client = new FakeEvmClient({
+      logs: [bridge],
+      head: bridge.blockNumber,
+      reorgTimestampDelta: 1_000n,
+    });
+    const original = client.stampFor(bridge.blockNumber);
+    await makeWatcher(client).tick(AbortSignal.timeout(5_000));
+
+    const before = await db.query(
+      "SELECT observed_at FROM outbound_transfer WHERE origin_chain = $1",
+      [CHAIN],
+    );
+    expect(before.rows[0]?.observed_at).toEqual(new Date(Number(original.timestamp) * 1000));
+
+    client.reorg(bridge.blockNumber, [bridge]);
+    const replacement = client.stampFor(bridge.blockNumber);
+    expect(replacement.hash).not.toBe(original.hash);
+    expect(replacement.timestamp).not.toBe(original.timestamp);
+
+    const restarted = makeWatcher(client);
+    await restarted.tick(AbortSignal.timeout(5_000));
+    expect(restarted.progress?.reorgs).toBe(1);
+
+    const after = await db.query(
+      "SELECT observed_at FROM outbound_transfer WHERE origin_chain = $1",
+      [CHAIN],
+    );
+    expect(after.rows[0]?.observed_at).toEqual(new Date(Number(replacement.timestamp) * 1000));
+
+    const cursor = await db.query(
+      "SELECT last_processed_hash, last_processed_at FROM indexer_cursor WHERE chain_key = $1",
+      [CHAIN],
+    );
+    expect(cursor.rows[0]?.last_processed_hash).toBe(replacement.hash);
+    expect(cursor.rows[0]?.last_processed_at).toEqual(
+      new Date(Number(replacement.timestamp) * 1000),
+    );
+  });
+
   it.each(["removed", "mismatch", "missing", "reverted"])(
     "leaves the range uncommitted for a %s receipt or receipt log",
     async (failure) => {

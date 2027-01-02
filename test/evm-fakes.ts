@@ -84,6 +84,7 @@ export interface FakeEvmClientOptions {
   readonly chainId?: number;
   /** Blocks the node no longer has, which is how a vanished block is expressed. */
   readonly missing?: readonly bigint[];
+  readonly reorgTimestampDelta?: bigint;
   /** Explicit receipts by transaction hash, supplementing logs in ANVIL_HISTORY. */
   readonly receipts?: Readonly<Record<string, bigint>>;
 }
@@ -103,9 +104,11 @@ export class FakeEvmClient implements EvmClient {
   private reorgFrom: bigint | null = null;
   private epoch = 0;
   private readonly chain: number;
+  private readonly reorgTimestampDelta: bigint;
   private readonly receipts = new Map<string, EvmTransactionReceipt>();
 
   constructor(options: FakeEvmClientOptions = {}) {
+    this.reorgTimestampDelta = options.reorgTimestampDelta ?? 0n;
     this.chain = options.chainId ?? captured.chainId;
     this.log = [...(options.logs ?? ANVIL_HISTORY)];
     this.head =
@@ -234,10 +237,14 @@ export class FakeEvmClient implements EvmClient {
     const rewritten = this.reorgFrom !== null && number >= this.reorgFrom;
     const original = CAPTURED_BLOCKS.get(number);
     if (original !== undefined && !rewritten) return original;
+    let timestamp = GENESIS_TIME + number;
+    for (const [height, stamp] of CAPTURED_BLOCKS) {
+      if (height <= number) timestamp = stamp.timestamp + number - height;
+    }
     const suffix = `${number.toString(16)}${rewritten ? `e${String(this.epoch)}` : ""}`;
     return {
       hash: `0x${suffix.padStart(64, "0")}`,
-      timestamp: original?.timestamp ?? GENESIS_TIME + number,
+      timestamp: rewritten ? timestamp + this.reorgTimestampDelta * BigInt(this.epoch) : timestamp,
     };
   }
 }
