@@ -2,6 +2,12 @@ import type { WorkerPolicyStore } from "../runtime/worker-policy.js";
 import type { VerifiedDelivery } from "./axelar/delivery.js";
 import { RouteKind } from "@hyperion/protocol";
 import type { AxelarDeliveryEvidenceRow, CctpDeliveryEvidenceRow } from "../chains/writers.js";
+import {
+  recordRailBatchQuery,
+  recordRailCandidateExamined,
+  recordRailPollingOutcome,
+  recordRailVerifiedResult,
+} from "./polling-metrics.js";
 /**
  * One pass over the transfers waiting on one rail.
  *
@@ -447,6 +453,7 @@ export class RailPass {
       const saturatedDestinations = [...activeByDestination]
         .filter(([, count]) => count >= destinationConcurrency)
         .map(([destination]) => destination);
+      recordRailBatchQuery(client.rail);
       const claimed = await db.transaction((tx) =>
         claimPendingForRail(
           tx,
@@ -603,6 +610,7 @@ export class RailPass {
     const cooldown = this.cooldownUntil;
     if (cooldown !== null && cooldown > this.now()) return false;
     if (this.circuits.isPaused(this.discoveryCircuitKey)) return false;
+    recordRailBatchQuery(this.options.client.rail);
     const claimed = await this.options.db.transaction((tx) =>
       claimPendingForRail(
         tx,
@@ -677,6 +685,7 @@ export class RailPass {
     candidateReceiptCache: BoundedCandidateReceiptCache,
   ): Promise<boolean> {
     const at = this.now();
+    recordRailCandidateExamined(this.options.client.rail);
 
     if (transfer.delivered) {
       // Our own inbound index already says the money arrived, which outranks anything the rail
@@ -704,6 +713,7 @@ export class RailPass {
       lookup = await abortable(this.options.client.look(transfer, signal), signal);
     } catch (error) {
       signal.throwIfAborted();
+      recordRailPollingOutcome(this.options.client.rail, "provider_failed_request");
       this.circuits.recordFailure(
         this.discoveryCircuitKey,
         circuitReason(error, this.options.client.rail),
@@ -715,7 +725,8 @@ export class RailPass {
     this.circuits.recordSuccess(this.discoveryCircuitKey);
     signal.throwIfAborted();
     if (lookup.kind === "missing") {
-      // Normal. The rail has not indexed the burn yet, which is where every transfer starts.
+      // Empty provider response: the rail answered but has not indexed this transfer yet.
+      recordRailPollingOutcome(this.options.client.rail, "provider_empty_response");
       await this.write(db, transfer, lease, {
         status: transfer.status ?? "pending",
         railStatus: null,
@@ -731,6 +742,8 @@ export class RailPass {
       });
       return false;
     }
+
+    recordRailPollingOutcome(this.options.client.rail, "provider_found");
 
     const { report } = lookup;
     const cctpMessageVersions =
@@ -822,6 +835,7 @@ export class RailPass {
                 itsVerificationState,
                 verificationFailure: null,
               });
+              recordRailVerifiedResult(this.options.client.rail);
               return true;
             }
           } catch (error) {
