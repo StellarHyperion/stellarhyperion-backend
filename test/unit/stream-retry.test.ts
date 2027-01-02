@@ -16,6 +16,7 @@ import {
   streamRetryDirective,
 } from "../../src/http/stream-cursor.js";
 import { transferStreamIntervals } from "../../src/http/stream-intervals.js";
+import { readStreamDisconnectMetrics } from "../../src/http/stream-disconnect-metrics.js";
 import { buildServer } from "../../src/http/server.js";
 import { completeEnv } from "../helpers.js";
 import { capturingLogger } from "../stellar-fakes.js";
@@ -129,7 +130,12 @@ describe("live transfer stream retry directive", () => {
   it("advertises the retry delay before the first event, leaving event IDs unchanged", async () => {
     const app = server(new StreamDb(transferRow("1", true)));
     try {
+      const before = readStreamDisconnectMetrics();
       const response = await app.inject("/v1/transfers/1/stream");
+      expect(readStreamDisconnectMetrics()).toEqual({
+        ...before,
+        ordinary_close: before.ordinary_close + 1,
+      });
       expect(response.statusCode).toBe(200);
       expect(response.payload.startsWith(`retry: ${String(STREAM_RETRY_DEFAULT_MS)}\n\n`)).toBe(
         true,

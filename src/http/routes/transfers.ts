@@ -39,6 +39,7 @@ import {
   streamRetryDelayMs,
   streamRetryDirective,
 } from "../stream-cursor.js";
+import { recordStreamDisconnect, type StreamDisconnectReason } from "../stream-disconnect-metrics.js";
 import { integer, integerOrNull, text, textOrNull, timestampOrNull } from "../../db/rows.js";
 import {
   LIST_CACHE_CONTROL,
@@ -909,6 +910,7 @@ export function registerTransferRoutes(app: FastifyInstance, deps: ServerDeps): 
         replay = await readStreamTransitions(reads, id, afterId);
       } catch (error) {
         if (!(error instanceof StreamCursorError)) throw error;
+        recordStreamDisconnect("invalid_cursor");
         return reply.code(409).send({ error: error.code, message: error.message, resync: true });
       }
     }
@@ -943,9 +945,11 @@ export function registerTransferRoutes(app: FastifyInstance, deps: ServerDeps): 
       cancelWrite: null,
       removeShutdown: () => undefined,
     };
+    let disconnectReason: StreamDisconnectReason = "ordinary_close";
     const cleanup = () => {
       if (stream.closed) return;
       stream.closed = true;
+      recordStreamDisconnect(disconnectReason);
       if (stream.pollTimer !== null) clearInterval(stream.pollTimer);
       if (stream.heartbeatTimer !== null) clearInterval(stream.heartbeatTimer);
       stream.cancelWrite?.();
@@ -964,7 +968,10 @@ export function registerTransferRoutes(app: FastifyInstance, deps: ServerDeps): 
     };
     reply.raw.once("close", cleanup);
     reply.raw.once("error", cleanup);
-    stream.removeShutdown = onServerShutdown(request, end);
+    stream.removeShutdown = onServerShutdown(request, () => {
+      disconnectReason = "planned_shutdown";
+      end();
+    });
     const write = async (chunk: string) => {
       if (stream.closed || reply.raw.destroyed || reply.raw.writableEnded)
         throw new Error("Stream closed.");
@@ -985,7 +992,9 @@ export function registerTransferRoutes(app: FastifyInstance, deps: ServerDeps): 
           done(new Error("Stream closed."));
         };
         const timer = setTimeout(() => {
+          disconnectReason = "backpressure_timeout";
           done(new Error("Stream backpressure exceeded its budget."));
+          end();
         }, PUBLIC_READ_BUDGET_MS);
         stream.cancelWrite = disconnected;
         reply.raw.once("drain", drained);
@@ -1055,6 +1064,7 @@ export function registerTransferRoutes(app: FastifyInstance, deps: ServerDeps): 
             end();
           }
         } catch (error) {
+          if (error instanceof StreamCursorError) disconnectReason = "invalid_cursor";
           if (!stream.closed) {
             try {
               // Re-advertise the delay so the client backs off before it reconnects.

@@ -18,6 +18,7 @@ import type { ServerDeps } from "../server.js";
 import { readProofRejectionMetrics } from "../proof-rejection-metrics.js";
 import { readKeeperSubmissionMetrics } from "../../keeper/outcomes.js";
 import { readRailPollingMetrics } from "../../rails/polling-metrics.js";
+import { readStreamDisconnectMetrics } from "../stream-disconnect-metrics.js";
 import { keeperJobTelemetry } from "../../keeper/telemetry.js";
 import { readWorkerRuns } from "../../runtime/worker-runs.js";
 import { readCommittedReorgRecovery, reorgRecoveryState } from "../reorg-recovery.js";
@@ -237,6 +238,7 @@ export function registerMetricsRoutes(app: FastifyInstance, deps: ServerDeps): v
       keeperSubmissions,
       keeperJobLatency: keeperJobTelemetry.snapshot(),
       railPolling: readRailPollingMetrics(),
+      streamDisconnects: readStreamDisconnectMetrics(),
     });
   });
 }
