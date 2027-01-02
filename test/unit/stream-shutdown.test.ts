@@ -33,6 +33,8 @@ import { Database, type Queryable, type QueryResultRows } from "../../src/db/poo
 import type { QueryOptions } from "../../src/db/telemetry.js";
 import { buildServer } from "../../src/http/server.js";
 import { encodeStreamCursor } from "../../src/http/stream-cursor.js";
+import { readStreamDisconnectMetrics } from "../../src/http/stream-disconnect-metrics.js";
+import { PUBLIC_READ_BUDGET_MS } from "../../src/http/request-budget.js";
 import { completeEnv } from "../helpers.js";
 import { capturingLogger } from "../stellar-fakes.js";
 
@@ -258,6 +260,50 @@ describe("transfer-stream shutdown during queued and blocked database reads (#41
     });
   });
 
+  it("counts rejected cursors without storing their values", async () => {
+    const { db } = createBlockingReplayDb();
+    const app = buildServer({ config, logger, db: db as Database, readiness: [] });
+    apps.push(app);
+    const before = readStreamDisconnectMetrics();
+    const response = await app.inject({
+      url: "/v1/transfers/1/stream",
+      headers: { "last-event-id": "not-a-cursor" },
+    });
+    expect(response.statusCode).toBe(409);
+    expect(readStreamDisconnectMetrics()).toEqual({
+      ...before,
+      invalid_cursor: before.invalid_cursor + 1,
+    });
+  });
+
+  it("counts a stalled write once, not again when the stream closes", async () => {
+    const { db } = createBlockingReplayDb();
+    const app = buildServer({ config, logger, db: db as Database, readiness: [] });
+    apps.push(app);
+    const before = readStreamDisconnectMetrics();
+    const blocked = deferred<void>();
+    app.addHook("onRequest", async (_request, reply) => {
+      vi.spyOn(reply.raw, "write").mockImplementationOnce(() => {
+        blocked.resolve();
+        return false;
+      });
+    });
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    try {
+      const response = app.inject("/v1/transfers/1/stream").then((result) => result.statusCode);
+      await blocked.promise;
+      await vi.advanceTimersByTimeAsync(PUBLIC_READ_BUDGET_MS);
+      expect(await response).toBe(200);
+      expect(readStreamDisconnectMetrics()).toEqual({
+        ...before,
+        backpressure_timeout: before.backpressure_timeout + 1,
+      });
+    } finally {
+      vi.useRealTimers();
+      vi.restoreAllMocks();
+    }
+  });
+
   it("cancels a blocked injected poll read and closes the live stream on shutdown", async () => {
     await withoutUnhandledRejections(async () => {
       const { db, state } = createBlockingReplayDb();
@@ -284,9 +330,14 @@ describe("transfer-stream shutdown during queued and blocked database reads (#41
         { timeout: 3_000, interval: 10 },
       );
 
+      const before = readStreamDisconnectMetrics();
       const startedAt = performance.now();
       await app.close();
       expect(performance.now() - startedAt).toBeLessThan(DRAIN_BUDGET_MS);
+      expect(readStreamDisconnectMetrics()).toEqual({
+        ...before,
+        planned_shutdown: before.planned_shutdown + 1,
+      });
 
       expect(state.signal?.aborted).toBe(true);
       expect(state.settled).toBe(true);
