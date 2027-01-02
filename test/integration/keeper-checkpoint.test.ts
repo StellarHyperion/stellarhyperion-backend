@@ -34,6 +34,23 @@ const connection = process.env.TEST_DATABASE_URL;
     it("admits the complete shipped schema without applying migrations at startup", async () => {
       await checkSchemaCompatibility(db, config.schemaVersion);
     });
+    it("distinguishes a foreign newer entry from missing history without changing the migration log", async () => {
+      const rollback = new Error("roll back migration fixture");
+      await expect(db.transaction(async transaction => {
+        await checkSchemaCompatibility(transaction, config.schemaVersion);
+        const foreign = "1799999999999_foreign-newer-migration";
+        await transaction.query("INSERT INTO pgmigrations (name, run_on) VALUES ($1, now())", [foreign]);
+        await expect(checkSchemaCompatibility(transaction, config.schemaVersion)).rejects.toMatchObject({
+          reason: "newer or foreign migrations: 1",
+        });
+        await transaction.query("DELETE FROM pgmigrations WHERE name IN ($1, $2)", [foreign, config.schemaVersion]);
+        await expect(checkSchemaCompatibility(transaction, config.schemaVersion)).rejects.toMatchObject({
+          reason: `missing required migrations: ${config.schemaVersion}`,
+        });
+        throw rollback;
+      })).rejects.toBe(rollback);
+      await checkSchemaCompatibility(db, config.schemaVersion);
+    });
     it("retains a checkpoint across signer-lock rollback and refuses a second envelope until its public hash is terminal", async () => {
       let unknown = true;
       let broadcasts = 0;

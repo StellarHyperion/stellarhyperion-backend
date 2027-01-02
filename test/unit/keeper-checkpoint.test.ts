@@ -1,6 +1,8 @@
 import { Account, Contract, Keypair, SorobanDataBuilder, rpc, xdr } from "@stellar/stellar-sdk";
 import type { Logger } from "pino";
 import { describe, expect, it } from "vitest";
+import { readdir } from "node:fs/promises";
+import { resolve } from "node:path";
 import { loadConfig } from "../../src/config/config.js";
 import { reconcileKeeperCheckpointsBeforeRetry, submitStellar } from "../../src/keeper/stellar.js";
 import { BudgetTracker, runBudgetedCatchUp } from "../../src/runtime/budget.js";
@@ -274,6 +276,42 @@ describe("durable keeper admission and recovery", () => {
       loadConfig({ env: completeEnv({ SCHEMA_VERSION: "1790900000000_initial-schema" }) }),
     ).toThrow("must match this build");
     expect(EXPECTED_SCHEMA_VERSION).toMatch(/^\d{13}_[a-z0-9-]+$/);
+  });
+  it("distinguishes missing migrations from a full history plus a foreign newer entry", async () => {
+    const files = (await readdir(resolve(process.cwd(), "migrations")))
+      .filter((file) => /^\d{13}_.+\.sql$/.test(file))
+      .sort();
+    const required = files.map((file) => file.slice(0, -4));
+    const missing = await checkSchemaCompatibility({
+      query: async () =>
+        ({ rows: required.slice(0, -1).map((name) => ({ name })), rowCount: required.length - 1 }),
+    }).then(
+      () => null,
+      (error: unknown) => error,
+    );
+    expect(missing).toMatchObject({
+      reason: `missing required migrations: ${required.at(-1)}`,
+    });
+
+    const foreign = "1799999999999_foreign-newer-migration";
+    const foreignResult = await checkSchemaCompatibility({
+      query: async () => ({
+        rows: [...required, foreign].map((name) => ({ name })),
+        rowCount: required.length + 1,
+      }),
+    }).then(
+      () => null,
+      (error: unknown) => error,
+    );
+    expect(foreignResult).toMatchObject({
+      reason: "newer or foreign migrations: 1",
+    });
+    await expect(checkSchemaCompatibility({
+      query: () => Promise.resolve({
+        rows: [...required, required.at(-1)!].map(name => ({ name })),
+        rowCount: required.length + 1,
+      }),
+    })).rejects.toMatchObject({ reason: "migration history count or order differs from this build" });
   });
   it("rejects a one-connection pool before opening a signer transaction", async () => {
     const config = loadConfig({

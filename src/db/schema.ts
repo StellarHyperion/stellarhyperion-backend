@@ -47,7 +47,7 @@ export class SchemaIncompatibleError extends Error {
     super(
       reason === null
         ? `Database schema admission failed: this build requires ${expected}. Apply the shipped migrations with npm run migrate:up before startup; schema checks never run migrations.`
-        : `Database schema admission failed: ${reason}\nRebuild this release from the verified commit; schema checks never run migrations.`,
+        : `Database schema admission failed: ${reason}\nCheck the database history against the verified release; schema checks never run migrations.`,
     );
     this.name = "SchemaIncompatibleError";
   }
@@ -67,9 +67,20 @@ export async function checkSchemaCompatibility(
     throw new SchemaIncompatibleError(expectedVersion, null);
   }
   const applied = rows.map((row) => String(row.name));
-  if (
-    applied.length !== REQUIRED_MIGRATIONS.length ||
-    REQUIRED_MIGRATIONS.some((name, index) => name !== applied[index])
-  )
-    throw new SchemaIncompatibleError(expectedVersion, null);
+  const required = new Set(REQUIRED_MIGRATIONS);
+  const appliedSet = new Set(applied);
+  const missing = REQUIRED_MIGRATIONS.filter((name) => !appliedSet.has(name));
+  const unexpected = applied.filter((name) => !required.has(name));
+  if (missing.length > 0 || unexpected.length > 0) {
+    const reasons: string[] = [];
+    if (missing.length > 0) reasons.push(`missing required migrations: ${missing.join(", ")}`);
+    if (unexpected.length > 0) reasons.push(`newer or foreign migrations: ${String(unexpected.length)}`);
+    throw new SchemaIncompatibleError(expectedVersion, null, reasons.join("; "));
+  }
+  if (applied.length !== REQUIRED_MIGRATIONS.length || REQUIRED_MIGRATIONS.some((name, index) => name !== applied[index]))
+    throw new SchemaIncompatibleError(
+      expectedVersion,
+      applied.at(-1) ?? null,
+      "migration history count or order differs from this build",
+    );
 }
